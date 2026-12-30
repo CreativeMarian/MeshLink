@@ -127,6 +127,13 @@ pub struct PathManagerSnapshot {
     pub paths: Vec<PathHealthInfo>,
 }
 
+/// 逻辑 Overlay 对端与各 Provider 的内部会话键。
+#[derive(Clone)]
+struct PeerBinding {
+    logical: PeerId,
+    slots: Vec<Option<PeerId>>,
+}
+
 /// 多路径选路管理器。
 pub struct PathManager {
     cfg: PathManagerConfig,
@@ -134,7 +141,7 @@ pub struct PathManager {
     policy: Mutex<PathPolicy>,
     /// 强制路径槽位（None = 自动）。
     forced: Mutex<Option<usize>>,
-    peer: Mutex<Option<PeerId>>,
+    peer: Mutex<Option<PeerBinding>>,
     active: Mutex<Option<(usize, Instant)>>,
     healths: Mutex<Vec<HealthEntry>>,
     breaker: Mutex<CircuitBreakerManager>,
@@ -201,29 +208,76 @@ impl PathManager {
         *self.event_tx.lock().unwrap() = Some(tx);
     }
 
-    /// 绑定对端：为每个 Provider 订阅事件 + connect_peer（async）。
+    /// 兼容统一会话键的调用者：先订阅，再由 Provider 建链。
     pub async fn attach_peer(&self, peer: PeerId, hints: PeerHints) {
-        *self.peer.lock().unwrap() = Some(peer.clone());
-        let mut rxs = Vec::new();
-        for slot in self.slots.iter() {
-            let (tx, rx) = tokio::sync::mpsc::channel::<TransportEvent>(64);
-            // subscribe_events 先于 connect_peer：事件回流窗口不丢 Fatal/Reachable。
-            slot.provider.subscribe_events(tx).await;
-            // N2N 等 provider 可能忽略 hints；DirectLink 需要 endpoints。
+        let keys = vec![Some(peer.clone()); self.slots.len()];
+        if let Err(e) = self.attach_established_peer(peer.clone(), keys).await {
+            tracing::warn!(target: "path_manager", error = %e, "无法绑定对端");
+            return;
+        }
+        for slot in &self.slots {
             let _ = slot.provider.connect_peer(peer.clone(), hints.clone()).await;
+        }
+    }
+
+    /// 接入由 Agent 完成准备的会话，不重复调用 connect_peer。
+    /// keys 与 register 顺序一致，None 代表尚未准备的路径（不采样/不发送）。
+    /// 调用者必须在启动选路任务前完成绑定，且确保 Some 对应会话已握手。
+    pub async fn attach_established_peer(
+        &self,
+        logical: PeerId,
+        keys: Vec<Option<PeerId>>,
+    ) -> Result<(), MeshError> {
+        if keys.len() != self.slots.len() || keys.iter().all(Option::is_none) {
+            return Err(MeshError::new(ErrorCode::ConfigInvalid, "路径会话键数量错误或均为空"));
+        }
+        {
+            let mut peer = self.peer.lock().unwrap();
+            if peer.is_some() {
+                return Err(MeshError::new(ErrorCode::ConfigInvalid, "已有绑定会话，请先解绑"));
+            }
+            *peer = Some(PeerBinding { logical, slots: keys });
+        }
+        let mut rxs = Vec::new();
+        for slot in &self.slots {
+            let (tx, rx) = tokio::sync::mpsc::channel::<TransportEvent>(64);
+            slot.provider.subscribe_events(tx).await;
             rxs.push(rx);
         }
         *self.event_rxs.lock().unwrap() = rxs;
+        Ok(())
     }
 
-    /// 解绑对端（断开所有 provider）。
-    pub async fn detach_peer(&self, peer: &PeerId) {
-        *self.peer.lock().unwrap() = None;
-        *self.active.lock().unwrap() = None;
-        for slot in &self.slots {
-            let _ = slot.provider.disconnect_peer(peer.clone()).await;
+    /// Agent 完成备用路径握手并接管其 RX 后，才允许新路径参加选路。
+    pub fn activate_established_slot(&self, logical: &PeerId, slot: usize, provider_peer: PeerId) -> Result<(), MeshError> {
+        let mut binding = self.peer.lock().unwrap();
+        let active = binding.as_mut().filter(|b| &b.logical == logical)
+            .ok_or_else(|| MeshError::new(ErrorCode::TransportPeerUnreachable, "逻辑对端未绑定"))?;
+        let key = active.slots.get_mut(slot)
+            .ok_or_else(|| MeshError::new(ErrorCode::ConfigInvalid, "路径槽位未注册"))?;
+        if key.is_some() {
+            return Err(MeshError::new(ErrorCode::ConfigInvalid, "路径已绑定"));
         }
+        *key = Some(provider_peer);
+        Ok(())
+    }
+
+    /// 解绑逻辑对端：每条路径使用自己的内部会话键释放资源。
+    /// 调用者先停止数据泵和选路定时任务，防止旧任务访问新会话。
+    pub async fn detach_peer(&self, peer: &PeerId) {
+        let binding = {
+            let mut guard = self.peer.lock().unwrap();
+            if guard.as_ref().map(|b| &b.logical) != Some(peer) { return; }
+            guard.take().unwrap()
+        };
+        *self.active.lock().unwrap() = None;
         self.event_rxs.lock().unwrap().clear();
+        for h in self.healths.lock().unwrap().iter_mut() { *h = HealthEntry::default(); }
+        for (slot, key) in self.slots.iter().zip(binding.slots) {
+            if let Some(key) = key {
+                let _ = slot.provider.disconnect_peer(key).await;
+            }
+        }
     }
 
     /// 事件驱动入口（drain_events 或外部注入调用）。
@@ -231,6 +285,15 @@ impl PathManager {
         let Some(scope) = self.slots.get(slot).map(|s| s.breaker_scope.clone()) else {
             return;
         };
+        let expected = self.peer.lock().unwrap().as_ref()
+            .and_then(|b| b.slots.get(slot)).and_then(|k| k.clone());
+        let Some(expected) = expected else { return; };
+        // 忽略其它会话的事件；Provider Fatal 不携带对端键。
+        match &ev {
+            TransportEvent::PeerReachable(p, _) | TransportEvent::PeerUnreachable(p, _, _)
+            | TransportEvent::HealthChanged(p, _) if p != &expected => return,
+            _ => {}
+        }
         match ev {
             TransportEvent::Fatal(code) | TransportEvent::PeerUnreachable(_, _, code) => {
                 // Hard Failure：立即熔断该路径，evaluate 时切换。
@@ -269,10 +332,12 @@ impl PathManager {
     /// 健康采样 + 选路决策（同步、幂等、可测）。
     pub fn evaluate(&self, now: Instant) {
         // 1. 采样所有 provider 健康。
-        let peer = self.peer.lock().unwrap().clone();
-        if let Some(peer) = peer {
+        let binding = self.peer.lock().unwrap().clone();
+        if let Some(binding) = binding {
             for (i, slot) in self.slots.iter().enumerate() {
-                let h = slot.provider.health(Some(peer.clone()));
+                let h = binding.slots[i].as_ref()
+                    .map(|key| slot.provider.health(Some(key.clone())))
+                    .unwrap_or_default();
                 let mut hs = self.healths.lock().unwrap();
                 if let Some(e) = hs.get_mut(i) {
                     e.score = h.score;
@@ -292,6 +357,8 @@ impl PathManager {
             }
         }
 
+        // 无绑定时不得用上一会话的缓存重新选路。
+        if self.peer.lock().unwrap().is_none() { return; }
         // 2. 决策切换。
         self.decide(now);
     }
@@ -304,9 +371,8 @@ impl PathManager {
     fn decide(&self, now: Instant) {
         let forced = *self.forced.lock().unwrap();
         let n = self.slots.len();
-        if n == 0 {
-            return;
-        }
+        let Some(binding) = self.peer.lock().unwrap().clone() else { return; };
+        if n == 0 { return; }
 
         // 1. 本地快照（唯一一次持锁段）。
         struct View {
@@ -344,13 +410,13 @@ impl PathManager {
 
         // 2. 候选 = 未熔断 且 健康分非 Critical 的槽位，按 PathKind 默认 rank 排序。
         let mut candidates: Vec<usize> = (0..n)
-            .filter(|&i| !views[i].breaker_open && views[i].score >= self.cfg.degrade_floor)
+            .filter(|&i| binding.slots[i].is_some() && !views[i].breaker_open && views[i].score >= self.cfg.degrade_floor)
             .collect();
         candidates.sort_by_key(|&i| views[i].rank);
 
         // 3. 强制路径：目标可用则锁定；目标熔断则回退自动（避免死锁在坏路径）。
         if let Some(target) = forced {
-            let target_ok = !views[target].breaker_open
+            let target_ok = binding.slots[target].is_some() && !views[target].breaker_open
                 && views[target].score >= self.cfg.degrade_floor;
             let cur = active.map(|(i, _)| i);
             if target_ok {
@@ -471,7 +537,11 @@ impl PathManager {
             .unwrap()
             .map(|(i, _)| i)
             .ok_or_else(|| MeshError::new(ErrorCode::TransportStartFailed, "无活跃路径"))?;
-        self.slots[i].provider.send_packet(peer, pkt).await
+        let key = self.peer.lock().unwrap().as_ref()
+            .filter(|binding| binding.logical == peer)
+            .and_then(|binding| binding.slots.get(i)).and_then(|key| key.clone())
+            .ok_or_else(|| MeshError::new(ErrorCode::TransportPeerUnreachable, "活跃路径无匹配会话"))?;
+        self.slots[i].provider.send_packet(key, pkt).await
     }
 
     /// 定时驱动（agent 侧 spawn 此任务）。

@@ -156,6 +156,8 @@ v0.1.0
 
 ## Current Development
 
+2026-12-30（M1-3b 接入准备第二步，待编译验证）：N2N 实现实际中继控制面健康评分、RTT 测量、QUERY_PEER 主动探测和 TransportEvent 回流；ACK 等待者先登记再发送，修复低延迟竞争。PathManager 支持逻辑对端与各 Provider 独立会话键、已建链路径接入、备用路径就绪激活；补 2 项选路测试，扩展 N2N 端到端测试。尚未修改 Agent 的运行中数据泵。
+
 2026-12-30（M1-3b 前置修复，独立开发分支，待编译验证）：PathManager 统一单调时钟、使用 cfg.runtime 熔断参数、修正强制目标初始不可用时的自动回退、非法槽位保护和连续健康回切窗口；补充 4 项回归测试。未改变现有 agent 数据面，M1-3b 仍未完成。
 
 M1-3b 把 PathManager 接入 mesh-agent（pump 转发走 active path + SetPath/status 上抛）

@@ -126,6 +126,13 @@ struct PeerN2NSession {
     rx_bytes: AtomicU64,
 }
 
+/// 中继控制面测量，不代表端到端数据面质量。
+#[derive(Clone, Copy)]
+struct RelaySample {
+    ok: bool,
+    rtt_ms: Option<f64>,
+}
+
 /// N2NTransport 内部共享状态。
 struct N2NState {
     params: N2NParams,
@@ -158,8 +165,9 @@ struct N2NState {
     join: Mutex<Option<std::thread::JoinHandle<()>>>,
     /// 引擎级健康（Provider breaker 状态）。
     provider_open: AtomicBool,
-    last_health_at: Mutex<Instant>,
+    relay_samples: Mutex<HashMap<String, RelaySample>>,
     last_health_ok: AtomicBool,
+    events: Mutex<Option<tokio::sync::mpsc::Sender<TransportEvent>>>,
 }
 
 impl N2NState {
@@ -171,11 +179,88 @@ impl N2NState {
         n
     }
 
+    /// ACK 等待器必须在 UDP 发送前登记，避免本地/低延迟网络上的应答竞争。
+    fn exchange(&self, ptype: PacketType, body: &[u8], addr: SocketAddr, cookie: u64, timeout: Duration) -> Result<Vec<u8>, MeshError> {
+        let header = N2nHeader::new(&self.params.community, ptype)
+            .map_err(|e| err(ErrorCode::Internal, e))?;
+        let (tx, rx) = std_mpsc::channel::<Vec<u8>>();
+        self.pending_acks.lock().unwrap().insert(cookie, tx);
+        let result = self.socket.send_to(&encode(&header, body), addr)
+            .map_err(|e| err(ErrorCode::TransportSendFailed, format!("N2N 发送失败: {e}")))
+            .and_then(|_| rx.recv_timeout(timeout)
+                .map_err(|_| err(ErrorCode::TransportTimeout, "N2N 控制面响应超时")));
+        self.pending_acks.lock().unwrap().remove(&cookie);
+        result
+    }
+
+    fn record_sample(&self, sn_id: &str, ok: bool, elapsed: Duration) {
+        self.relay_samples.lock().unwrap().insert(sn_id.to_string(), RelaySample {
+            ok,
+            rtt_ms: ok.then_some(elapsed.as_secs_f64() * 1000.0),
+        });
+        self.last_health_ok.store(ok, Ordering::Release);
+    }
+
+    fn emit(&self, ev: TransportEvent) {
+        if let Some(tx) = self.events.lock().unwrap().as_ref() {
+            let _ = tx.try_send(ev);
+        }
+    }
+
+    fn health_snapshot(&self, peer: Option<&PeerId>) -> HealthSnapshot {
+        if self.stop.load(Ordering::Acquire) || self.provider_open.load(Ordering::Acquire) {
+            return HealthSnapshot::default();
+        }
+        let Some(sn) = self.current_sn.lock().unwrap().clone() else {
+            return HealthSnapshot::default();
+        };
+        let connected = peer.map(|p| self.sessions.lock().unwrap().get(p)
+            .is_some_and(|s| s.connected.load(Ordering::Acquire))).unwrap_or(true);
+        if !connected { return HealthSnapshot::default(); }
+        let scope = BreakerScope::N2NSupernode { sn_id: sn.id.clone() };
+        let state = self.breakers.lock().unwrap().state(&scope, &self.clock);
+        let sample = self.relay_samples.lock().unwrap().get(&sn.id).copied();
+        // HALF_OPEN 仅用于探测，未恢复业务准入。
+        let score = if state != circuit_breaker::BreakerState::Closed { 0 } else {
+            match sample {
+                Some(s) if s.ok => 100,
+                Some(_) => 50,
+                None => 0,
+            }
+        };
+        HealthSnapshot {
+            score,
+            rtt_ms: sample.and_then(|s| s.rtt_ms),
+            loss_pct: None,
+            jitter_ms: None,
+            stall_events: 0,
+            transport_alive: score > 0,
+        }
+    }
+
+    fn publish_health(&self) {
+        let peers: Vec<PeerId> = self.sessions.lock().unwrap().iter()
+            .filter(|(_, session)| session.connected.load(Ordering::Acquire))
+            .map(|(peer, _)| peer.clone()).collect();
+        for peer in peers {
+            let snapshot = self.health_snapshot(Some(&peer));
+            self.emit(TransportEvent::HealthChanged(peer, snapshot));
+        }
+    }
+
+    fn notify_connected(&self, peer: &PeerId) {
+        if !self.sessions.lock().unwrap().get(peer)
+            .is_some_and(|s| s.connected.load(Ordering::Acquire)) { return; }
+        let sn = self.current_sn.lock().unwrap().clone();
+        if let Some(sn) = sn {
+            self.emit(TransportEvent::PeerReachable(peer.clone(), PathKind::N2nRelay(SupernodeId(sn.id))));
+        }
+    }
+
     fn record_sn_success(&self, sn_id: &str) {
         let scope = BreakerScope::N2NSupernode { sn_id: sn_id.into() };
         let mut b = self.breakers.lock().unwrap();
         b.record_success(&scope, &self.clock);
-        self.last_health_ok.store(true, Ordering::Release);
     }
 
     fn record_sn_failure(&self, sn_id: &str, fatal: bool) {
@@ -187,6 +272,8 @@ impl N2NState {
         } else {
             b.record_failure(&scope, &self.clock);
         }
+        drop(b);
+        self.record_sample(sn_id, false, Duration::ZERO);
     }
 }
 
@@ -226,7 +313,7 @@ impl N2NState {
             }
         };
         match mode {
-            ProbeMode::Skip => return true,
+            ProbeMode::Skip => return false,
             _ => {}
         }
 
@@ -239,21 +326,11 @@ impl N2NState {
             .map(|(id, _)| id.device_id().to_string())
             .unwrap_or_default();
         let body = serde_json::to_vec(&RegisterSuper { device_id, cookie }).unwrap_or_default();
-        let header = match N2nHeader::new(&self.params.community, PacketType::RegisterSuper) {
-            Ok(h) => h,
-            Err(_) => return false,
-        };
-        let wire = encode(&header, &body);
-        let ok = match self.socket.send_to(&wire, addr) {
-            Ok(_) => {
-                let (tx, rx) = std_mpsc::channel::<Vec<u8>>();
-                self.pending_acks.lock().unwrap().insert(cookie, tx);
-                let got = rx.recv_timeout(timeout).is_ok();
-                self.pending_acks.lock().unwrap().remove(&cookie);
-                got
-            }
-            Err(_) => false,
-        };
+        let started = Instant::now();
+        let ok = self.exchange(PacketType::RegisterSuper, &body, addr, cookie, timeout)
+            .ok().and_then(|bytes| serde_json::from_slice::<RegisterSuperAck>(&bytes).ok())
+            .is_some_and(|ack| ack.cookie == cookie);
+        self.record_sample(&sn.id, ok, started.elapsed());
 
         let mut b = self.breakers.lock().unwrap();
         match mode {
@@ -333,8 +410,9 @@ impl N2NTransport {
             stop: AtomicBool::new(false),
             join: Mutex::new(None),
             provider_open: AtomicBool::new(false),
-            last_health_at: Mutex::new(Instant::now()),
+            relay_samples: Mutex::new(HashMap::new()),
             last_health_ok: AtomicBool::new(false),
+            events: Mutex::new(None),
         });
 
         // 后台接收线程（N2N 帧分派）。
@@ -409,27 +487,16 @@ impl N2NTransport {
             .map_err(|e| err(ErrorCode::TransportSendFailed, format!("N2N 发送失败: {e}")))
     }
 
-    /// 等待某个 cookie 的 ACK（带超时）。
-    fn wait_ack(&self, cookie: u64, timeout: Duration) -> Result<Vec<u8>, MeshError> {
-        let (tx, rx) = std_mpsc::channel::<Vec<u8>>();
-        self.state.pending_acks.lock().unwrap().insert(cookie, tx);
-        let result = rx.recv_timeout(timeout);
-        self.state.pending_acks.lock().unwrap().remove(&cookie);
-        match result {
-            Ok(body) => Ok(body),
-            Err(_) => Err(err(ErrorCode::TransportTimeout, "N2N 控制面响应超时")),
-        }
-    }
-
     /// 注册到 Supernode 并确认（健康/建连共用）。
     fn register_with(&self, sn: &SupernodeEndpoint, addr: SocketAddr, cookie: u64, timeout: Duration) -> Result<RegisterSuperAck, MeshError> {
         let body = serde_json::to_vec(&RegisterSuper { device_id: self.device_id().to_string(), cookie })
             .map_err(|e| err(ErrorCode::Internal, e.to_string()))?;
-        self.send_frame(&self.state.params.community, PacketType::RegisterSuper, &body, addr)?;
-        let ack_body = self.wait_ack(cookie, timeout)?;
-        let ack: RegisterSuperAck = serde_json::from_slice(&ack_body)
-            .map_err(|e| err(ErrorCode::ControllerProtocol, format!("REGISTER_SUPER_ACK 解析失败: {e}")))?;
-        Ok(ack)
+        let started = Instant::now();
+        let result = self.state.exchange(PacketType::RegisterSuper, &body, addr, cookie, timeout)
+            .and_then(|ack_body| serde_json::from_slice::<RegisterSuperAck>(&ack_body)
+                .map_err(|e| err(ErrorCode::ControllerProtocol, format!("REGISTER_SUPER_ACK 解析失败: {e}"))));
+        self.state.record_sample(&sn.id, result.is_ok(), started.elapsed());
+        result
     }
 
     fn device_id(&self) -> String {
@@ -653,8 +720,7 @@ impl N2NTransport {
         let q_cookie = self.next_cookie();
         let qbody = serde_json::to_vec(&QueryPeer { target_device_id: peer.0.clone(), cookie: q_cookie })
             .map_err(|e| err(ErrorCode::Internal, e.to_string()))?;
-        self.send_frame(&self.state.params.community, PacketType::QueryPeer, &qbody, addr)?;
-        let ack_body = match self.wait_ack(q_cookie, timeout) {
+        let ack_body = match self.state.exchange(PacketType::QueryPeer, &qbody, addr, q_cookie, timeout) {
             Ok(b) => b,
             Err(e) => {
                 self.record_sn_failure(&sn.id, false);
@@ -969,7 +1035,9 @@ impl N2NTransport {
                 .unwrap_or_default();
                 let header = N2nHeader::new(&st.params.community, PacketType::Packet).ok();
                 if let Some(h) = header {
-                    let _ = st.socket.send_to(&encode(&h, &body), addr);
+                    if st.socket.send_to(&encode(&h, &body), addr).is_ok() {
+                        st.notify_connected(peer);
+                    }
                 }
             }
             Err(e) => {
@@ -1005,6 +1073,7 @@ impl N2NTransport {
         if let Some(tx) = st.noise_notify.lock().unwrap().remove(&peer.0) {
             let _ = tx.send(());
         }
+        st.notify_connected(peer);
         let _ = network_id;
     }
 
@@ -1015,13 +1084,16 @@ impl N2NTransport {
         let timeout = Duration::from_millis(st.params.request_timeout_ms);
         while !st.stop.load(Ordering::Acquire) {
             std::thread::sleep(interval);
+            if st.stop.load(Ordering::Acquire) { break; }
             let sn = st.current_sn.lock().unwrap().clone();
             let Some(sn) = sn else { continue };
             let Some(addr) = sn.addr().ok() else {
                 st.record_sn_failure(&sn.id, false);
+                st.publish_health();
                 continue;
             };
             let _ = st.sn_health_probe(&sn, addr, timeout);
+            st.publish_health();
         }
     }
 }
@@ -1071,28 +1143,7 @@ impl TransportProvider for N2NTransport {
     }
 
     fn health(&self, peer: Option<PeerId>) -> HealthSnapshot {
-        let provider_open = self.state.provider_open.load(Ordering::Acquire);
-        match peer {
-            Some(p) => {
-                let connected = self.connected(&p);
-                HealthSnapshot {
-                    score: if connected && !provider_open { 100 } else { 0 },
-                    rtt_ms: None,
-                    loss_pct: None,
-                    jitter_ms: None,
-                    stall_events: 0,
-                    transport_alive: connected && !provider_open,
-                }
-            }
-            None => HealthSnapshot {
-                score: if provider_open { 0 } else { 80 },
-                rtt_ms: None,
-                loss_pct: None,
-                jitter_ms: None,
-                stall_events: 0,
-                transport_alive: !provider_open,
-            },
-        }
+        self.state.health_snapshot(peer.as_ref())
     }
 
     fn stats(&self) -> TransportStats {
@@ -1108,8 +1159,24 @@ impl TransportProvider for N2NTransport {
         s
     }
 
-    async fn probe(&self, _peer: PeerId) -> ProbeResult {
-        ProbeResult { ok: true, rtt_ms: None }
+    async fn probe(&self, peer: PeerId) -> ProbeResult {
+        // QUERY_PEER 验证中继响应及目标发现，不伪装成端到端数据探测。
+        if !self.connected(&peer) || self.state.stop.load(Ordering::Acquire) {
+            return ProbeResult { ok: false, rtt_ms: None };
+        }
+        let state = self.state.clone();
+        tokio::task::spawn_blocking(move || {
+            let failed = || ProbeResult { ok: false, rtt_ms: None };
+            let Some(sn) = state.current_sn.lock().unwrap().clone() else { return failed(); };
+            let Ok(addr) = sn.addr() else { return failed(); };
+            let cookie = state.cookie.fetch_add(1, Ordering::Relaxed);
+            let Ok(body) = serde_json::to_vec(&QueryPeer { target_device_id: peer.0, cookie }) else { return failed(); };
+            let started = Instant::now();
+            let ok = state.exchange(PacketType::QueryPeer, &body, addr, cookie, Duration::from_millis(state.params.request_timeout_ms))
+                .ok().and_then(|bytes| serde_json::from_slice::<RegisterSuperAck>(&bytes).ok())
+                .is_some_and(|ack| ack.cookie == cookie && ack.peer_public.is_some());
+            ProbeResult { ok, rtt_ms: ok.then_some(started.elapsed().as_secs_f64() * 1000.0) }
+        }).await.unwrap_or(ProbeResult { ok: false, rtt_ms: None })
     }
 
     fn path_info(&self, peer: PeerId) -> Option<PathInfo> {
@@ -1119,14 +1186,17 @@ impl TransportProvider for N2NTransport {
         }
         Some(PathInfo {
             kind: PathKind::N2nRelay(SupernodeId(sn.id.clone())),
-            rtt_ms: None,
-            stable_for: Duration::ZERO,
-            detail: format!("n2n via {}:{}", sn.host, sn.port),
+            rtt_ms: self.state.health_snapshot(Some(&peer)).rtt_ms,
+            stable_for: self.state.sessions.lock().unwrap().get(&peer)
+                .and_then(|s| *s.established_at.lock().unwrap())
+                .map(|t| t.elapsed()).unwrap_or_default(),
+            detail: format!("n2n via {}:{} (relay control RTT)", sn.host, sn.port),
         })
     }
 
-    async fn subscribe_events(&self, _tx: tokio::sync::mpsc::Sender<TransportEvent>) {
-        // M1-2 事件回流走 mesh-ipc Event；Path Manager（M1-3）再接入。
+    async fn subscribe_events(&self, tx: tokio::sync::mpsc::Sender<TransportEvent>) {
+        *self.state.events.lock().unwrap() = Some(tx);
+        self.state.publish_health();
     }
 }
 

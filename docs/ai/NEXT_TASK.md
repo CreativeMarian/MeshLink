@@ -8,6 +8,8 @@ M1-3b：把 PathManager 接入 mesh-agent（M1-3a 核心已交付，commit 3756b
 
 ## 当前焦点（M1-3b PathManager 接入 agent）
 
+- 2026-12-30 第二步：验证 `cargo test -p overlay-router`（预期 16 项）和 `cargo test -p transport-n2n --test n2n_e2e`，然后在 Agent 用一个逻辑会话绑定 DirectLink 的 session_id 与 N2N 的 device_id；通过 `attach_established_peer` 避免重复握手，备用 RX 接管后调用 `activate_established_slot`。先建立并验证备用链路，再切换上行；双路径下行始终接收，切换不重建 Overlay；结束会话时先停任务后按各自键解绑。N2N 已有中继控制面 RTT 但仍需独立端到端探测及 DirectLink 真实活性度量。
+
 - 2026-12-30 前置修复：先验证 overlay-router 新增 4 项回归测试（共 14 项预期），通过后进入 agent 集成。注意上行选路与下行多路径接收必须一起设计；只有完成握手及真实连通性探测的路径才可候选。运行中切换时保持 Overlay IP/路由不变；避免重复 connect/重复消费单一接收通道。
 
 - M1-3a 已完成（commit 3756b69，已 push）：overlay-router 从占位符升级为可用

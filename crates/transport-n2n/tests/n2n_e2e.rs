@@ -9,7 +9,7 @@
 
 use directlink::crypto::StaticIdentity;
 use std::sync::Arc;
-use transport_api::{Ipv4Packet, PeerHints, PeerId};
+use transport_api::{Ipv4Packet, PeerHints, PeerId, TransportEvent, TransportProvider};
 use transport_n2n::{N2NParams, N2NSupernode, N2NTransport, SupernodeConfig};
 
 fn params(sn_addr: std::net::SocketAddr, community: &str) -> N2NParams {
@@ -65,10 +65,31 @@ async fn n2n_relay_noise_ping_roundtrip() {
     // joiner（B）：发现 + Noise 握手
     let t_b = N2NTransport::new(params(sn_addr, "testnet")).unwrap();
     t_b.configure_noise(Arc::clone(&id_b), "net1".into());
+    let (event_tx, mut event_rx) = tokio::sync::mpsc::channel(64);
+    t_b.subscribe_events(event_tx).await;
+    assert!(!t_b.probe(peer_a.clone()).await.ok, "未建链不能报告探测成功");
     t_b.connect_peer(peer_a.clone(), PeerHints::default()).expect("B 应经 SN 发现 A");
     t_b.start_noise_initiator(&peer_a, Arc::clone(&id_b), "net1", "dev_a", &key_a)
         .await
         .expect("Noise IK 握手应成功");
+
+    // N2N 事件与实际控制面探测，供 PathManager 使用。
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while let Some(event) = event_rx.recv().await {
+            if matches!(event, TransportEvent::PeerReachable(ref peer, _) if peer == &peer_a) {
+                return;
+            }
+        }
+        panic!("事件通道提前关闭");
+    }).await.expect("握手完成应上报 PeerReachable");
+    let probe = t_b.probe(peer_a.clone()).await;
+    assert!(probe.ok && probe.rtt_ms.is_some(), "应收到真实 Supernode 查询应答");
+    let health = t_b.health(Some(peer_a.clone()));
+    assert!(health.transport_alive && health.rtt_ms.is_some());
+    assert_eq!(health.loss_pct, None, "不能将中继控制面探测冒充端到端丢包");
+    let (late_tx, mut late_rx) = tokio::sync::mpsc::channel(64);
+    t_b.subscribe_events(late_tx).await;
+    assert!(matches!(late_rx.try_recv().unwrap(), TransportEvent::HealthChanged(ref peer, _) if peer == &peer_a));
 
     // 数据面：B → A（64B 明文 IPv4 包）
     let mut rx_a = t_a.packet_rx(&peer_b).expect("A 应有对端 rx 通道");
@@ -155,6 +176,8 @@ async fn supernode_kill_opens_breaker_and_restart_recovers() {
 
     assert_eq!(breaker_state(&t_b, "sn-test"), "closed");
 
+    let (health_tx, mut health_rx) = tokio::sync::mpsc::channel(64);
+    t_b.subscribe_events(health_tx).await;
     // 杀死 Supernode → 健康探测失败累计 → OPEN（failure_threshold=3，间隔 120ms）
     sn.stop();
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
@@ -165,6 +188,16 @@ async fn supernode_kill_opens_breaker_and_restart_recovers() {
         assert!(std::time::Instant::now() < deadline, "Supernode 被杀后熔断器应 OPEN");
         tokio::time::sleep(std::time::Duration::from_millis(60)).await;
     }
+
+    assert_eq!(t_b.health(Some(peer_a.clone())).score, 0, "Supernode 熔断后不应继续报告 100 分");
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while let Some(event) = health_rx.recv().await {
+            if matches!(event, TransportEvent::HealthChanged(ref peer, ref health)
+                if peer == &peer_a && health.score == 0) { return; }
+        }
+        panic!("健康事件通道关闭");
+    }).await.expect("中继熔断应上报 0 分健康状态");
+    assert!(!t_b.probe(peer_a.clone()).await.ok, "Supernode 停止后主动探测必须失败");
 
     // 释放旧实例（join 线程 + 释放端口），重启同端口
     drop(sn);
@@ -186,6 +219,7 @@ async fn supernode_kill_opens_breaker_and_restart_recovers() {
         tokio::time::sleep(std::time::Duration::from_millis(80)).await;
     }
     assert_eq!(breaker_state(&t_a, "sn-test"), "closed", "A 侧同样恢复");
+    assert!(t_b.health(Some(peer_a.clone())).transport_alive, "中继恢复后健康状态应恢复");
 
     drop(sn2);
 }

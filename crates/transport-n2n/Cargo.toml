@@ -19,7 +19,7 @@ serde.workspace = true
 serde_json.workspace = true
 tracing.workspace = true
 thiserror.workspace = true
-tokio = { version = "1", features = ["sync"] }
+tokio = { version = "1", features = ["sync", "rt"] }
 # N2N 3.0 社区层加密（n2n 3.0 用 AES-CCM；本实现以 AES-256-GCM 承载社区密钥加密）
 aes-gcm = "0.10"
 # 社区密钥派生（BLAKE2s，与 Noise 模式的 BLAKE2s 一致）

@@ -19,6 +19,10 @@ use transport_api::{
 struct MockProvider {
     score: AtomicU8,
     sent: AtomicUsize,
+    connects: AtomicUsize,
+    last_sent_peer: Mutex<Option<PeerId>>,
+    last_disconnected_peer: Mutex<Option<PeerId>>,
+    last_health_peer: Mutex<Option<PeerId>>,
     ev_tx: Mutex<Option<tokio::sync::mpsc::Sender<TransportEvent>>>,
 }
 
@@ -27,6 +31,10 @@ impl MockProvider {
         Arc::new(Self {
             score: AtomicU8::new(score),
             sent: AtomicUsize::new(0),
+            connects: AtomicUsize::new(0),
+            last_sent_peer: Mutex::new(None),
+            last_disconnected_peer: Mutex::new(None),
+            last_health_peer: Mutex::new(None),
             ev_tx: Mutex::new(None),
         })
     }
@@ -53,16 +61,20 @@ impl TransportProvider for MockProvider {
         Ok(())
     }
     async fn connect_peer(&self, _peer: PeerId, _hints: PeerHints) -> Result<(), MeshError> {
+        self.connects.fetch_add(1, Ordering::Relaxed);
         Ok(())
     }
-    async fn disconnect_peer(&self, _peer: PeerId) -> Result<(), MeshError> {
+    async fn disconnect_peer(&self, peer: PeerId) -> Result<(), MeshError> {
+        *self.last_disconnected_peer.lock().unwrap() = Some(peer);
         Ok(())
     }
-    async fn send_packet(&self, _peer: PeerId, _pkt: transport_api::Ipv4Packet) -> Result<(), MeshError> {
+    async fn send_packet(&self, peer: PeerId, _pkt: transport_api::Ipv4Packet) -> Result<(), MeshError> {
+        *self.last_sent_peer.lock().unwrap() = Some(peer);
         self.sent.fetch_add(1, Ordering::Relaxed);
         Ok(())
     }
-    fn health(&self, _peer: Option<PeerId>) -> HealthSnapshot {
+    fn health(&self, peer: Option<PeerId>) -> HealthSnapshot {
+        *self.last_health_peer.lock().unwrap() = peer;
         HealthSnapshot {
             score: self.score.load(Ordering::Relaxed),
             rtt_ms: None,
@@ -354,4 +366,62 @@ async fn breaker_uses_configured_cooldown_and_shared_clock() {
     assert_eq!(pm.snapshot().paths[0].breaker, "open");
     clock.set_ms(3500);
     assert_eq!(pm.snapshot().paths[0].breaker, "half_open");
+}
+
+// M1-3b：DirectLink/N2N 使用不同会话键，Agent 已握手的连接不得被再次建立。
+#[tokio::test]
+async fn established_paths_route_and_detach_using_provider_keys() {
+    let (pm, dl, n2n) = build(100, 100);
+    let logical = PeerId("overlay-peer".into());
+    let direct_key = PeerId("session-id".into());
+    let relay_key = PeerId("device-id".into());
+    pm.attach_established_peer(logical.clone(), vec![Some(direct_key.clone()), Some(relay_key.clone())])
+        .await.unwrap();
+    let t0 = base();
+    pm.evaluate(t0);
+    assert_eq!(dl.connects.load(Ordering::Relaxed), 0);
+    assert_eq!(n2n.connects.load(Ordering::Relaxed), 0);
+    assert_eq!(dl.last_health_peer.lock().unwrap().as_ref(), Some(&direct_key));
+    assert_eq!(n2n.last_health_peer.lock().unwrap().as_ref(), Some(&relay_key));
+
+    let pkt = transport_api::Ipv4Packet { bytes: vec![1, 2, 3] };
+    pm.send_packet(logical.clone(), pkt.clone()).await.unwrap();
+    assert_eq!(dl.last_sent_peer.lock().unwrap().as_ref(), Some(&direct_key));
+    pm.force_path(Some(1));
+    pm.evaluate(t0);
+    pm.send_packet(logical.clone(), pkt.clone()).await.unwrap();
+    assert_eq!(n2n.last_sent_peer.lock().unwrap().as_ref(), Some(&relay_key));
+    assert!(pm.send_packet(PeerId("wrong-peer".into()), pkt).await.is_err());
+    pm.detach_peer(&logical).await;
+    assert_eq!(dl.last_disconnected_peer.lock().unwrap().as_ref(), Some(&direct_key));
+    assert_eq!(n2n.last_disconnected_peer.lock().unwrap().as_ref(), Some(&relay_key));
+    pm.evaluate(t0 + Duration::from_secs(1));
+    assert!(pm.active_path().is_none());
+}
+
+// 未准备路径不可参与选路；异步完成握手后才放进候选，并过滤其它会话的事件。
+#[tokio::test]
+async fn standby_activation_and_foreign_events() {
+    let (pm, dl, n2n) = build(100, 100);
+    let logical = PeerId("overlay-peer".into());
+    let direct_key = PeerId("session-id".into());
+    pm.attach_established_peer(logical.clone(), vec![Some(direct_key.clone()), None])
+        .await.unwrap();
+    let t0 = base();
+    pm.force_path(Some(1));
+    pm.evaluate(t0);
+    assert_eq!(pm.active_path().unwrap().name, "directlink");
+    assert!(n2n.last_health_peer.lock().unwrap().is_none());
+    dl.push_event(TransportEvent::PeerUnreachable(PeerId("other".into()), PathKind::DirectLink,
+        ErrorCode::TransportPeerUnreachable));
+    pm.drain_events();
+    pm.evaluate(t0 + Duration::from_secs(1));
+    assert_eq!(pm.snapshot().paths[0].breaker, "closed");
+
+    let relay_key = PeerId("device-id".into());
+    pm.activate_established_slot(&logical, 1, relay_key.clone()).unwrap();
+    pm.evaluate(t0 + Duration::from_secs(2));
+    assert_eq!(pm.active_path().unwrap().name, "n2n");
+    assert_eq!(n2n.last_health_peer.lock().unwrap().as_ref(), Some(&relay_key));
+    assert!(pm.activate_established_slot(&logical, 1, relay_key).is_err());
 }
