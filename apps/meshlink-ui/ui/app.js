@@ -1633,10 +1633,10 @@ function renderRoom(v) {
   const ls=v.lan_status;
   roomVisible("room-lan-host-status",active&&v.role==="host"&&!!ls);
   roomEl("room-lan-host-ip",ls?.gateway_ip || "--");
-  roomEl("room-lan-return",ls?.return_mode==="nat" ? "已配置 Windows 自动回程 NAT" : "需要在虚拟机或 LAN 网关设置回程路由");
+  roomEl("room-lan-return",ls?.return_mode==="nat" ? "已配置 Windows 自动回程 NAT（通信待验证）" : "需要在虚拟机或 LAN 网关设置回程路由");
   roomEl("room-lan-warning",ls?.warning || "");
   roomVisible("room-lan-warning",!!ls?.warning);
-  roomVisible("room-lan-manual",!!ls&&ls.return_mode!=="nat");
+  roomVisible("room-lan-manual",!!ls);
   $("room-lan-win-route").value=ls?.windows_route || "";
   $("room-lan-linux-route").value=ls?.linux_route || "";
   roomList("room-members", members, roomMemberRow, "等待其他成员加入...");
@@ -1871,3 +1871,4 @@ if (typeof window !== "undefined" && window.__MESHLINK_TEST__) {
   window.__MESHLINK_TEST__.S = S;
   window.__MESHLINK_TEST__.ERROR_TEXT = ERROR_TEXT;
 }
+

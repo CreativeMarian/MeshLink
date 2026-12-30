@@ -99,6 +99,10 @@ sandbox.window.document=sandbox.document;sandbox.globalThis=sandbox;vm.createCon
   await sandbox.refreshRoom();
   assert.equal(get("room-lan-ip").textContent,"192.168.10.155");
   assert(!get("room-lan-manual").classList.contains("hidden"));
+  room.lan_status={...room.lan_status,return_mode:"nat",warning:null};
+  await sandbox.refreshRoom();
+  assert(!get("room-lan-manual").classList.contains("hidden"));
+  assert(get("room-lan-return").textContent.includes("通信待验证"));
   await sandbox.leaveRoom();
   get("room-join-code").value="00123456";
   get("room-preferred-ip").value="10.77.0.20";
@@ -109,3 +113,4 @@ sandbox.window.document=sandbox.document;sandbox.globalThis=sandbox;vm.createCon
   assert.equal(get("room-error").textContent,"直连超时");
   console.log("ROOM UI CONTRACT TESTS PASS");
 })().catch(e=>{console.error(e);process.exitCode=1;});
+

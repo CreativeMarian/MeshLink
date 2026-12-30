@@ -198,25 +198,47 @@ fn process_image_matches(pid: u32, expected: &str) -> bool {
     name.trim().trim_matches('"').to_ascii_lowercase() == expected.to_ascii_lowercase()
 }
 
-/// 终止指定 PID（taskkill /F）。
+/// 终止指定 PID（taskkill /F），并等待 Windows 实际完成退出。
 fn kill_pid(pid: u32) -> bool {
-    StdCommand::new("taskkill")
-        .args(["/PID", &pid.to_string(), "/F"])
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
+    let mut cmd = StdCommand::new("taskkill");
+    cmd.args(["/PID", &pid.to_string(), "/F"]);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    if !cmd.status().is_ok_and(|s| s.success()) {
+        return false;
+    }
+    // taskkill may return while the terminated process still appears in tasklist.
+    // Wait for absence before reporting successful cleanup.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        if query_pid_alive(pid) == Some(false) { return true; }
+        if std::time::Instant::now() >= deadline { return false; }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
 }
 
-/// 进程是否仍存活（tasklist 能找到该 PID）。
-#[cfg_attr(not(test), allow(dead_code))]
+/// Parse the actual PID field, not arbitrary digits in the process listing.
+fn query_pid_alive(pid: u32) -> Option<bool> {
+    let mut cmd = StdCommand::new("tasklist");
+    cmd.args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"]);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    let out = cmd.output().ok()?;
+    if !out.status.success() { return None; }
+    Some(String::from_utf8_lossy(&out.stdout).lines().any(|line| {
+        line.split(',').nth(1).and_then(|v| v.trim().trim_matches('"').parse::<u32>().ok()) == Some(pid)
+    }))
+}
+
+#[cfg(test)]
 fn pid_alive(pid: u32) -> bool {
-    let Ok(out) = StdCommand::new("tasklist")
-        .args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"])
-        .output()
-    else {
-        return false;
-    };
-    String::from_utf8_lossy(&out.stdout).contains(&pid.to_string())
+    query_pid_alive(pid).unwrap_or(true)
 }
 
 #[cfg(test)]
@@ -261,6 +283,7 @@ mod tests {
         assert_eq!(m.supervisor, "MeshLink");
         assert!(m.processes.iter().any(|p| p.pid == pid && p.kind == "agent"));
         assert!(pid_alive(pid), "受管理进程应存活");
+        assert!(kill_pid(pid), "测试退出时回收 helper");
         let _ = std::fs::remove_dir_all(&base);
     }
 
@@ -358,6 +381,7 @@ mod tests {
         assert_eq!(killed, 0, "非 owned 进程不应被杀");
         assert!(pid_alive(pid), "unowned 进程应存活");
         assert!(!rt.has_residue(), "runtime 应被清空");
+        assert!(kill_pid(pid), "测试退出时回收 helper");
         let _ = std::fs::remove_dir_all(&base);
     }
 

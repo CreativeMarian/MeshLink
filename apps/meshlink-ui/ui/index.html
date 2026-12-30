@@ -134,8 +134,8 @@
                   <label class="room-check"><input id="room-lan-whole" type="checkbox"> 路由整个真实 LAN 网段</label>
                   <label id="room-lan-cidr-field" class="hidden">真实 LAN 网段（留空自动检测）<input id="room-lan-cidr" class="room-input" placeholder="192.168.10.0/24" spellcheck="false"></label>
                   <label>宿主机 LAN IP（留空自动检测）<input id="room-lan-gateway" class="room-input" placeholder="192.168.10.147" spellcheck="false"></label>
-                  <label class="room-check"><input id="room-lan-nat" type="checkbox" checked> 尝试自动回程 NAT（无需配置虚拟机）</label>
-                  <p>若 Windows 不支持或已存在 NAT，软件会提示手动回程路由，不改变现有 NAT。</p>
+                  <label class="room-check"><input id="room-lan-nat" type="checkbox" checked> 尝试自动回程 NAT（成功后无需配置虚拟机）</label>
+                  <p>若 Windows 不支持、已有 NAT 或自动回程无法正常通信，可改用手动回程路由；不会修改现有 NAT。</p>
                 </div>
               </details>
             </div>
@@ -195,7 +195,7 @@
               <strong id="room-lan-return">--</strong>
               <p id="room-lan-warning" class="muted hidden"></p>
               <div id="room-lan-manual" class="room-settings hidden">
-                <p>自动回程未启用。在虚拟机或实际 LAN 网关内执行相应命令后，玩家才可正常收发数据。</p>
+                <p>如果自动回程未启用或游戏无法正常通信，请关闭自动 NAT，重新创建房间；再在虚拟机或实际 LAN 网关内执行新房间所显示的对应命令。</p>
                 <label>Windows<input id="room-lan-win-route" class="room-input" readonly></label><button id="room-copy-lan-win" class="btn btn-secondary btn-sm" type="button">复制 Windows 命令</button>
                 <label>Linux<input id="room-lan-linux-route" class="room-input" readonly></label><button id="room-copy-lan-linux" class="btn btn-secondary btn-sm" type="button">复制 Linux 命令</button>
               </div>
@@ -464,3 +464,4 @@
   <script src="app.js"></script>
 </body>
 </html>
+
