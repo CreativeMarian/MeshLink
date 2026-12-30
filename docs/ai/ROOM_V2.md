@@ -1,7 +1,8 @@
 # Room v2：房主自主多人虚拟局域网
 
 ## 使用
-- 正式版启动 Agent 时独立发现、测量公共信令服务，每小时刷新；创建/加入房间不需要旧 Controller 注册成功。
+- 首次使用虚拟网卡若遇到访问拒绝或权限错误，请退出，以管理员身份启动 MeshLink（不会自动提升整个 UI 权限）。
+- 正式版启动 Agent 时独立发现、测量公共信令服务，每小时刷新；无可用项时每 60 秒重新探测；创建/加入房间不需要旧 Controller 注册成功。
 - 首页「创建房间」成为房主。房主获得虚拟 IP 和 ML2- 开头的完整连接码；复制发给成员。
 - 成员粘贴同一连接码加入，最多 32 人（房主 + 31 客户端）。房主退出则关闭整个房间。
 - 当前连接码不是旧版本六位码：它携带房间标识、协商参数、房主公钥与直连候选，避免依赖中心房间码数据库。支持复制完整链接 meshlink://room/ML2-…；NSIS 安装器自动注册当前用户的 URL handler，便携版执行 register-room-link.ps1 注册。已运行时转交给现有窗口，不自动退出当前房间或自动加入。
@@ -28,7 +29,7 @@ IPv4 使用当前房间真实 socket 获取 STUN 外网映射并双方主动打�
 
 ## 验证状态
 Windows GitHub Actions run 52775509576（commit 75a130d）已通过 workspace check、IPC 19、overlay-router 16、Room 10、N2N 3、五套 UI 契约及 release 编译。Room 测试包含 32 节点真实本机 UDP+MockOverlay、房间满员第 33 人拒绝、IPv6 故障切换至 IPv4 后恢复、主动断开重连保持虚拟 IP、广播/组播扇出。
-本轮后续新增浏览器实际布局验证、URI 交接和 Wintun 实机烟测，并配置 Windows CI 门禁。跨运营商/双 CGNAT 和真实游戏联机仍需用户两地设备，不以本机 mock 测试替代。
+后续 Windows run 52779360461 已验证实际 Edge 1160×780 和 640×780 布局、真实 Wintun 广播/组播烟测；IPC 偶发问题发现并修正（ERROR_PIPE_CONNECTED 实际为 535，新增抢先连接、立即停止回归）。进一步新增 URI 交接、多 Agent IPC 及公共 MQTT 探测测试，并配置 Windows CI 门禁。跨运营商/双 CGNAT 和真实游戏联机仍需用户两地设备，不以本机 mock 测试替代。
 构建脚本本地生成 ZIP/SHA256，已装 NSIS 时可通过 -Installer 生成安装包；CI 不上传二进制或公开发布产物。
 
 建议在 Windows 项目根目录执行：

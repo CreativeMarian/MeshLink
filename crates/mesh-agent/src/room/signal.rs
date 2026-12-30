@@ -368,6 +368,24 @@ mod tests {
         let c=vec!["f.example:8883".into()];
         assert_eq!(broker_targets(&a,&c),vec!["a.example:8883","b.example:8883","c.example:8883","f.example:8883"]);
     }
+    // 仅按需执行：使用临时随机 MQTT topic，验证真实公共 TLS broker
+    // 的更新、订阅、回环、排名；不创建房间，不发送业务数据。
+    #[test]
+    #[ignore = "requires live public MQTT access"]
+    fn public_pool_broker_probe() {
+        let dir = std::env::temp_dir().join(random_id().unwrap());
+        let pool = SignalPool::new(dir.clone(), true);
+        pool.refresh();
+        let ranked = pool.ranked();
+        println!("Public signal services responding: {}", ranked.len());
+        for broker in &ranked {
+            println!("{} {:.1} ms", broker.address, broker.rtt_ms);
+        }
+        let _ = std::fs::remove_dir_all(dir);
+        assert!(!ranked.is_empty(), "No public MQTT service reachable from this runner");
+        assert!(ranked.windows(2).all(|pair| pair[0].rtt_ms <= pair[1].rtt_ms));
+        assert_eq!(pool.room_brokers().first(), Some(&ranked[0].address));
+    }
     #[test] fn endpoint_validation() {
         assert!(valid_broker("test.mosquitto.org:8886"));
         assert!(!valid_broker("https://foo:8883"));

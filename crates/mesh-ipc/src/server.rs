@@ -4,8 +4,8 @@
 //! - `CreateNamedPipeW` 携带**显式 SECURITY_ATTRIBUTES**（DACL = 当前用户 +
 //!   SYSTEM，GENERIC_READ|GENERIC_WRITE）——不依赖默认管道 DACL（默认会给
 //!   Everyone 读权限，用户规格四明确禁止低权限进程读取事件/下发命令）；
-//! - BYTE 模式 + 每实例线程：ConnectNamedPipe 阻塞等连接，断开后
-//!   DisconnectNamedPipe 复用实例；
+//! - BYTE 模式 + 每实例线程：非阻塞 ConnectNamedPipe 轮询等连接，建立后
+//!   恢复阻塞读写模式，断开后重建实例；
 //! - 读侧用 PeekNamedPipe 轮询（5ms）：stop 时线程可退出，无悬挂阻塞 IO；
 //! - 事件广播：共享 `Vec<Sender<Vec<u8>>>` 注册表，死端自动清理。
 //!
@@ -36,7 +36,9 @@ const PIPE_TYPE_BYTE: u32 = 0;
 const PIPE_READMODE_BYTE: u32 = 0;
 const PIPE_WAIT: u32 = 0;
 const PIPE_UNLIMITED_INSTANCES: u32 = 0xFF;
-const ERROR_PIPE_CONNECTED: u32 = 536;
+const PIPE_NOWAIT: u32 = 1;
+const ERROR_PIPE_CONNECTED: u32 = 535;
+const ERROR_PIPE_LISTENING: u32 = 536;
 const INVALID_HANDLE_VALUE: isize = -1;
 
 // 显式 DACL（安全描述符）常量
@@ -71,6 +73,7 @@ extern "system" {
     ) -> HANDLE;
     fn ConnectNamedPipe(hNamedPipe: HANDLE, lpOverlapped: *mut c_void) -> BOOL;
     fn DisconnectNamedPipe(hNamedPipe: HANDLE) -> BOOL;
+    fn SetNamedPipeHandleState(hNamedPipe: HANDLE, lpMode: *const u32, lpMaxCollectionCount: *const u32, lpCollectDataTimeout: *const u32) -> BOOL;
     fn ReadFile(hFile: HANDLE, lpBuffer: *mut u8, nNumberOfBytesToRead: u32, lpNumberOfBytesRead: *mut u32, lpOverlapped: *mut c_void) -> BOOL;
     fn WriteFile(hFile: HANDLE, lpBuffer: *const u8, nNumberOfBytesToWrite: u32, lpNumberOfBytesWritten: *mut u32, lpOverlapped: *mut c_void) -> BOOL;
     fn PeekNamedPipe(hNamedPipe: HANDLE, lpBuffer: *mut u8, nBufferSize: u32, lpBytesRead: *mut u32, lpTotalBytesAvail: *mut u32, lpBytesLeftThisMessage: *mut u32) -> BOOL;
@@ -200,17 +203,10 @@ pub struct PipeServerHandle {
 impl PipeServerHandle {
     /// 停止服务。
     ///
-    /// accept 线程阻塞在 `ConnectNamedPipe`（无超时），直接 join 会永久死锁——
-    /// 先连入哑客户端唤醒全部实例（连接完成 → 线程检查 stopped → 退出并
-    /// 关闭实例），再汇聚线程。哑客户端随后丢弃（实例已关，管道随之消失）。
+    /// accept 使用可取消的非阻塞轮询，不必创建哑客户端唤醒；
+    /// stop 即使与新实例创建并发，也不会卡在 ConnectNamedPipe。
     pub fn stop(&self) {
         self.stopped.store(true, Ordering::Release);
-        for _ in 0..INSTANCE_COUNT {
-            match crate::client::PipeClient::connect(&self.pipe_name, Duration::from_millis(300)) {
-                Ok(c) => drop(c),
-                Err(_) => break, // 管道已不存在（全部实例已退出）
-            }
-        }
         let threads: Vec<_> = self.threads.lock().unwrap().drain(..).collect();
         for t in threads {
             let _ = t.join();
@@ -321,7 +317,7 @@ pub fn spawn_server(
                         CreateNamedPipeW(
                             wide.as_ptr(),
                             PIPE_ACCESS_DUPLEX,
-                            PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
+                            PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_NOWAIT,
                             PIPE_UNLIMITED_INSTANCES,
                             64 * 1024,
                             64 * 1024,
@@ -334,17 +330,18 @@ pub fn spawn_server(
                         tracing::warn!(pipe = %name, winerror = err, "CreateNamedPipeW 失败");
                         return;
                     }
-                    let connected = unsafe { ConnectNamedPipe(pipe, std::ptr::null_mut()) };
-                    if connected == 0 {
-                        // 同步管道连接已被预先完成（哑客户端唤醒/竞态）视为成功。
+                    if !wait_for_connection(pipe, &stopped) {
+                        unsafe { CloseHandle(pipe) };
+                        if stopped.load(Ordering::Acquire) { return; }
+                        continue;
+                    }
+                    // 只在 accept 使用 PIPE_NOWAIT；已连接的管道恢复原有读写语义。
+                    let mode = PIPE_READMODE_BYTE | PIPE_WAIT;
+                    if unsafe { SetNamedPipeHandleState(pipe, &mode, std::ptr::null(), std::ptr::null()) } == 0 {
                         let err = unsafe { GetLastError() };
-                        if err != ERROR_PIPE_CONNECTED {
-                            unsafe { CloseHandle(pipe) };
-                            if stopped.load(Ordering::Acquire) {
-                                return;
-                            }
-                            continue;
-                        }
+                        tracing::warn!(winerror = err, "管道切换读写模式失败");
+                        unsafe { DisconnectNamedPipe(pipe); CloseHandle(pipe); }
+                        continue;
                     }
                     if stopped.load(Ordering::Acquire) {
                         unsafe {
@@ -367,6 +364,24 @@ pub fn spawn_server(
         handle.threads.lock().unwrap().push(t);
     }
     Ok(handle)
+}
+
+/// ERROR_PIPE_CONNECTED=535 表示客户端已在 CreateNamedPipeW 与
+/// ConnectNamedPipe 之间抢先连入；不是 536（等待客户端连接）。
+fn wait_for_connection(pipe: HANDLE, stopped: &AtomicBool) -> bool {
+    while !stopped.load(Ordering::Acquire) {
+        let connected = unsafe { ConnectNamedPipe(pipe, std::ptr::null_mut()) };
+        if connected != 0 { return true; }
+        match unsafe { GetLastError() } {
+            ERROR_PIPE_CONNECTED => return true,
+            ERROR_PIPE_LISTENING => std::thread::sleep(POLL_INTERVAL),
+            err => {
+                tracing::debug!(winerror = err, "管道 accept 失败，重建实例");
+                return false;
+            }
+        }
+    }
+    false
 }
 
 /// 单连接服务：读轮询（本线程）+ 写线程（响应与事件共用写出通道，串行化
@@ -748,6 +763,37 @@ mod tests {
             }
         }
         server.stop();
+    }
+
+    // 客户端抢在 ConnectNamedPipe 前接入是合法的 Windows 时序，
+    // 必须识别 535 而不能把已接受的客户端关闭。
+    #[test]
+    fn preconnected_client_is_accepted() {
+        let name = unique_pipe("preconnect");
+        let wide = to_wide(&name);
+        let mut sec = PipeSecurity::build().unwrap();
+        sec.bind().unwrap();
+        let attrs = sec.attributes();
+        let pipe = unsafe {
+            CreateNamedPipeW(wide.as_ptr(), PIPE_ACCESS_DUPLEX, PIPE_NOWAIT,
+                PIPE_UNLIMITED_INSTANCES, 4096, 4096, 0, &attrs)
+        };
+        assert_ne!(pipe as isize, INVALID_HANDLE_VALUE);
+        let c = PipeClient::connect(&name, Duration::from_secs(2)).expect("preconnect");
+        let accepted = wait_for_connection(pipe, &AtomicBool::new(false));
+        drop(c);
+        unsafe { DisconnectNamedPipe(pipe); CloseHandle(pipe); }
+        assert!(accepted, "已抢先接入的客户端被错误拒绝");
+    }
+
+    #[test]
+    fn stop_immediately_after_spawn() {
+        for _ in 0..8 {
+            let name = unique_pipe("stop-early");
+            let (_tx, rx) = mpsc::channel::<Event>();
+            let server = spawn_server(&name, echo_handler(), rx).expect("spawn");
+            server.stop();
+        }
     }
 
     /// 停止后新请求返回断开（服务优雅退出）。

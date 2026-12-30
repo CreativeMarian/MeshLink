@@ -63,6 +63,8 @@ const S = {
   reconnectTimer: null,
   roomStatus: null,
   roomBusy: false,
+  roomRefreshSeq: 0,
+  roomFailStreak: 0,
   lastAutoRetry: 0,  // 启动风暴修复：自动重试节流（5s 内只调一次 ensure_agent_running）
   retryBackoff: 0,   // 启动风暴修复：自动重试指数退避（5s→10s→30s→60s 上限，成功后归零）
 };
@@ -95,7 +97,7 @@ function fallbackCopy(text) {
   ta.style.opacity = "0";
   document.body.appendChild(ta);
   ta.select();
-  try { document.execCommand("copy"); } finally { ta.remove(); }
+  try { if (!document.execCommand("copy")) throw new Error("clipboard unavailable"); } finally { ta.remove(); }
 }
 
 /* ---------------- 6 位连接码（全链路 STRING；用户规格一/二/五） ---------------- */
@@ -1620,8 +1622,19 @@ function renderRoom(v) {
 }
 async function refreshRoom() {
   if (S.roomBusy) return;
-  try { renderRoom(await send("GetRoomStatus")); }
-  catch (e) { if (S.view === "room") { roomEl("room-error", "房间服务暂不可用：" + formatError(e)); roomVisible("room-error", true); } }
+  const seq=++S.roomRefreshSeq;
+  try {
+    const status=await send("GetRoomStatus");
+    if (seq!==S.roomRefreshSeq||S.roomBusy) return;
+    if (status&&typeof status.state==="string") {S.roomFailStreak=0;renderRoom(status);}
+  } catch (e) {
+    if(seq!==S.roomRefreshSeq||S.roomBusy)return;
+    S.roomFailStreak++;
+    if (S.view === "room") {
+      roomEl("room-error", "房间服务暂不可用：" + formatError(e)); roomVisible("room-error", true);
+      if(S.roomFailStreak>=3){roomEl("room-status-text","后台服务正在恢复");void autoRetryAgent();}
+    }
+  }
 }
 async function openRoom(mode) {
   show("room"); await refreshRoom();
@@ -1633,7 +1646,7 @@ async function startRoom(mode) {
   if (mode === "join" && !code) {
     roomEl("room-error", "请粘贴完整的 ML2 房间连接码。"); roomVisible("room-error", true); return;
   }
-  S.roomBusy = true;
+  S.roomBusy = true; ++S.roomRefreshSeq;
   const create = $("room-create"), join = $("room-join");
   if (create) create.disabled = true; if (join) join.disabled = true;
   roomVisible("room-error", false);
@@ -1644,7 +1657,7 @@ async function startRoom(mode) {
 }
 async function leaveRoom() {
   if (S.roomBusy) return;
-  S.roomBusy = true;
+  S.roomBusy = true; ++S.roomRefreshSeq;
   try { renderRoom(await send("LeaveRoom")); }
   catch (e) { roomEl("room-error", formatError(e)); roomVisible("room-error", true); }
   finally { S.roomBusy = false; }

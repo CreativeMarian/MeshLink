@@ -11,7 +11,7 @@ MeshLink 是一个面向个人和小团队使用的安全 P2P Mesh 网络工具�
 
 房主创建房间并分配虚拟 IP，最多 32 人通过邀请码/链接加入。公共 MQTT/STUN 仅供信令和地址发现；IPv6/IPv4 实际路径探测，选路、重连和房间内 IP 转发由用户设备完成。不同运营商 CGNAT 下直连并非必然成功。
 
-Windows 安装包从源码本地构建：`powershell -File scripts/build-windows.ps1 -RoomOnly -Installer`（需要 Rust MSVC、VS C++ BuildTools、NSIS；无 NSIS 请省略 -Installer）。见 [ROOM_V2.md](docs/ai/ROOM_V2.md)。
+Windows 安装包从源码本地构建：`powershell -File scripts/build-windows.ps1 -RoomOnly -Installer`（需要 Rust MSVC、VS C++ BuildTools、NSIS；无 NSIS 请省略 -Installer）。见 [ROOM_V2.md](docs/ai/ROOM_V2.md)。首次使用 Wintun 虚拟网卡若遇到权限错误，请退出后以管理员身份启动 MeshLink。
 
 ## 当前功能
 

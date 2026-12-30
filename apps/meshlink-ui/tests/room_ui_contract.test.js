@@ -21,6 +21,7 @@ function el(id) {
 }
 const elements = Object.create(null), get = id=>elements[id] ||= el(id);
 const calls = [];
+let holdStatus=false,finishStatus=null;
 let room = {active:false,state:"IDLE",max_members:32,signal_pool:[{address:"slow.example:8883",rtt_ms:60},{address:"fast.example:8883",rtt_ms:18}]};
 const host = {active:true,state:"CONNECTED",role:"host",code:"ML2-example",local_ip:"10.89.3.1",max_members:32,
   ipv6_available:true,path:"房主直连",members:[{id:"h",ip:"10.89.3.1",path:"房主"},{id:"g",ip:"10.89.3.2",path:"IPv6"}],
@@ -28,7 +29,7 @@ const host = {active:true,state:"CONNECTED",role:"host",code:"ML2-example",local
 const sandbox={console,setTimeout:()=>1,clearTimeout(){},setInterval:()=>1,clearInterval(){},navigator:{clipboard:undefined},confirm:()=>true,
   window:{__MESHLINK_TEST__:{},__TAURI__:{core:{invoke:async(name,args)=>{
     if(name==="ipc_request"){calls.push([args.cmd,args.payload]);switch(args.cmd){
-      case "GetRoomStatus":return {ok:true,data:room};
+      case "GetRoomStatus":if(holdStatus){holdStatus=false;const snapshot=room;return new Promise(resolve=>{finishStatus=()=>resolve({ok:true,data:snapshot});});}return {ok:true,data:room};
       case "CreateRoom":room=host;return {ok:true,data:room};
       case "JoinRoom":room={...host,role:"client",code:null,local_ip:"10.89.3.2"};return {ok:true,data:room};
       case "LeaveRoom":room={active:false,state:"IDLE"};return {ok:true,data:room};
@@ -50,7 +51,8 @@ sandbox.window.document=sandbox.document;sandbox.globalThis=sandbox;vm.createCon
   assert.equal(get("room-service-list").children[0].children[1].textContent,"18 ms");
   assert(!get("room-live").classList.contains("hidden"));
   assert(get("room-idle-services").classList.contains("hidden"));
-  await sandbox.leaveRoom();
+  holdStatus=true;const stale=sandbox.refreshRoom();
+  await sandbox.leaveRoom();finishStatus();await stale;
   assert(get("room-live").classList.contains("hidden"));
   get("room-join-code").value="invalid";
   await sandbox.startRoom("join");
