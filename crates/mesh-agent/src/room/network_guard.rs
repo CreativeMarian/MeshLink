@@ -16,7 +16,11 @@ struct Address { index:u32, ip:String, prefix:u8 }
 #[derive(Clone,Debug,Deserialize,PartialEq,Eq)]
 struct Route { index:u32, alias:String, prefix:String, next:String, metric:u32 }
 #[derive(Clone,Debug,Deserialize)]
-struct Snapshot { adapters:Vec<Adapter>, addresses:Vec<Address>, routes:Vec<Route> }
+struct Snapshot { adapters:Vec<Adapter>, addresses:Vec<Address>, routes:Vec<Route>, ip_interfaces:Vec<IpInterface>, dns:Vec<Dns> }
+#[derive(Clone,Debug,Deserialize,PartialEq,Eq)]
+struct IpInterface { index:u32, family:String, metric:u32, dhcp:String, automatic_metric:String }
+#[derive(Clone,Debug,Deserialize,PartialEq,Eq)]
+struct Dns { index:u32, family:String, servers:Vec<String> }
 
 fn looks_tun(a:&Adapter)->bool {
     let name=a.name.to_ascii_lowercase();
@@ -39,7 +43,13 @@ $r=@(Get-NetRoute -PolicyStore ActiveStore | Where-Object {
 } | ForEach-Object {
     [PSCustomObject]@{index=[int]$_.InterfaceIndex;alias=[string]$_.InterfaceAlias;prefix=[string]$_.DestinationPrefix;next=[string]$_.NextHop;metric=[int]$_.RouteMetric}
 })
-[PSCustomObject]@{adapters=$a;addresses=$i;routes=$r} | ConvertTo-Json -Depth 4 -Compress
+$p=@(Get-NetIPInterface -PolicyStore ActiveStore | ForEach-Object {
+    [PSCustomObject]@{index=[int]$_.InterfaceIndex;family=[string]$_.AddressFamily;metric=[uint32]$_.InterfaceMetric;dhcp=[string]$_.Dhcp;automatic_metric=[string]$_.AutomaticMetric}
+})
+$d=@(Get-DnsClientServerAddress | ForEach-Object {
+    [PSCustomObject]@{index=[int]$_.InterfaceIndex;family=[string]$_.AddressFamily;servers=[string[]]@($_.ServerAddresses | Where-Object { $_ -ne $null -and $_ -ne '' })}
+})
+[PSCustomObject]@{adapters=$a;addresses=$i;routes=$r;ip_interfaces=$p;dns=$d} | ConvertTo-Json -Depth 5 -Compress
 "#)?;
     serde_json::from_str(&raw).map_err(|e|format!("无法读取 Windows 网卡与默认路由快照：{e}"))
 }
@@ -99,6 +109,12 @@ impl NetworkGuard {
             if !now.adapters.iter().any(|a|a.up&&a.guid==prev.guid&&a.index==prev.index){
                 return Err(err(format!("网卡 {} 不再正常连接",prev.name)));
             }
+            for iface in self.original.ip_interfaces.iter().filter(|iface|iface.index==prev.index){
+                if !now.ip_interfaces.contains(iface){return Err(err(format!("网卡 {} 的 DHCP 或接口优先级发生变化",prev.name)));}
+            }
+            for dns in self.original.dns.iter().filter(|dns|dns.index==prev.index){
+                if !now.dns.contains(dns){return Err(err(format!("网卡 {} 的 DNS 设置发生变化",prev.name)));}
+            }
             for ip in self.original.addresses.iter().filter(|ip|ip.index==prev.index){
                 if !now.addresses.contains(ip){return Err(err(format!("网卡 {} 的原有地址 {} 发生变化",prev.name,ip.ip)));}
             }
@@ -108,6 +124,9 @@ impl NetworkGuard {
         }
         if now.routes.iter().any(|r|r.alias.eq_ignore_ascii_case(&self.adapter)||now.adapters.iter().any(|a|owned(a,&self.adapter)&&a.index==r.index)){
             return Err(err("虚拟网卡出现意外默认/分流路由".into()));
+        }
+        if let Some(route)=now.routes.iter().find(|route|!self.original.routes.contains(route)){
+            return Err(err(format!("出现新的默认/分流路由 {} 经 {}",route.prefix,route.alias)));
         }
         if let Some(a)=now.adapters.iter().find(|a|a.up&&!owned(a,&self.adapter)&&looks_tun(a)){
             return Err(err(format!("检测到其他活动 TUN/VPN 网卡 {}",a.name)));
@@ -133,6 +152,8 @@ mod tests{
             adapters:vec![adapter(4,"Ethernet","Intel Ethernet"),adapter(7,"Wi-Fi","Wireless LAN"),adapter(9,"vEthernet","Hyper-V Virtual Ethernet Adapter")],
             addresses:vec![Address{index:4,ip:"192.168.10.147".into(),prefix:24}],
             routes:vec![Route{index:4,alias:"Ethernet".into(),prefix:"0.0.0.0/0".into(),next:"192.168.10.1".into(),metric:0}],
+            ip_interfaces:vec![IpInterface{index:4,family:"IPv4".into(),metric:25,dhcp:"Enabled".into(),automatic_metric:"Enabled".into()}],
+            dns:vec![Dns{index:4,family:"IPv4".into(),servers:vec!["192.168.10.1".into()]}],
         }
     }
     #[test]fn network_guard_allows_only_room_additions(){
@@ -148,6 +169,13 @@ mod tests{
         let mut next=prev.clone();next.addresses.clear();assert!(guard.compare(&next).unwrap_err().contains("原有地址"));
         let mut next=prev.clone();next.routes.clear();assert!(guard.compare(&next).unwrap_err().contains("默认/分流路由"));
         let mut next=prev;next.routes.push(Route{index:12,alias:"MeshLink".into(),prefix:"0.0.0.0/0".into(),next:"0.0.0.0".into(),metric:0});assert!(guard.compare(&next).unwrap_err().contains("意外默认"));
+    }
+    #[test]fn network_guard_preserves_dhcp_dns_and_interface_metric(){
+        let prev=baseline();let guard=NetworkGuard::from_snapshot("MeshLink",prev.clone()).unwrap();
+        let mut next=prev.clone();next.ip_interfaces[0].metric=5;assert!(guard.compare(&next).unwrap_err().contains("优先级"));
+        let mut next=prev.clone();next.ip_interfaces[0].dhcp="Disabled".into();assert!(guard.compare(&next).unwrap_err().contains("DHCP"));
+        let mut next=prev.clone();next.dns[0].servers.clear();assert!(guard.compare(&next).unwrap_err().contains("DNS"));
+        let mut next=prev;next.routes.push(Route{index:7,alias:"Wi-Fi".into(),prefix:"0.0.0.0/0".into(),next:"192.168.20.1".into(),metric:1});assert!(guard.compare(&next).unwrap_err().contains("新的默认"));
     }
     #[test]fn network_guard_refuses_active_foreign_tun_or_name_collision(){
         let mut s=baseline();s.adapters.push(adapter(12,"sing-box","Wintun Userspace Tunnel"));

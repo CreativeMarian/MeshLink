@@ -115,19 +115,8 @@ jobs:
             "Commit: $env:GITHUB_SHA"
             'Extract the inner portable ZIP into a new directory, run MeshLink.exe as administrator.'
             'Use this same preview on hosts and clients; create a room or join with its 8-digit code.'
-            'VM bridge and public MQTT checks are reported separately in this Actions run.'
+            'Preview artifact is uploaded only after the required Windows driver and uplink regression checks pass. Physical Wi-Fi and proxy coexistence still require field verification.'
           ) | Set-Content -Encoding utf8 'dist/ci-check/PREVIEW.txt'
-      - name: Upload Windows client preview for hands-on testing
-        if: success() && steps.release_gate.outputs.publish != 'true'
-        uses: actions/upload-artifact@v4
-        with:
-          name: MeshLink-client-preview-windows-x64
-          retention-days: 7
-          if-no-files-found: error
-          path: |
-            dist/ci-check/MeshLink-room-windows-x64.zip
-            dist/ci-check/MeshLink-room-windows-x64.sha256
-            dist/ci-check/PREVIEW.txt
       - name: Actual Windows Edge layout checks
         if: always()
         shell: pwsh
@@ -153,6 +142,17 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test --locked -p mesh-agent --lib room::bridge::tests::windows_same_lan_transit_forwarding_smoke -- --ignored --test-threads=1 --nocapture
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Upload Windows client preview for hands-on testing
+        if: success() && steps.release_gate.outputs.publish != 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: MeshLink-client-preview-windows-x64
+          retention-days: 7
+          if-no-files-found: error
+          path: |
+            dist/ci-check/MeshLink-room-windows-x64.zip
+            dist/ci-check/MeshLink-room-windows-x64.sha256
+            dist/ci-check/PREVIEW.txt
       - name: Real Windows automatic return NAT (best effort)
         if: always()
         continue-on-error: true

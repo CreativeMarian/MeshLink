@@ -9,7 +9,7 @@
 //!
 //! FFI 结构布局对照 Windows SDK netioapi.h / ws2ipdef.h（ABI 稳定公开结构）。
 
-use crate::api::{NetLuid, ERROR_ALREADY_EXISTS};
+use crate::api::{NetLuid, ERROR_ALREADY_EXISTS, ERROR_INVALID_PARAMETER};
 use crate::error::{OsError, VnicError};
 use std::net::Ipv4Addr;
 
@@ -146,6 +146,7 @@ extern "system" {
     fn GetIpForwardTable2(family: u16, table: *mut *mut MibIpForwardTable) -> OsError;
     fn FreeMibTable(memory: *mut std::ffi::c_void);
     fn ConvertInterfaceLuidToIndex(luid: *const NetLuid, index: *mut u32) -> OsError;
+    fn ConvertInterfaceAliasToLuid(alias: *const u16, luid: *mut NetLuid) -> OsError;
     // Overlay MVP 规格八（/32 对端路由安装/删除）
     fn InitializeIpForwardEntry(row: *mut MibIpForwardRow);
     fn CreateIpForwardEntry2(row: *const MibIpForwardRow) -> OsError;
@@ -159,6 +160,28 @@ const ERROR_NOT_FOUND: OsError = 1168;
 /// RouteProtocolNetMgmt = 3（`route add` 同源；人工管理路由的协议标识）
 const NL_ROUTE_PROTOCOL_NETMGMT: u32 = 3;
 
+// Do not write an IP or route if Windows cannot resolve the interface or
+// if Wintun reports an identity different from the adapter name we requested.
+fn checked_interface_index(luid: NetLuid) -> Result<u32, OsError> {
+    if luid.0 == 0 { return Err(ERROR_INVALID_PARAMETER); }
+    let mut index = 0;
+    let os = unsafe { ConvertInterfaceLuidToIndex(&luid, &mut index) };
+    if os != 0 { return Err(os); }
+    if index == 0 { return Err(ERROR_INVALID_PARAMETER); }
+    Ok(index)
+}
+pub(crate) fn validate_adapter_identity(luid: NetLuid, alias: &str) -> Result<(), VnicError> {
+    let identity_error = |reason| VnicError::ConfigInvalid { field: "adapter_identity", reason };
+    checked_interface_index(luid).map_err(|os| identity_error(format!("无法确定 MeshLink 虚拟网卡接口，未写入 IP 或路由 (os={os})")))?;
+    let wide:Vec<u16> = alias.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut from_alias = NetLuid::default();
+    let os = unsafe { ConvertInterfaceAliasToLuid(wide.as_ptr(), &mut from_alias) };
+    if os != 0 || from_alias != luid {
+        return Err(identity_error(format!("MeshLink 虚拟网卡名称与系统接口标识不一致，已取消配置 (os={os})")));
+    }
+    Ok(())
+}
+
 /// 在指定接口上配置 IPv4 单播地址（on-link prefix）。
 ///
 /// 返回值语义：
@@ -169,19 +192,13 @@ pub fn set_ipv4(luid: NetLuid, ip: Ipv4Addr, prefix_len: u8) -> Result<(), VnicE
     assert!(prefix_len <= 32, "prefix 非法（config 层已校验）");
     // 双填 LUID + InterfaceIndex（SDK 文档说任一即可，但部分 Windows 版本只填 LUID 会
     // 导致 on-link_prefix_length 被误解或 InterfaceIndex=0 引发的怪异行为）。
-    let mut if_index: u32 = 0;
-    let os_conv = unsafe { ConvertInterfaceLuidToIndex(&luid, &mut if_index) };
-    if os_conv != 0 {
-        tracing::warn!(target: "vnic", "ConvertInterfaceLuidToIndex 失败(os={os_conv})，仅填 LUID");
-    }
+    let if_index = checked_interface_index(luid).map_err(|os| VnicError::IpConfigurationFailed { ip: ip.to_string(), os })?;
 
     let mut row = MibUnicastIpAddressRow::default();
     unsafe { InitializeUnicastIpAddressEntry(&mut row) };
     row.address = SockaddrInet::new_ipv4(ip);
     row.interface_luid = luid.0;
-    if os_conv == 0 {
-        row.interface_index = if_index;
-    }
+    row.interface_index = if_index;
     row.on_link_prefix_length = prefix_len;
     row.prefix_origin = NL_PREFIX_ORIGIN_MANUAL;
     row.suffix_origin = NL_SUFFIX_ORIGIN_MANUAL;
@@ -200,7 +217,7 @@ pub fn set_ipv4(luid: NetLuid, ip: Ipv4Addr, prefix_len: u8) -> Result<(), VnicE
             if i % 8 == 0 { out.push_str(&format!(" {i:02X}:")); }
             out.push_str(&format!("{b:02X}"));
         }
-        out.push_str(&format!(" | if_index={if_index} conv_os={os_conv}"));
+        out.push_str(&format!(" | if_index={if_index}"));
         tracing::debug!(target: "vnic", "{out}");
     }
 
@@ -401,11 +418,10 @@ fn build_host_route_row(luid: NetLuid, peer_ip: Ipv4Addr) -> (MibIpForwardRow, O
     build_route_row(luid,peer_ip,32)
 }
 fn build_route_row(luid:NetLuid,peer_ip:Ipv4Addr,prefix:u8)->(MibIpForwardRow,OsError){
-    let mut if_index: u32 = 0;
-    let os_conv = unsafe { ConvertInterfaceLuidToIndex(&luid, &mut if_index) };
-    if os_conv != 0 {
-        tracing::warn!(target: "vnic", "ConvertInterfaceLuidToIndex 失败(os={os_conv})，仅填 LUID");
-    }
+    let (if_index, os_conv) = match checked_interface_index(luid) {
+        Ok(index) => (index,0),
+        Err(os) => (0,os),
+    };
 
     let mut row: MibIpForwardRow = unsafe { std::mem::zeroed() };
     unsafe { InitializeIpForwardEntry(&mut row) };
@@ -433,7 +449,8 @@ fn build_route_row(luid:NetLuid,peer_ip:Ipv4Addr,prefix:u8)->(MibIpForwardRow,Os
 /// 幂等：该路由已存在（ERROR_OBJECT_ALREADY_EXISTS）→ `Ok(())`。
 /// 其它失败 → `RouteConfigurationFailed`（携带 OS 错误码）。
 pub fn set_host_route(luid: NetLuid, peer_ip: Ipv4Addr) -> Result<(), VnicError> {
-    let (row, _) = build_host_route_row(luid, peer_ip);
+    let (row, os) = build_host_route_row(luid, peer_ip);
+    if os != 0 { return Err(VnicError::RouteConfigurationFailed { os }); }
     let os = unsafe { CreateIpForwardEntry2(&row) };
     match os {
         0 => {
@@ -462,7 +479,8 @@ pub fn set_host_route(luid: NetLuid, peer_ip: Ipv4Addr) -> Result<(), VnicError>
 ///
 /// 幂等：路由不存在（ERROR_NOT_FOUND / 接口已消失）→ `Ok(())`。
 pub fn remove_host_route(luid: NetLuid, peer_ip: Ipv4Addr) -> Result<(), VnicError> {
-    let (row, _) = build_host_route_row(luid, peer_ip);
+    let (row, os) = build_host_route_row(luid, peer_ip);
+    if os != 0 { return Err(VnicError::RouteConfigurationFailed { os }); }
     let os = unsafe { DeleteIpForwardEntry2(&row) };
     match os {
         0 => {
@@ -485,13 +503,15 @@ pub fn remove_host_route(luid: NetLuid, peer_ip: Ipv4Addr) -> Result<(), VnicErr
 
 /// Explicit Room LAN route only. Keep the existing host-route API unchanged.
 pub fn set_room_lan_route(luid:NetLuid,subnet:Ipv4Addr,prefix:u8)->Result<(),VnicError>{
-    let (row,_)=build_route_row(luid,subnet,prefix);
+    let (row,os)=build_route_row(luid,subnet,prefix);
+    if os!=0{return Err(VnicError::RouteConfigurationFailed{os});}
     let os=unsafe{CreateIpForwardEntry2(&row)};
     if os==0||os==ERROR_OBJECT_ALREADY_EXISTS||os==ERROR_ALREADY_EXISTS{Ok(())}
     else{Err(VnicError::RouteConfigurationFailed{os})}
 }
 pub fn remove_room_lan_route(luid:NetLuid,subnet:Ipv4Addr,prefix:u8)->Result<(),VnicError>{
-    let (row,_)=build_route_row(luid,subnet,prefix);
+    let (row,os)=build_route_row(luid,subnet,prefix);
+    if os!=0{return Err(VnicError::RouteConfigurationFailed{os});}
     let os=unsafe{DeleteIpForwardEntry2(&row)};
     if os==0||os==ERROR_NOT_FOUND{Ok(())}else{Err(VnicError::RouteConfigurationFailed{os})}
 }
@@ -525,6 +545,18 @@ pub fn check_room_lan_routes(luid:u64,subnet:Ipv4Addr,prefix:u8)->Result<(),Vnic
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn invalid_interface_identity_is_rejected_before_network_writes() {
+        let invalid = NetLuid(0);
+        let ip = Ipv4Addr::new(192,168,10,155);
+        assert!(validate_adapter_identity(invalid,"MeshLink").is_err());
+        assert!(matches!(set_ipv4(invalid,ip,24), Err(VnicError::IpConfigurationFailed{os:ERROR_INVALID_PARAMETER,..})));
+        assert!(matches!(set_host_route(invalid,ip), Err(VnicError::RouteConfigurationFailed{os:ERROR_INVALID_PARAMETER})));
+        assert!(matches!(set_room_lan_route(invalid,ip,32), Err(VnicError::RouteConfigurationFailed{os:ERROR_INVALID_PARAMETER})));
+        assert!(matches!(remove_host_route(invalid,ip), Err(VnicError::RouteConfigurationFailed{os:ERROR_INVALID_PARAMETER})));
+        assert!(matches!(remove_room_lan_route(invalid,ip,32), Err(VnicError::RouteConfigurationFailed{os:ERROR_INVALID_PARAMETER})));
+    }
 
     #[test]
     fn sockaddr_inet_layout_matches_abi() {

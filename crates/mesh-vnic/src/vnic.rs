@@ -387,6 +387,8 @@ impl MeshVnic {
         //    置为 Connected，TCP/IP 栈才会为 set_ipv4 自动生成 on-link /{prefix} 子网路由
         //    （验收要求的 Overlay LAN on-link 路由）。
         let session = Arc::new(WintunSession::start(&adapter, config.ring_capacity)?);
+        // Reconfirm after media comes up, immediately before the first IP write.
+        crate::ip_config::validate_adapter_identity(luid, &config.adapter_name)?;
 
         // 4. IPv4 配置（IP Helper API；重复 IP 幂等成功）
         match crate::ip_config::set_ipv4(luid, config.virtual_ip, config.prefix_len) {
@@ -510,6 +512,7 @@ impl MeshVnic {
             field: "vnic.luid",
             reason: "VNIC 未启动，无法安装路由".into(),
         })?);
+        crate::ip_config::validate_adapter_identity(luid, &self.config.adapter_name)?;
         crate::ip_config::set_host_route(luid, peer)?;
         let mut routes = self.peer_routes.lock().expect("peer_routes 锁中毒");
         if !routes.contains(&peer) {
@@ -537,6 +540,7 @@ impl MeshVnic {
         }else if crate::ip_config::local_ipv4_interfaces()?.iter().any(|(ip,_,_)|*ip==subnet){
             return Err(invalid("游戏服务器 IP 与客户端本机 IP 相同，不能覆盖".into()));
         }
+        crate::ip_config::validate_adapter_identity(luid,&self.config.adapter_name)?;
         crate::ip_config::check_room_lan_routes(luid.0,subnet,prefix)?;
         crate::ip_config::set_room_lan_route(luid,subnet,prefix)?;
         routes.push((subnet,prefix));Ok(())

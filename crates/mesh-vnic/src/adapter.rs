@@ -38,11 +38,12 @@ use crate::error::VnicError;
 use std::sync::Arc;
 
 /// 同名 Adapter 冲突判定（WintunCreateAdapter 返回 OS ERROR_ALREADY_EXISTS）。
-pub(crate) fn create_error(os: u32, reboot_required: bool) -> VnicError {
+pub(crate) fn create_error(os: u32) -> VnicError {
     if os == ERROR_ALREADY_EXISTS {
         VnicError::AdapterConflict { name: String::new() }
     } else {
-        VnicError::AdapterCreateFailed { os, reboot_required }
+        // Wintun 0.14.1 provides no reboot-required out parameter.
+        VnicError::AdapterCreateFailed { os, reboot_required: matches!(os, 3010 | 1641) }
     }
 }
 
@@ -205,18 +206,16 @@ impl WintunAdapter {
     ) -> Result<Self, VnicError> {
         let name_w = win::str_to_wide(name);
         let tt_w = win::str_to_wide(tunnel_type);
-        let mut reboot_required: i32 = 0;
         let handle = unsafe {
             (library.f.create_adapter)(
                 name_w.as_ptr(),
                 tt_w.as_ptr(),
                 requested_guid.map_or(std::ptr::null(), |g| g as *const Guid),
-                &mut reboot_required,
             )
         };
         if handle.is_null() {
             let os = unsafe { win::GetLastError() };
-            let mut err = create_error(os, reboot_required != 0);
+            let mut err = create_error(os);
             if let VnicError::AdapterConflict { name: n } = &mut err {
                 *n = name.to_string();
             }
@@ -276,12 +275,10 @@ impl WintunAdapter {
         // 通过内部函数表访问（借用 library 函数表）
         let f: &WintunFunctions = &self._library.f;
         let mut luid = NetLuid::default();
-        let ok = unsafe { (f.get_adapter_luid)(self.handle, &mut luid) };
-        if ok == 0 {
-            Err(VnicError::AdapterOpenFailed { name: self.name.clone(), os: unsafe { win::GetLastError() } })
-        } else {
-            Ok(luid)
-        }
+        // Official API returns void. Reading a nonexistent BOOL return is UB.
+        unsafe { (f.get_adapter_luid)(self.handle, &mut luid) };
+        crate::ip_config::validate_adapter_identity(luid, &self.name)?;
+        Ok(luid)
     }
 }
 

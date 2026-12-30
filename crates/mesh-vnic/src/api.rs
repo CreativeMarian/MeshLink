@@ -291,18 +291,19 @@ type LoggerCallback = extern "system" fn(level: i32, timestamp: u64, message: *c
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct WintunFunctions {
-    pub create_adapter: unsafe extern "system" fn(*const u16, *const u16, *const Guid, *mut i32) -> WintunAdapterHandle,
+    // Match the bundled wintun.h (0.14.1), not the older 4-argument API.
+    pub create_adapter: unsafe extern "system" fn(*const u16, *const u16, *const Guid) -> WintunAdapterHandle,
     pub open_adapter: unsafe extern "system" fn(*const u16) -> WintunAdapterHandle,
     pub close_adapter: unsafe extern "system" fn(WintunAdapterHandle),
-    pub delete_driver: unsafe extern "system" fn(*mut i32) -> i32,
-    pub get_adapter_luid: unsafe extern "system" fn(WintunAdapterHandle, *mut NetLuid) -> i32,
+    pub delete_driver: unsafe extern "system" fn() -> i32,
+    pub get_adapter_luid: unsafe extern "system" fn(WintunAdapterHandle, *mut NetLuid),
     pub get_running_driver_version: unsafe extern "system" fn() -> u32,
     pub set_logger: unsafe extern "system" fn(Option<LoggerCallback>),
     pub start_session: unsafe extern "system" fn(WintunAdapterHandle, u32) -> WintunSessionHandle,
     pub end_session: unsafe extern "system" fn(WintunSessionHandle),
     pub get_read_wait_event: unsafe extern "system" fn(WintunSessionHandle) -> Handle,
     pub receive_packet: unsafe extern "system" fn(WintunSessionHandle, *mut u32) -> *mut u8,
-    pub release_receive_packet: unsafe extern "system" fn(WintunSessionHandle, *mut u8),
+    pub release_receive_packet: unsafe extern "system" fn(WintunSessionHandle, *const u8),
     pub allocate_send_packet: unsafe extern "system" fn(WintunSessionHandle, u32) -> *mut u8,
     pub send_packet: unsafe extern "system" fn(WintunSessionHandle, *const u8),
 }
