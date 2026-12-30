@@ -17,8 +17,27 @@ jobs:
   verify:
     runs-on: windows-latest
     timeout-minutes: 45
+    outputs:
+      publish: ${{ steps.release_gate.outputs.publish }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Determine explicit v0.2.0 release push
+        id: release_gate
+        shell: pwsh
+        env:
+          RELEASE_BASE: ${{ github.event.before }}
+        run: |
+          $publish = $false
+          if ($env:GITHUB_REF -eq 'refs/heads/codex/m1-3b-path-manager-prep' -and $env:GITHUB_EVENT_NAME -eq 'push') {
+            $changed = @(git diff --name-only $env:RELEASE_BASE $env:GITHUB_SHA -- releases/v0.2.0.md)
+            if ($LASTEXITCODE -ne 0) { throw 'Cannot determine release push' }
+            $publish = $changed -contains 'releases/v0.2.0.md'
+            if ($publish -and ((Get-Content apps/meshlink-ui/tauri.conf.json -Raw | ConvertFrom-Json).version -ne '0.2.0')) { throw 'Release version mismatch' }
+          }
+          "publish=$($publish.ToString().ToLowerInvariant())" >> $env:GITHUB_OUTPUT
       - name: Install pinned project toolchain
         shell: pwsh
         run: |
@@ -56,7 +75,17 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test --locked -p transport-n2n --test n2n_e2e -- --test-threads=1
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - name: Build local Windows x64 package (no upload)
+      - name: Install NSIS for the explicit release
+        if: steps.release_gate.outputs.publish == 'true'
+        shell: pwsh
+        run: |
+          $path = Join-Path ${env:ProgramFiles(x86)} 'NSIS\makensis.exe'
+          if (!(Get-Command makensis.exe -ErrorAction SilentlyContinue) -and !(Test-Path $path)) {
+            choco install nsis.install --version=3.13.0 -y --no-progress
+            if ($LASTEXITCODE -ne 0) { throw "NSIS installation failed ($LASTEXITCODE)" }
+          }
+          if (!(Get-Command makensis.exe -ErrorAction SilentlyContinue) -and !(Test-Path $path)) { throw 'NSIS not found after install' }
+      - name: Build Windows x64 packages
         if: always()
         shell: pwsh
         run: |
@@ -92,3 +121,92 @@ jobs:
         run: |
           cargo test --locked -p mesh-agent --lib room::signal::tests::public_pool_broker_probe -- --ignored --nocapture
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Verify the release installer and collect public assets
+        if: success() && steps.release_gate.outputs.publish == 'true'
+        shell: pwsh
+        run: |
+          $zip = Resolve-Path 'dist/ci-check/MeshLink-room-windows-x64.zip'
+          $setup = Resolve-Path 'dist/ci-check/MeshLink-room-windows-x64-setup.exe'
+          $smoke = Join-Path $env:RUNNER_TEMP 'MeshLink-setup-smoke'
+          $unpack = Join-Path $env:RUNNER_TEMP 'MeshLink-portable-smoke'
+          $required = @('MeshLink.exe','mesh-agent.exe','wintun.dll','WINTUN-LICENSE.txt','ROOM_V2.md','register-room-link.ps1')
+          Expand-Archive $zip.Path -DestinationPath $unpack -Force
+          foreach ($file in $required) {
+            if (!(Test-Path (Join-Path $unpack $file) -PathType Leaf)) { throw "Portable missing $file" }
+          }
+          $process = Start-Process -FilePath $setup.Path -ArgumentList "/S /D=$smoke" -PassThru -Wait
+          if ($process.ExitCode -ne 0) { throw "Setup failed: $($process.ExitCode)" }
+          foreach ($file in $required) {
+            if (!(Test-Path (Join-Path $smoke $file) -PathType Leaf)) { throw "Installer missing $file" }
+          }
+          $key = 'HKCU:\Software\Classes\meshlink\shell\open\command'
+          $expected = '"' + (Join-Path $smoke 'MeshLink.exe') + '" "%1"'
+          if ((Get-Item $key).GetValue('') -ne $expected) { throw 'Installer did not register the invitation URL protocol' }
+          $uninstaller = Join-Path $smoke 'Uninstall.exe'
+          $process = Start-Process -FilePath $uninstaller -ArgumentList '/S' -PassThru -Wait
+          if ($process.ExitCode -ne 0) { throw "Uninstall failed: $($process.ExitCode)" }
+          for ($i=0; $i -lt 20 -and ((Test-Path $key) -or (Test-Path (Join-Path $smoke 'MeshLink.exe'))); $i++) {
+            Start-Sleep -Milliseconds 250
+          }
+          if ((Test-Path $key) -or (Test-Path (Join-Path $smoke 'MeshLink.exe'))) { throw 'Uninstall did not remove the URL handler or app' }
+          Write-Host 'Installer install/uninstall and invitation registration PASS'
+          $dest = 'dist/release'
+          New-Item -ItemType Directory -Force $dest | Out-Null
+          $files = @('MeshLink-v0.2.0-Windows-x64-Portable.zip','MeshLink-v0.2.0-Windows-x64-Setup.exe')
+          Copy-Item $zip.Path (Join-Path $dest $files[0])
+          Copy-Item $setup.Path (Join-Path $dest $files[1])
+          $lines = @($files | ForEach-Object { "$((Get-FileHash (Join-Path $dest $_) -Algorithm SHA256).Hash.ToLowerInvariant())  $_" })
+          [IO.File]::WriteAllText((Join-Path (Resolve-Path $dest).Path 'SHA256SUMS.txt'),($lines -join "`n") + "`n",[Text.Encoding]::ASCII)
+          Get-ChildItem $dest -File | Select-Object Name,Length
+      - name: Stage verified v0.2.0 public release assets
+        if: success() && steps.release_gate.outputs.publish == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: meshlink-v0.2.0-release
+          if-no-files-found: error
+          retention-days: 7
+          path: |
+            dist/release/MeshLink-v0.2.0-Windows-x64-Portable.zip
+            dist/release/MeshLink-v0.2.0-Windows-x64-Setup.exe
+            dist/release/SHA256SUMS.txt
+
+  publish:
+    needs: verify
+    if: needs.verify.outputs.publish == 'true' && needs.verify.result == 'success'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      actions: read
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: meshlink-v0.2.0-release
+          path: release-assets
+      - name: Verify checksums and publish v0.2.0
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag=v0.2.0
+          files=(MeshLink-v0.2.0-Windows-x64-Portable.zip MeshLink-v0.2.0-Windows-x64-Setup.exe SHA256SUMS.txt)
+          (cd release-assets && sha256sum -c SHA256SUMS.txt)
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Release $tag already exists; refusing to overwrite it." >&2
+            exit 1
+          fi
+          gh release create "$tag" "release-assets/${files[0]}" "release-assets/${files[1]}" "release-assets/${files[2]}" \
+            --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --title "MeshLink v0.2.0 · Room v2" --notes-file releases/v0.2.0.md --draft
+          gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json isDraft,targetCommitish,assets > release.json
+          jq -e --arg sha "$GITHUB_SHA" '.isDraft and .targetCommitish == $sha and (.assets | length == 3)' release.json
+          for file in "${files[@]}"; do
+            size="$(stat -c %s "release-assets/$file")"
+            jq -e --arg name "$file" --argjson size "$size" 'any(.assets[]; .name == $name and .size == $size)' release.json
+          done
+          gh release edit "$tag" --repo "$GITHUB_REPOSITORY" --draft=false --latest
+          gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json url,isDraft,isPrerelease,assets

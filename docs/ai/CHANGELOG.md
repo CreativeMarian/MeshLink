@@ -1,5 +1,12 @@
 # MeshLink Changelog
 
+## v0.2.0 — Room v2（2026-12-30）
+
+- 房主自主管理多人房间，最多 32 节点，通过连接码或 `meshlink://room/ML2-…` 链接加入。
+- 公共信令/STUN 启动自动更新、实测排名、IPv6 优先与 IPv4 故障切换、90 秒恢复窗口内保留虚拟 IP；不启用第三方数据中继。
+- 玻璃质感仪表盘，真实连接状态、成员列表、延迟、信令排名和路径切换；支持虚拟 IPv4 内广播/组播。
+- Windows x64 便携版和 NSIS 安装包发布流程包含校验和、真实虚拟网卡烟测以及安装/卸载烟测；实际跨运营商 CGNAT 与具体游戏仍需实机验证。
+
 ## 2026-12-30 — Room v2 stability and Windows acceptance
 
 - 修复诊断 JSON macro 编译错误；Windows 全 workspace check 和 release 编译通过。

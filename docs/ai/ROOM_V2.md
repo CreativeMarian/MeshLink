@@ -30,7 +30,7 @@ IPv4 使用当前房间真实 socket 获取 STUN 外网映射并双方主动打�
 ## 验证状态
 Windows GitHub Actions run 52775509576（commit 75a130d）已通过 workspace check、IPC 19、overlay-router 16、Room 10、N2N 3、五套 UI 契约及 release 编译。Room 测试包含 32 节点真实本机 UDP+MockOverlay、房间满员第 33 人拒绝、IPv6 故障切换至 IPv4 后恢复、主动断开重连保持虚拟 IP、广播/组播扇出。
 后续 Windows run 52779360461 已验证实际 Edge 1160×780 和 640×780 布局、真实 Wintun 广播/组播烟测；IPC 偶发问题发现并修正（ERROR_PIPE_CONNECTED 实际为 535，新增抢先连接、立即停止回归）。Windows run 52780649065 已通过 IPC 21、overlay-router 16、mesh-vnic 34、Tauri UI Rust 11、Room 10、Edge 布局和真实 Wintun 测试；实际公共 MQTT 回环测得 EMQX 76.4ms、HiveMQ 95.8ms（仅该运行机当时测量）。多 Agent IPC 测试暴露启动期间 WinError 2，已增加有界重试和回归；新 CI 结果以 Actions 记录为准。跨运营商/双 CGNAT 和真实游戏联机仍需用户两地设备，不以本机 mock 测试替代。
-构建脚本本地生成 ZIP/SHA256，已装 NSIS 时可通过 -Installer 生成安装包；CI 不上传二进制或公开发布产物。
+构建脚本本地生成 ZIP/SHA256，已装 NSIS 时可通过 -Installer 生成安装包。普通开发 CI 不发布产物；正式版本通过单独的受限发布步骤生成 Windows x64 安装包、便携包及 SHA256 校验清单，经验证后发布到 GitHub Releases。
 
 建议在 Windows 项目根目录执行：
 ```powershell

@@ -1,5 +1,11 @@
 # MeshLink Current Status
 
+## v0.2.0 正式发布基线
+
+- Windows 验证 run 52781940961 已通过 workspace check、IPC 22、overlay-router 16、mesh-vnic 34、Tauri Rust UI 12、Room 10、三 Agent IPC 1、N2N 3、真实 Wintun 1、公共 MQTT 1，合计 100 项；五套 Node 前端测试、两种窗口 Edge 布局和 release 便携 ZIP 构建通过。
+- 公共信令实测 EMQX 71.5ms、HiveMQ 97.8ms（仅该 Windows runner 当时测量）；真实跨运营商双 CGNAT 和具体游戏仍待用户设备实测。房主为唯一房间服务端，公共服务不转发数据。
+- v0.2.0 发布由独立 GitHub Actions 门禁生成 Windows x64 便携版与 NSIS 安装包，自动安装/卸载烟测、校验和验证后才生成正式 Release；不取代实际用户联机验收。
+
 
 ## 开发分支变更（2026-12-30，Windows CI 通过核心验证）
 
@@ -15,7 +21,7 @@
 
 ## Current Version
 
-v0.1.0
+v0.2.0
 
 
 ## Completed Milestones
