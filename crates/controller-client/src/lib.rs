@@ -773,6 +773,16 @@ impl Client {
 
     // ---- 传输层 ----
 
+    /// 获取公开的文本目录（例如公共 STUN 列表）；不带设备 credential。
+    /// 复用现有 HTTPS、系统代理、响应大小上限与 TLS 验证。
+    pub fn get_public_text(&self, path: &str) -> ApiResult<String> {
+        if self.scheme != Scheme::Https || !path.starts_with('/') || path.chars().any(char::is_whitespace) {
+            return Err(ApiError::transport("公共目录须使用 HTTPS 及有效路径"));
+        }
+        let payload = self.call_with_accept("GET", path, None, None, "text/plain")?;
+        String::from_utf8(payload).map_err(|_| ApiError::transport("公共目录不是 UTF-8 文本"))
+    }
+
     fn request<T: for<'de> Deserialize<'de>>(
         &self,
         method: &str,
@@ -793,8 +803,19 @@ impl Client {
         credential: Option<&str>,
         body: Option<&[u8]>,
     ) -> ApiResult<Vec<u8>> {
+        self.call_with_accept(method, path, credential, body, "application/json")
+    }
+
+    fn call_with_accept(
+        &self,
+        method: &str,
+        path: &str,
+        credential: Option<&str>,
+        body: Option<&[u8]>,
+        accept: &str,
+    ) -> ApiResult<Vec<u8>> {
         let mut req = format!(
-            "{method} {path} HTTP/1.1\r\nHost: {}:{}\r\nUser-Agent: {USER_AGENT}\r\nAccept: application/json\r\nConnection: close\r\n",
+            "{method} {path} HTTP/1.1\r\nHost: {}:{}\r\nUser-Agent: {USER_AGENT}\r\nAccept: {accept}\r\nConnection: close\r\n",
             self.host, self.port
         );
         if let Some(cred) = credential {

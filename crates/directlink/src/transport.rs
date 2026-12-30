@@ -20,7 +20,7 @@ use crate::crypto::{self, CryptoPolicy, NoiseChannel, RecvOutcome, Role, StaticI
 use crate::ice::agent::{check_request_attrs, check_response, probe_nat_mapping_with, punch_with, Keepalive, NatMapping, NatObservation, PunchConfig, PunchOutcome};
 use crate::ice::candidate::{gather_host_candidates, primary_local_ipv4, Candidate, CandidateKind};
 use crate::ice::mtu::{probe_mtu_with, MtuProbe};
-use crate::ice::stun::{binding_exchange_with, new_txid, StunMessage};
+use crate::ice::stun::{binding_exchange_with, new_txid, StunAttr, StunMessage, BINDING_RESPONSE};
 use async_trait::async_trait;
 use mesh_common::{ErrorCode, MeshError};
 use std::cell::Cell;
@@ -29,7 +29,7 @@ use std::net::{SocketAddr, SocketAddrV4, ToSocketAddrs, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc as std_mpsc;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 use transport_api::{
     Endpoint, HealthSnapshot, Ipv4Packet, PathInfo, PathKind, PeerHints, PeerId, ProbeResult,
@@ -119,12 +119,29 @@ struct Stats {
     noise_msg1_rejected: AtomicU64,
 }
 
+/// 客户端本地实测结果；RTT 只描述到 STUN 服务的探测延迟，不是游戏延迟。
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct RankedStunServer {
+    pub address: SocketAddrV4,
+    pub rtt_ms: f64,
+}
+
+const MAX_STUN_PROBES: usize = 24;
+const MAX_SRFLX_CANDIDATES: usize = 4;
+
+#[derive(Default)]
+struct StunSnapshot {
+    servers: Vec<RankedStunServer>,
+    candidates: Vec<Candidate>,
+}
+
 struct Running {
     socket: Arc<UdpSocket>,
     local_base: SocketAddrV4,
     host_cands: Vec<Candidate>,
-    /// start 后异步填充（需 dispatcher 先行运转以路由响应）
-    srflx: Mutex<Vec<Candidate>>,
+    /// 同一 UDP socket 探测得到的服务排序与反射候选，原子更新。
+    stun: Mutex<StunSnapshot>,
+    stun_probe_lock: Mutex<()>,
     sessions: Mutex<HashMap<PeerId, PeerSession>>,
     params: DirectLinkParams,
     started: std::time::Instant,
@@ -215,7 +232,12 @@ impl DirectLinkTransport {
     /// Observed Mapping 明细，分类保守 Unknown——禁止用一次查询宣称 NAT 行为）。
     pub async fn nat_mapping(&self) -> Option<NatObservation> {
         let running = self.running.lock().unwrap().clone()?;
-        let servers = resolve_servers(&running.params.stun_servers);
+        let mut servers = Vec::new();
+        for server in running.stun.lock().unwrap().servers.iter() {
+            if !servers.iter().any(|a: &SocketAddrV4| a.ip() == server.address.ip()) {
+                servers.push(server.address);
+            }
+        }
         let running2 = running.clone();
         tokio::task::spawn_blocking(move || {
             let _guard = running2.punch_lock.lock().unwrap();
@@ -312,7 +334,7 @@ impl DirectLinkTransport {
     /// 本端 srflx candidate（start 时已 gathering；失败容忍为空）。
     pub fn srflx_candidates(&self) -> Vec<Candidate> {
         match self.running.lock().unwrap().as_ref() {
-            Some(r) => r.srflx.lock().unwrap().clone(),
+            Some(r) => r.stun.lock().unwrap().candidates.clone(),
             None => Vec::new(),
         }
     }
@@ -332,6 +354,23 @@ impl DirectLinkTransport {
             // M0-4R.2 §三：creator 侧证据锚点（等待期起点）
             r.punch_evidence.mark_anchor();
             spawn_stun_refresh(r);
+        }
+    }
+
+    /// 房主从信令获取加入者候选后即发送探测，不必等收到第一个入站包。
+    /// 双端均在 NAT 后时，出站包可为对端建立过滤映射。
+    pub fn send_peer_checks(&self, tag: &str, endpoints: &[Endpoint]) {
+        let running = self.running.lock().unwrap().clone();
+        let Some(running) = running else { return; };
+        if running.accept_tag.lock().unwrap().as_deref() != Some(tag) { return; }
+        let request = check_request_attrs(tag, &[]);
+        let bytes = request.encode();
+        let mut sent = std::collections::HashSet::new();
+        for addr in endpoints.iter().filter_map(parse_endpoint).map(|c| c.addr).take(16) {
+            if sent.insert(addr) {
+                let _ = running.socket.send_to(&bytes, addr);
+                running.punch_evidence.mark_punch_tx();
+            }
         }
     }
 
@@ -366,10 +405,27 @@ impl DirectLinkTransport {
         sessions.get(peer).map(|s| (local, s.remote, s.remote_kind.clone()))
     }
 
-    /// 实际使用的第一个 STUN server（DNS 解析成功者；报告证据用）。
+    /// 当前客户端实际收到有效 Binding Response 的服务，按 RTT 升序。
+    pub fn ranked_stun_servers(&self) -> Vec<RankedStunServer> {
+        match self.running.lock().unwrap().as_ref() {
+            Some(r) => r.stun.lock().unwrap().servers.clone(),
+            None => Vec::new(),
+        }
+    }
+
+    /// 在实际打洞 socket 上重新探测；仅更新候选，不更改已建立的数据通道。
+    /// 传入已解析端点，避免同步 DNS 阻塞 Tokio worker。
+    pub async fn refresh_stun_servers(&self, servers: Vec<SocketAddrV4>) -> Vec<RankedStunServer> {
+        let running = self.running.lock().unwrap().clone();
+        let Some(running) = running else { return Vec::new() };
+        tokio::task::spawn_blocking(move || probe_stun_servers(&running, servers, Duration::from_millis(1200)))
+            .await
+            .unwrap_or_default()
+    }
+
+    /// 实际响应且 RTT 最低的 STUN 服务（报告证据用）。
     pub fn first_stun_server(&self) -> Option<String> {
-        let running = self.running.lock().unwrap().as_ref()?.clone();
-        resolve_servers(&running.params.stun_servers).first().map(|s| s.to_string())
+        self.ranked_stun_servers().first().map(|s| s.address.to_string())
     }
 
     /// M0-4R.2 §三：本端 simultaneous punch 时间证据（诊断字段）。
@@ -381,6 +437,26 @@ impl DirectLinkTransport {
             Some(r) => r.punch_evidence.report(),
             None => serde_json::Value::Null,
         }
+    }
+
+    /// 房间结束：停止对应会话与 accept/身份状态，下一房间可重新保活映射。
+    pub fn clear_peer_session(&self, peer: &PeerId) {
+        let running = self.running.lock().unwrap().clone();
+        let Some(running) = running else { return; };
+        {
+            let mut accept = running.accept_peer.lock().unwrap();
+            if accept.as_ref() == Some(peer) {
+                *accept = None;
+                *running.accept_tag.lock().unwrap() = None;
+            }
+        }
+        running.expected_keys.lock().unwrap().remove(peer);
+        {
+            let mut require = running.require_initiator.lock().unwrap();
+            if require.as_ref() == Some(peer) { *require = None; }
+        }
+        let session = running.sessions.lock().unwrap().remove(peer);
+        drop(session);
     }
 
     /// 停止对指定 peer 的 Keepalive（M0-4R idle mapping 对照组专用：
@@ -520,13 +596,76 @@ impl DirectLinkTransport {
 fn resolve_servers(specs: &[String]) -> Vec<SocketAddrV4> {
     let mut out = Vec::new();
     for s in specs {
-        if let Ok(mut it) = s.to_socket_addrs() {
-            if let Some(SocketAddr::V4(v4)) = it.next() {
-                out.push(v4);
+        if let Ok(it) = s.to_socket_addrs() {
+            for addr in it {
+                if let SocketAddr::V4(v4) = addr {
+                    if !out.contains(&v4) { out.push(v4); }
+                }
             }
         }
     }
     out
+}
+
+/// 同一 socket 并发发出独立 STUN 事务，使用 dispatcher 按 txid 投递到同一接收队列。
+/// 所有候选共用一个固定时间预算，失败不阻塞其它服务。
+fn probe_stun_servers(r: &Running, servers: Vec<SocketAddrV4>, budget: Duration) -> Vec<RankedStunServer> {
+    let _guard = r.stun_probe_lock.lock().unwrap();
+    let (tx, rx) = std_mpsc::channel();
+    let mut pending = HashMap::<[u8; 12], (SocketAddrV4, Instant)>::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut results = Vec::new();
+    let deadline = Instant::now() + budget;
+    for server in servers.into_iter().filter(|s| seen.insert(*s)).take(MAX_STUN_PROBES) {
+        let txid = new_txid();
+        let req = StunMessage::binding_request(txid);
+        r.outstanding.lock().unwrap().insert(txid, tx.clone());
+        let started = Instant::now();
+        if r.socket.send_to(&req.encode(), server).is_ok() {
+            pending.insert(txid, (server, started));
+        } else {
+            r.outstanding.lock().unwrap().remove(&txid);
+        }
+    }
+    drop(tx);
+    while !pending.is_empty() {
+        let until = deadline.saturating_duration_since(Instant::now());
+        if until.is_zero() { break; }
+        let Some((from, buf)) = waiter_recv(&rx, until) else { break; };
+        let Ok(msg) = StunMessage::decode(&buf) else { continue; };
+        let Some(&(server, started)) = pending.get(&msg.txid) else { continue; };
+        if from != server || msg.msg_type != BINDING_RESPONSE { continue; }
+        let mapped = msg.get_xor_mapped().or_else(|| msg.attrs.iter().find_map(|a| match a {
+            StunAttr::Mapped(addr) => Some(*addr),
+            _ => None,
+        }));
+        let Some(mapped) = mapped else { continue; };
+        if mapped.port() == 0 || mapped.ip().is_unspecified() { continue; }
+        pending.remove(&msg.txid);
+        r.outstanding.lock().unwrap().remove(&msg.txid);
+        results.push((started.elapsed(), server, mapped));
+    }
+    {
+        let mut outstanding = r.outstanding.lock().unwrap();
+        for txid in pending.keys() { outstanding.remove(txid); }
+    }
+    results.sort_by_key(|(rtt, addr, _)| (*rtt, *addr));
+    let base = primary_local_ipv4()
+        .map(|ip| SocketAddrV4::new(ip, r.local_base.port()))
+        .unwrap_or(r.local_base);
+    let servers: Vec<_> = results.iter().map(|(rtt, address, _)| RankedStunServer {
+        address: *address,
+        rtt_ms: rtt.as_secs_f64() * 1000.0,
+    }).collect();
+    let mut candidates = Vec::new();
+    for (_, _, mapped) in results.iter().take(MAX_SRFLX_CANDIDATES) {
+        if !candidates.iter().any(|c: &Candidate| c.addr == *mapped) {
+            candidates.push(Candidate::srflx(*mapped, base));
+        }
+    }
+    *r.stun.lock().unwrap() = StunSnapshot { servers: servers.clone(), candidates };
+    tracing::info!(target: "directlink", available = servers.len(), "STUN 服务延迟排序完成");
+    servers
 }
 
 // ---------- M0-4 双向 simultaneous punch 基础件 ----------
@@ -605,35 +744,30 @@ fn wire_to_addr(w: &crate::ice::stun::CandidateWire) -> Option<SocketAddrV4> {
     Some(SocketAddrV4::new(std::net::Ipv4Addr::from(u32::to_be_bytes(w.ip)), w.port))
 }
 
-/// create 端等待期 NAT 映射保活：周期向首个 STUN server 发 Binding Request。
-/// 首个会话建立（sessions 非空）或 transport stop 后退出——会话内 keepalive 接管。
+/// create 等待期间保活实际用于候选的前四个 STUN 映射。
+/// accept tag 变化即结束旧刷新线程，已连接时由会话 keepalive 接管。
 fn spawn_stun_refresh(running: &Arc<Running>) {
     let r = running.clone();
+    let tag = r.accept_tag.lock().unwrap().clone();
     std::thread::Builder::new()
         .name("dl-stun-refresh".into())
         .spawn(move || {
-            let Some(server) = resolve_servers(&r.params.stun_servers).into_iter().next() else {
-                return;
-            };
             loop {
-                if r.dispatcher_stop.load(Ordering::Acquire) || !r.sessions.lock().unwrap().is_empty() {
+                if r.dispatcher_stop.load(Ordering::Acquire)
+                    || !r.sessions.lock().unwrap().is_empty()
+                    || *r.accept_tag.lock().unwrap() != tag
+                {
                     return;
                 }
-                let txid = new_txid();
-                let (tx, rx) = std_mpsc::channel();
-                r.outstanding.lock().unwrap().insert(txid, tx);
-                let req = StunMessage::binding_request(txid);
-                let _ = r.socket.send_to(&req.encode(), server);
-                // 映射漂移记录（EIM 下 XOR-MAPPED 应恒定；漂移说明 NAT 重新分配端口）
-                if let Some((_, buf)) = waiter_recv(&rx, Duration::from_millis(2500)) {
-                    if let Ok(m) = StunMessage::decode(&buf) {
-                        if let Some(mapped) = m.get_xor_mapped() {
-                            tracing::debug!(target: "directlink", mapped = %mapped, "STUN refresh（等待期 NAT 映射保活）");
-                        }
-                    }
+                let servers: Vec<_> = r.stun.lock().unwrap().servers.iter()
+                    .take(MAX_SRFLX_CANDIDATES).map(|s| s.address).collect();
+                if servers.is_empty() { return; }
+                for server in servers {
+                    let txid = new_txid();
+                    let req = StunMessage::binding_request(txid);
+                    let _ = r.socket.send_to(&req.encode(), server);
                 }
-                r.outstanding.lock().unwrap().remove(&txid);
-                std::thread::sleep(Duration::from_secs(20));
+                std::thread::sleep(Duration::from_secs(15));
             }
         })
         .ok();
@@ -663,10 +797,10 @@ fn spawn_reverse_probe(running: &Arc<Running>, first: SocketAddrV4, peer_cands: 
                     std::thread::sleep(Duration::from_millis(wait));
                 }
                 for &t in &targets {
-                    let txid = new_txid();
+                    let req = check_request_attrs(&tag, &[]);
+                    let txid = req.txid;
                     let (tx, rx) = std_mpsc::channel();
                     r.outstanding.lock().unwrap().insert(txid, tx);
-                    let req = check_request_attrs(&tag, &[]);
                     // M0-4R.2 §三：creator 侧首次主动出站即打点（反向出站阶梯起点）
                     r.punch_evidence.mark_punch_tx();
                     let _ = r.socket.send_to(&req.encode(), t);
@@ -1063,7 +1197,8 @@ impl TransportProvider for DirectLinkTransport {
             socket: sock.clone(),
             local_base,
             host_cands,
-            srflx: Mutex::new(Vec::new()),
+            stun: Mutex::new(StunSnapshot::default()),
+            stun_probe_lock: Mutex::new(()),
             sessions: Mutex::new(HashMap::new()),
             params: params.clone(),
             started: std::time::Instant::now(),
@@ -1208,34 +1343,14 @@ impl TransportProvider for DirectLinkTransport {
             .map_err(|e| MeshError::new(ErrorCode::TransportStartFailed, e.to_string()))?;
         *running.dispatcher.lock().unwrap() = Some(dispatcher);
 
-        // srflx gathering（失败容忍：内网/离线仍可 host 直连）——dispatcher 已运转
-        for server in resolve_servers(&params.stun_servers).into_iter().take(2) {
-            let txid = new_txid();
-            let (tx, rx) = std_mpsc::channel();
-            running.outstanding.lock().unwrap().insert(txid, tx);
-            let result = binding_exchange_with(
-                txid,
-                server,
-                |buf| sock.send_to(buf, server),
-                |timeout| waiter_recv(&rx, timeout),
-                Duration::from_millis(500),
-                2,
-            );
-            running.outstanding.lock().unwrap().remove(&txid);
-            match result {
-                Ok(b) => {
-                    tracing::info!(target: "directlink", server = %server, mapped = %b.mapped, "srflx gathering 成功");
-                    // base 用 primary 网卡地址：socket 绑 0.0.0.0 时 local_addr 不含
-                    // 具体 IP（0.0.0.0 不是有效 base，Candidate 证据输出要求真实地址）
-                    let base = primary_local_ipv4()
-                        .map(|ip| SocketAddrV4::new(ip, local_base.port()))
-                        .unwrap_or(local_base);
-                    running.srflx.lock().unwrap().push(Candidate::srflx(b.mapped, base));
-                }
-                Err(e) => {
-                    tracing::warn!(target: "directlink", server = %server, error = ?e, "srflx gathering 失败（容忍）");
-                }
-            }
+        // srflx gathering：失败容忍、并发探测、使用实际 UDP socket；
+        // 同步 DNS 与 STUN 等待移出 Tokio worker。
+        if !params.stun_servers.is_empty() {
+            let r = running.clone();
+            let specs = params.stun_servers.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                probe_stun_servers(&r, resolve_servers(&specs), Duration::from_millis(1200))
+            }).await;
         }
 
         *self.running.lock().unwrap() = Some(running);
@@ -1243,7 +1358,16 @@ impl TransportProvider for DirectLinkTransport {
     }
 
     async fn stop(&self, _timeout: Duration) -> Result<(), MeshError> {
-        *self.running.lock().unwrap() = None; // Drop Running：停 dispatcher、清会话
+        let running = self.running.lock().unwrap().take();
+        if let Some(running) = running {
+            running.dispatcher_stop.store(true, Ordering::Release);
+            // dispatcher 持有 Running 的 Arc，须主动停止并取出线程句柄，而非仅依赖 Drop。
+            let _ = tokio::task::spawn_blocking(move || {
+                let handle = running.dispatcher.lock().unwrap().take();
+                if let Some(h) = handle { let _ = h.join(); }
+                running.sessions.lock().unwrap().clear();
+            }).await;
+        }
         Ok(())
     }
 
@@ -1392,9 +1516,7 @@ impl TransportProvider for DirectLinkTransport {
     }
 
     async fn disconnect_peer(&self, peer: PeerId) -> Result<(), MeshError> {
-        if let Some(running) = self.running.lock().unwrap().as_ref() {
-            running.sessions.lock().unwrap().remove(&peer);
-        }
+        self.clear_peer_session(&peer);
         Ok(())
     }
 
@@ -1535,5 +1657,52 @@ impl TransportProvider for DirectLinkTransport {
 
     async fn subscribe_events(&self, tx: mpsc::Sender<TransportEvent>) {
         *self.events.lock().unwrap() = Some(tx);
+    }
+}
+
+
+#[cfg(test)]
+mod stun_ranking_tests {
+    use super::*;
+
+    fn responder(delay: Duration) -> (SocketAddrV4, std::thread::JoinHandle<()>) {
+        let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        socket.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let SocketAddr::V4(addr) = socket.local_addr().unwrap() else { unreachable!() };
+        let handle = std::thread::spawn(move || {
+            let mut buf = [0u8; 2048];
+            let (n, from) = socket.recv_from(&mut buf).unwrap();
+            let SocketAddr::V4(from) = from else { unreachable!() };
+            let req = StunMessage::decode(&buf[..n]).unwrap();
+            std::thread::sleep(delay);
+            let response = check_response(&req, from).encode();
+            socket.send_to(&response, from).unwrap();
+        });
+        (addr, handle)
+    }
+
+    #[tokio::test]
+    async fn ranks_live_binding_responses_and_discards_stale_reflexive_candidates() {
+        let transport = DirectLinkTransport::new();
+        transport.start(TransportConfig {
+            name: "stun-ranking-test".into(),
+            params: serde_json::json!({"listen_port": 0, "stun_servers": []}),
+        }).await.unwrap();
+        let (fast, fast_handle) = responder(Duration::ZERO);
+        let (slow, slow_handle) = responder(Duration::from_millis(250));
+        let silent = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let SocketAddr::V4(silent_addr) = silent.local_addr().unwrap() else { unreachable!() };
+        let ranked = transport.refresh_stun_servers(vec![slow, silent_addr, fast, fast]).await;
+        fast_handle.join().unwrap();
+        slow_handle.join().unwrap();
+        assert_eq!(ranked.iter().map(|s| s.address).collect::<Vec<_>>(), vec![fast, slow]);
+        assert!(ranked[0].rtt_ms <= ranked[1].rtt_ms);
+        // 两台本地服务观察到的是同一个实际 UDP socket 端口，因此候选只保留一个。
+        assert_eq!(transport.srflx_candidates().len(), 1);
+        assert_eq!(transport.first_stun_server(), Some(fast.to_string()));
+        assert!(transport.refresh_stun_servers(vec![silent_addr]).await.is_empty());
+        assert!(transport.srflx_candidates().is_empty());
+        assert!(transport.first_stun_server().is_none());
+        transport.stop(Duration::from_secs(2)).await.unwrap();
     }
 }

@@ -48,8 +48,12 @@ pub struct AgentConfig {
     pub device_name: Option<String>,
     pub adapter_name: String,
     pub overlay: OverlayKind,
-    /// STUN 列表（同机回环 E2E 留空；实网公网验证时填公网 STUN）。
+    /// 显式 STUN 列表；自动目录与手动覆盖互斥，测试可留空。
     pub stun_servers: Vec<String>,
+    /// 正式客户端默认开启。库/Mock 默认关闭以保证测试无需公网。
+    pub auto_stun: bool,
+    /// 正式客户端默认只允许直连，诊断和旧的中继测试可显式开启。
+    pub allow_data_relay: bool,
     /// joiner 打洞超时（DIRECTLINK_FAILED 判定）。
     pub punch_timeout: Duration,
     /// Noise 握手等待超时。
@@ -82,6 +86,8 @@ impl Default for AgentConfig {
             adapter_name: "MeshLink".into(),
             overlay: OverlayKind::Wintun,
             stun_servers: Vec::new(),
+            auto_stun: false,
+            allow_data_relay: true,
             punch_timeout: Duration::from_secs(30),
             handshake_timeout: Duration::from_secs(30),
             smoke_timeout: Duration::from_secs(15),
@@ -232,6 +238,7 @@ pub(crate) struct AgentCore {
     /// 当前生效的 Controller 地址（SetControllerUrl 后更新；status/cfg 据此读取）。
     pub controller_url: Mutex<String>,
     pub transport: Arc<DirectLinkTransport>,
+    stun_catalog_gate: tokio::sync::Mutex<()>,
     /// M1-2：N2N 第二 TransportProvider（Supernode 池由 Controller Registry 下发）。
     pub n2n: Arc<N2NTransport>,
     /// M1-2：强制传输路径（Auto / DirectLink / N2N）。
@@ -511,7 +518,7 @@ impl AgentCore {
             // P1-3：停掉该 peer 的 keepalive 线程（Keepalive::Drop 置 stop + join），
             // 避免会话结束后 keepalive 继续刷新 NAT 映射/发包（线程残留、日志刷屏）。
             if !s.peer.peer_id.0.is_empty() {
-                self.transport.stop_keepalive(&s.peer.peer_id);
+                self.transport.clear_peer_session(&s.peer.peer_id);
                 self.n2n.stop_keepalive(&s.peer.peer_id);
             }
             if let Err(e) = s.overlay.lock().unwrap().teardown() {
@@ -1001,6 +1008,9 @@ impl AgentCore {
             }
             CommandKind::SetPath { path } => {
                 match PathChoice::parse(&path) {
+                    Some(PathChoice::N2N) if !self.cfg.allow_data_relay => {
+                        let _ = reply.send(error_response(id, "DATA_RELAY_DISABLED", "当前只允许 P2P 直连，不使用公网数据中继"));
+                    }
                     Some(p) => {
                         *self.path.lock().unwrap() = p.clone();
                         let _ = reply.send(ok(serde_json::json!({ "path": p.as_str() })));
@@ -1017,6 +1027,10 @@ impl AgentCore {
                 let _ = reply.send(ok(n2n_status_json(&self)));
             }
             CommandKind::RegisterLocalSupernode { sn_id, host, port, priority } => {
+                if !self.cfg.allow_data_relay {
+                    let _ = reply.send(error_response(id, "DATA_RELAY_DISABLED", "公网数据中继已关闭"));
+                    return;
+                }
                 let client = self.controller();
                 let credential = self.credential();
                 let sn = sn_id.clone();
@@ -1050,7 +1064,9 @@ impl AgentCore {
                 }
             }
             CommandKind::Shutdown => {
+                self.ready.store(false, Ordering::Release);
                 self.teardown_session("shutdown");
+                let _ = self.transport.stop(Duration::from_secs(2)).await;
                 self.set_state(AgentState::Stopped);
                 // M1-1.5：优雅退出清理全部 runtime 临时文件（supervisor 随后删整个目录）。
                 self.runtime.clear_all();
@@ -1132,10 +1148,45 @@ fn valid_code(code: &str) -> bool {
 }
 
 fn wire_candidates(t: &DirectLinkTransport) -> Vec<Candidate> {
-    t.local_candidates()
-        .iter()
+    // Controller 每次最多 16 个候选；保证 srflx 不会因物理/虚拟网卡过多被截掉。
+    let mut hosts = t.local_candidates();
+    hosts.sort_by_key(|c| c.is_virtual);
+    let srflx = t.srflx_candidates();
+    let mut seen = std::collections::HashSet::new();
+    let mut out: Vec<_> = hosts.into_iter().filter(|c| seen.insert(c.addr))
+        .take(16usize.saturating_sub(srflx.len()))
         .map(|c| Candidate { ip: c.addr.ip().to_string(), port: c.addr.port(), kind: "host".into() })
-        .collect()
+        .collect();
+    for c in srflx {
+        if seen.insert(c.addr) && out.len() < 16 {
+            out.push(Candidate { ip: c.addr.ip().to_string(), port: c.addr.port(), kind: "srflx".into() });
+        }
+    }
+    out
+}
+
+async fn refresh_public_stun(core: &AgentCore, new_room: bool) {
+    if !core.cfg.auto_stun { return; }
+    let _guard = core.stun_catalog_gate.lock().await;
+    if new_room {
+        crate::stun_catalog::recheck_for_room(&core.transport, &core.cfg.data_dir).await;
+    } else {
+        crate::stun_catalog::refresh(&core.transport, &core.cfg.data_dir).await;
+    }
+}
+
+async fn periodic_stun_refresh(core: Arc<AgentCore>) {
+    loop {
+        tokio::time::sleep(crate::stun_catalog::REFRESH_INTERVAL).await;
+        // 有活动房间时不更换已发布候选；回到空闲再更新目录。
+        while !(core.ready.load(Ordering::Acquire)
+            && core.snapshot().state == AgentState::Ready
+            && core.session.lock().unwrap().is_none())
+        {
+            tokio::time::sleep(Duration::from_secs(30)).await;
+        }
+        refresh_public_stun(&core, false).await;
+    }
 }
 
 fn endpoints(peers: &[PeerCandidates]) -> Vec<Endpoint> {
@@ -1170,7 +1221,8 @@ pub struct MeshAgent;
 impl MeshAgent {
     /// 启动 Agent（后台 runtime）。返回句柄 + 事件流（事件流交给 mesh-ipc
     /// 广播线程或测试直接消费）。
-    pub fn spawn(cfg: AgentConfig) -> Result<(AgentHandle, std::sync::mpsc::Receiver<Event>), mesh_common::MeshError> {
+    pub fn spawn(mut cfg: AgentConfig) -> Result<(AgentHandle, std::sync::mpsc::Receiver<Event>), mesh_common::MeshError> {
+        if !cfg.stun_servers.is_empty() { cfg.auto_stun = false; }
         // 同步初始化：身份（DPAPI 持久化）+ Controller 客户端 + 传输层对象。
         std::fs::create_dir_all(&cfg.data_dir).map_err(|e| {
             mesh_common::MeshError::new(
@@ -1209,6 +1261,7 @@ impl MeshAgent {
             client: Mutex::new(client),
             controller_url: Mutex::new(cfg.controller_url.clone()),
             transport: transport.clone(),
+            stun_catalog_gate: tokio::sync::Mutex::new(()),
             n2n: n2n.clone(),
             path: Mutex::new(PathChoice::Auto),
             identity: identity.clone(),
@@ -1243,6 +1296,12 @@ impl MeshAgent {
         {
             let core = core.clone();
             runtime.spawn(async move { startup(core).await });
+        }
+
+        // 公共 STUN 目录更新独立于 Controller 轮询，避免周期刷新延迟心跳。
+        if cfg.auto_stun {
+            let core = core.clone();
+            runtime.spawn(async move { periodic_stun_refresh(core).await });
         }
 
         // 后台循环：事件轮询（权威通道）+ 心跳 + 好友/设备在线刷新（M1-1）。
@@ -1430,6 +1489,9 @@ impl AgentHandle {
             "punch_evidence": punch,
             "selected_pair": selected,
             "stun": stun,
+            "stun_auto_update": core.cfg.auto_stun,
+            "stun_services": core.transport.ranked_stun_servers(),
+            "data_relay_allowed": core.cfg.allow_data_relay,
             "overlay": overlay_json,
             // M1-2：当前连接实际路径（directlink | n2n | ""）与 N2N 状态。
             "current_path": snap.current_path,
@@ -1476,6 +1538,25 @@ pub fn spawn_service(
 
 async fn startup(core: Arc<AgentCore>) {
     core.set_state(AgentState::ControllerConnecting);
+    // 传输层（DirectLink UDP socket 由本服务独占持有——规格三）。
+    let params = serde_json::json!({
+        "listen_port": 0,
+        "stun_servers": core.cfg.stun_servers,
+    });
+    if let Err(e) = core
+        .transport
+        .start(TransportConfig { name: "mesh-agent".into(), params })
+        .await
+    {
+        return core.fail("TRANSPORT_START_FAILED", e);
+    }
+    core.transport.configure_noise(core.identity.clone(), core.cfg.network_id.clone());
+    // 在 Controller 连接期间并行刷新公共 STUN，信令不可达也可完成目录自检。
+    let stun_job = {
+        let core = core.clone();
+        tokio::spawn(async move { refresh_public_stun(&core, false).await })
+    };
+
     // healthz 重试（Controller 可能晚于 Agent 启动）。
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
@@ -1544,26 +1625,15 @@ async fn startup(core: Arc<AgentCore>) {
         Err(e) => return core.fail("DEVICE_REGISTER_FAILED", e),
     }
 
-    // 传输层（DirectLink UDP socket 由本服务独占持有——规格三）。
-    let params = serde_json::json!({
-        "listen_port": 0,
-        "stun_servers": core.cfg.stun_servers,
-    });
-    if let Err(e) = core
-        .transport
-        .start(TransportConfig { name: "mesh-agent".into(), params })
-        .await
-    {
-        return core.fail("TRANSPORT_START_FAILED", e);
-    }
-    core.transport.configure_noise(core.identity.clone(), core.cfg.network_id.clone());
+    // 公共目录失败不影响 LAN；READY 前等待本次有界探测完成。
+    let _ = stun_job.await;
 
     core.ready.store(true, Ordering::Release);
     core.set_state(AgentState::Ready);
     // P1-1：软件重启后恢复等待中的 6 位码会话（Controller 验证；未过期则 GetStatus 可恢复展示）。
     AgentCore::restore_session(core.clone()).await;
-    // M1-2：拉取 Controller Supernode Registry → 下发 N2N Supernode 池（非阻塞）。
-    {
+    // 只有显式开放中继的开发/诊断路径才获取 Supernode 池。
+    if core.cfg.allow_data_relay {
         let client = core.controller();
         let cred = core.credential();
         match AgentCore::controller_call(move || client.list_supernodes(&cred)).await {
@@ -1859,13 +1929,14 @@ fn n2n_status_json(core: &Arc<AgentCore>) -> serde_json::Value {
 impl AgentCore {
     /// Auto 路径 + N2N 池可用时允许 DirectLink → N2N 自动回退。
     fn auto_fallback_ready(&self) -> bool {
-        *self.path.lock().unwrap() == PathChoice::Auto && !self.n2n.supernodes().is_empty()
+        self.cfg.allow_data_relay && *self.path.lock().unwrap() == PathChoice::Auto && !self.n2n.supernodes().is_empty()
     }
 }
 
 /// creator：DirectLink 建链失败（Auto）→ 清理 DirectLink 会话资源后转 N2N creator。
 async fn creator_fallback_to_n2n(core: Arc<AgentCore>, view: SessionView, friend: bool, code: &str, msg: String) {
     if !core.auto_fallback_ready() {
+        let msg = if !core.cfg.allow_data_relay { format!("{msg}；当前仅直连模式，运营商 NAT 可能不支持本次穿透") } else { msg };
         core.fail(code, msg);
         return;
     }
@@ -1878,6 +1949,7 @@ async fn creator_fallback_to_n2n(core: Arc<AgentCore>, view: SessionView, friend
 /// joiner：DirectLink 建链失败（Auto）→ 清理 DirectLink 会话资源后转 N2N joiner。
 async fn joiner_fallback_to_n2n(core: Arc<AgentCore>, view: SessionView, friend: bool, code: &str, msg: String) {
     if !core.auto_fallback_ready() {
+        let msg = if !core.cfg.allow_data_relay { format!("{msg}；当前仅直连模式，运营商 NAT 可能不支持本次穿透") } else { msg };
         core.fail(code, msg);
         return;
     }
@@ -1921,6 +1993,9 @@ async fn creator_flow_with_view(core: Arc<AgentCore>, view: SessionView, friend:
         });
     }
 
+    // 开房时重新确认公网映射，避免使用启动时已过期的 STUN 地址。
+    refresh_public_stun(&core, true).await;
+    if stop.load(Ordering::Acquire) { return core.aborted(); }
     // responder 待命（punch tag = Controller session_id，双端均知）。
     core.transport.start_accepting(peer_id.clone(), session_id.clone());
 
@@ -2005,7 +2080,7 @@ async fn creator_flow_with_view(core: Arc<AgentCore>, view: SessionView, friend:
     }
 
     let _ = core.event_tx.send(Event::PeerFound { peer_device_id: peer_device.clone() });
-    // creator 不主动打洞（对端 joiner 发起）；UX 侧同样进入「建立直连」阶段。
+    // 房主仍作为 responder，但拿到客户端候选即可主动探测，双方 CGNAT 不必只等首个入站包。
     core.set_state(AgentState::Punching);
     let _ = core.event_tx.send(Event::Punching { track: "A".into() });
 
@@ -2013,6 +2088,8 @@ async fn creator_flow_with_view(core: Arc<AgentCore>, view: SessionView, friend:
     // M1-2：DirectLink 建链超时（Auto）→ 自动回退 N2N；强制 DirectLink 则直接失败。
     let deadline = Instant::now() + core.cfg.handshake_timeout;
     let mut announced = false;
+    let mut peer_endpoints = Vec::new();
+    let mut next_check = Instant::now();
     loop {
         if stop.load(Ordering::Acquire) {
             return core.aborted();
@@ -2047,6 +2124,18 @@ async fn creator_flow_with_view(core: Arc<AgentCore>, view: SessionView, friend:
                 "Noise IK 握手超时（DirectLink 路径）".into(),
             )
             .await;
+        }
+        if !announced && Instant::now() >= next_check {
+            if peer_endpoints.is_empty() {
+                let c = client.clone();
+                let cr = cred.clone();
+                let sid = session_id.clone();
+                if let Ok(peers) = AgentCore::controller_call(move || c.get_candidates(&cr, &sid)).await {
+                    peer_endpoints = endpoints(&peers);
+                }
+            }
+            core.transport.send_peer_checks(&session_id, &peer_endpoints);
+            next_check = Instant::now() + Duration::from_millis(500);
         }
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
@@ -2102,6 +2191,9 @@ async fn joiner_flow_with_view(core: Arc<AgentCore>, view: SessionView, friend: 
         });
     }
 
+    // 加入时重新取得本次实际 UDP 映射，再进行候选交换。
+    refresh_public_stun(&core, true).await;
+    if stop.load(Ordering::Acquire) { return core.aborted(); }
     // punch 准备 + 候选上传。
     core.transport.set_punch_session(session_id.clone(), core.transport.punch_candidates_wire());
     let cands = wire_candidates(&core.transport);
@@ -2118,17 +2210,23 @@ async fn joiner_flow_with_view(core: Arc<AgentCore>, view: SessionView, friend: 
         }
     }
 
-    // 拉取 creator 候选。
-    let peers = match AgentCore::controller_call({
-        let c = client.clone();
-        let cr = cred.clone();
-        let sid = session_id.clone();
-        move || c.get_candidates(&cr, &sid)
-    }).await {
-        Ok(p) => p,
-        Err(e) => return core.fail("CANDIDATE_FETCH_FAILED", e),
+    // 房间码可先于房主 STUN 候选上传返回；短暂轮询避免抢跑导致失败。
+    let candidate_deadline = Instant::now() + core.cfg.punch_timeout.min(Duration::from_secs(8));
+    let eps = loop {
+        if stop.load(Ordering::Acquire) { return core.aborted(); }
+        let peers = match AgentCore::controller_call({
+            let c = client.clone();
+            let cr = cred.clone();
+            let sid = session_id.clone();
+            move || c.get_candidates(&cr, &sid)
+        }).await {
+            Ok(p) => p,
+            Err(e) => return core.fail("CANDIDATE_FETCH_FAILED", e),
+        };
+        let eps = endpoints(&peers);
+        if !eps.is_empty() || Instant::now() >= candidate_deadline { break eps; }
+        tokio::time::sleep(Duration::from_millis(400)).await;
     };
-    let eps = endpoints(&peers);
     if eps.is_empty() {
         // M1-2：DirectLink 不可用（无对端候选）→ Auto 自动回退 N2N。
         return joiner_fallback_to_n2n(

@@ -15,6 +15,7 @@ pub mod icmp;
 pub mod overlay;
 pub mod runtime;
 pub mod state;
+mod stun_catalog;
 
 pub use agent::{spawn_service, AgentConfig, AgentHandle, OverlayKind};
 pub use overlay::{MockOverlay, OverlayBackend, OverlayConfig, WintunOverlay};

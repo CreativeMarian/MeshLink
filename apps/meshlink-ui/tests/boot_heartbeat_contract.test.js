@@ -120,6 +120,20 @@ async function main() {
   check("heartbeat CONNECTED -> conn-local-ip=10.88.0.1", els["conn-local-ip"].textContent === "10.88.0.1", els["conn-local-ip"].textContent);
   check("heartbeat CONNECTED -> conn-path=DirectLink", els["conn-path"].textContent === "DirectLink", els["conn-path"].textContent);
 
+  api.renderDiagnostics({
+    stun: "1.1.1.1:3478", stun_auto_update: true, data_relay_allowed: false,
+    stun_services: [
+      { address: "1.1.1.1:3478", rtt_ms: 12.34 },
+      { address: "8.8.8.8:3478", rtt_ms: 35.6 },
+    ],
+  });
+  const diag = els["diag-body"].innerHTML;
+  check("STUN diagnostics displays both measured RTT values", diag.includes("12.3 ms") && diag.includes("35.6 ms"));
+  check("STUN diagnostics preserves server rank", diag.indexOf("12.3 ms") < diag.indexOf("35.6 ms"));
+  check("STUN diagnostics displays direct-only mode", diag.includes("关闭（仅 P2P 直连）"));
+  api.renderDiagnostics({ stun_services: [] });
+  check("STUN diagnostics tolerates no reachable public services", els["diag-body"].innerHTML.includes("无可用 STUN"));
+
   console.log(fail === 0 ? "\nBOOT HEARTBEAT CONTRACT TESTS PASS" : "\nBOOT HEARTBEAT CONTRACT TESTS FAILED");
   process.exit(fail === 0 ? 0 : 1);
 }

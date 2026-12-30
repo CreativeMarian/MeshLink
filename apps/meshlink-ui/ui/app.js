@@ -11,6 +11,7 @@ const STEP_FIND = 0, STEP_DIRECT = 1, STEP_SECURE = 2, STEP_OVERLAY = 3;
 
 const ERROR_TEXT = {
   DIRECTLINK_FAILED: "无法建立直连。双方网络可能受限，请稍后重试。",
+  DATA_RELAY_DISABLED: "仅允许 P2P 直连，公网数据中继已关闭。",
   SESSION_CODE_INVALID: "连接码无效：必须是 6 位数字。",
   SESSION_NOT_FOUND: "连接码不存在或已过期，请确认后重试。",
   SESSION_EXPIRED: "连接码已过期，请让对方重新创建。",
@@ -1353,7 +1354,16 @@ function renderDiagnostics(d) {
   html += row("当前路径", d.current_path === "n2n" ? "N2N Relay" : d.current_path === "directlink" ? "DirectLink" : "--");
   html += row("对端类型", sel.remote_kind || "--");
   html += row("RTT", rttMs !== null ? rttMs + " ms" : "--");
-  html += row("STUN", d.stun || "未使用（同机/直连）");
+  html += row("STUN", d.stun || "无可用 STUN（仍可尝试局域网直连）");
+  html += row("公共 STUN 自动更新", d.stun_auto_update ? "启动 / 空闲每小时" : "手动或关闭");
+  html += row("公网数据中继", d.data_relay_allowed === false ? "关闭（仅 P2P 直连）" : d.data_relay_allowed === true ? "允许" : "--");
+  if (Array.isArray(d.stun_services) && d.stun_services.length) {
+    html += `<div class="diag-section">可用 STUN 服务（实测延迟升序）</div>`;
+    for (const service of d.stun_services) {
+      const rtt = Number(service.rtt_ms);
+      html += row(service.address, Number.isFinite(rtt) ? rtt.toFixed(1) + " ms" : "--");
+    }
+  }
   html += `<div class="diag-section">Overlay</div>`;
   html += row("Overlay IP", overlay.local_ip || "--");
   html += row("路由", (overlay.peer_routes && overlay.peer_routes.join(" ")) || "--");

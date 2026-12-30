@@ -110,63 +110,52 @@ where
     F: FnMut(&[u8], SocketAddrV4) -> std::io::Result<usize>,
     G: FnMut(Duration) -> Option<(SocketAddrV4, Vec<u8>)>,
 {
-    // 对端候选按优先级降序（host > srflx：LAN 直连优先命中）
-    let mut remotes: Vec<(SocketAddrV4, u32)> = peer_candidates
-        .iter()
-        .map(|c| (c.addr, c.priority()))
-        .collect();
+    // 每轮先发物理 host，再发 srflx 等候选；共享 RTO 窗口。
+    // 不再让多个不可达的私网地址串行耗尽整个打洞时限，饿死公网候选。
+    let mut remotes: Vec<(SocketAddrV4, u32)> = peer_candidates.iter()
+        .map(|c| (c.addr, c.priority())).collect();
     remotes.sort_by(|a, b| b.1.cmp(&a.1));
-    remotes.dedup();
+    let mut unique = std::collections::HashSet::new();
+    remotes.retain(|(addr, _)| unique.insert(*addr));
+    if remotes.is_empty() { return Err(IceError::PunchTimeout { tried: 0 }); }
 
     let deadline = Instant::now() + cfg.window;
-    let mut rounds = 0usize;
-    'outer: loop {
-        if Instant::now() >= deadline {
-            return Err(IceError::PunchTimeout { tried: rounds });
-        }
+    let interval = cfg.rto.max(Duration::from_millis(10)) * cfg.retries.saturating_add(1);
+    let mut tried = 0usize;
+    while Instant::now() < deadline {
+        let mut pending = std::collections::HashMap::new();
         for &(remote, _) in &remotes {
-            rounds += 1;
+            if Instant::now() >= deadline { break; }
+            tried += 1;
             let req = check_request_attrs(punch_tag, extra_attrs);
-            let txid = req.txid;
-            let wire = req.encode();
             let sent_at = Instant::now();
-            if send(&wire, remote).is_err() {
-                continue;
+            if send(&req.encode(), remote).is_ok() {
+                pending.insert(req.txid, (remote, sent_at));
             }
-            // 等本检查响应；期间扮演 server 角色（立即回应对端请求——打洞关键动作）
-            let pair_deadline = Instant::now() + (cfg.rto * (cfg.retries as u32 + 1));
-            while Instant::now() < pair_deadline {
-                let wait = pair_deadline.saturating_duration_since(Instant::now());
-                let Some((from, buf)) = recv(wait.min(Duration::from_millis(50))) else {
-                    continue;
-                };
-                let Ok(msg) = StunMessage::decode(&buf) else { continue };
-                match msg.msg_type {
-                    BINDING_REQUEST => {
-                        let resp = check_response(&msg, from);
-                        let _ = send(&resp.encode(), from);
-                    }
-                    BINDING_RESPONSE => {
-                        if msg.txid != txid {
-                            continue;
-                        }
-                        if let Some(self_mapped) = expected_self {
-                            match msg.get_xor_mapped() {
-                                Some(x) if x == self_mapped => {}
-                                _ => continue, // 映射不匹配——非本端 hole 的响应
-                            }
-                        }
-                        return Ok(PunchOutcome { local_base, remote, rtt: sent_at.elapsed() });
-                    }
-                    _ => {}
+        }
+        let check_deadline = (Instant::now() + interval).min(deadline);
+        while Instant::now() < check_deadline {
+            let wait = check_deadline.saturating_duration_since(Instant::now());
+            let Some((from, buf)) = recv(wait.min(Duration::from_millis(50))) else { continue; };
+            let Ok(msg) = StunMessage::decode(&buf) else { continue; };
+            match msg.msg_type {
+                BINDING_REQUEST => {
+                    let resp = check_response(&msg, from);
+                    let _ = send(&resp.encode(), from);
                 }
-            }
-            if Instant::now() >= deadline {
-                break 'outer;
+                BINDING_RESPONSE => {
+                    let Some(&(_remote, sent_at)) = pending.get(&msg.txid) else { continue; };
+                    if let Some(self_mapped) = expected_self {
+                        if msg.get_xor_mapped() != Some(self_mapped) { continue; }
+                    }
+                    // 事务 ID 匹配且收到真实响应；对端可能是新观察到的 prflx 地址。
+                    return Ok(PunchOutcome { local_base, remote: from, rtt: sent_at.elapsed() });
+                }
+                _ => {}
             }
         }
     }
-    Err(IceError::PunchTimeout { tried: rounds })
+    Err(IceError::PunchTimeout { tried })
 }
 
 /// Keepalive：周期 Binding Request，统计 RTT；连续 miss 达阈值触发 on_down（health 事件）。
@@ -569,5 +558,28 @@ mod tests {
         }
         assert_eq!(ka.miss_status(), (0, 2));
         assert!(rtt.lock().unwrap().is_some());
+    }
+
+    #[test]
+    fn punch_checks_reflexive_candidate_without_waiting_for_unreachable_hosts() {
+        let local = v4([192, 168, 1, 5], 40000);
+        let remote = v4([203, 0, 113, 10], 50000);
+        let mut candidates: Vec<_> = (1..=10).map(|i| Candidate::host(v4([10, 1, 1, i], 50000))).collect();
+        candidates.push(Candidate::srflx(remote, remote));
+        let pending = Arc::new(Mutex::new(None));
+        let sent = pending.clone();
+        let cfg = PunchConfig { rto: Duration::from_millis(250), retries: 1, window: Duration::from_millis(150) };
+        let result = punch_with(
+            move |buf, to| {
+                if to == remote {
+                    let req = StunMessage::decode(buf).unwrap();
+                    *sent.lock().unwrap() = Some((remote, check_response(&req, local).encode()));
+                }
+                Ok(buf.len())
+            },
+            move |_| pending.lock().unwrap().take(),
+            local, &candidates, None, &cfg, "test", &[],
+        ).unwrap();
+        assert_eq!(result.remote, remote);
     }
 }

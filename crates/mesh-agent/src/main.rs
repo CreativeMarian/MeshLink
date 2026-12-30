@@ -39,6 +39,11 @@ fn main() {
             _ => OverlayKind::Wintun,
         };
     }
+    // 正式客户端启动自动更新公开目录。显式 MESHLINK_STUN 覆盖（空串 = 禁用），
+    // Mock 测试不请求互联网。公网数据中继默认禁用，仅供显式开发/诊断开启。
+    cfg.auto_stun = cfg.overlay == OverlayKind::Wintun && std::env::var_os("MESHLINK_STUN").is_none();
+    cfg.allow_data_relay = cfg.overlay == OverlayKind::Mock
+        || std::env::var("MESHLINK_ALLOW_DATA_RELAY").map(|v| v == "1").unwrap_or(false);
     if let Ok(stun) = std::env::var("MESHLINK_STUN") {
         cfg.stun_servers = stun
             .split(',')
