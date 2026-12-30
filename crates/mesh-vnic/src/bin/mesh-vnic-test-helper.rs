@@ -73,7 +73,8 @@ fn fnv1a64(s: &str) -> u64 {
 }
 
 fn mutex_name(adapter: &str) -> String {
-    format!("Global\\MeshLink-Vnic-{:016x}", fnv1a64(adapter))
+    let canonical = if adapter.eq_ignore_ascii_case("MeshLink") { "MeshLink".to_owned() } else { adapter.to_lowercase() };
+    format!("Global\\MeshLink-Vnic-{:016x}", fnv1a64(&canonical))
 }
 
 /// A 用 .177 网段（tests/real_machine.rs 的 TEST_* 常量同款）。

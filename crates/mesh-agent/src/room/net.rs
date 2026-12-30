@@ -11,7 +11,7 @@ pub struct UdpPair {
     v6: Option<UdpSocket>,
     hosts: Vec<SocketAddr>,
     loopback:bool,
-    room_network:Option<(Ipv4Addr,u8)>,
+    room_networks:Vec<(Ipv4Addr,u8)>,
     #[cfg(test)] faults:Option<std::sync::Arc<std::sync::atomic::AtomicU8>>,
     servers: Vec<SocketAddrV4>,
     pending: HashMap<[u8;12],SocketAddrV4>,
@@ -35,7 +35,7 @@ impl UdpPair {
             }
         }
         servers.truncate(4);
-        let mut this=Self{v4,v6,hosts:vec![],loopback,room_network:None,#[cfg(test)] faults:None,servers,pending:HashMap::new(),pending_since:Instant::now(),mapped:HashMap::new()};
+        let mut this=Self{v4,v6,hosts:vec![],loopback,room_networks:vec![],#[cfg(test)] faults:None,servers,pending:HashMap::new(),pending_since:Instant::now(),mapped:HashMap::new()};
         this.refresh_interfaces();this.refresh_stun();
         // 初次 gathering 在房间工作线程运行，不阻塞 GUI。
         let deadline=Instant::now()+Duration::from_millis(1200);
@@ -53,8 +53,11 @@ impl UdpPair {
         (f & (if v6{2}else{1}))!=0
     }
     pub fn exclude_room_network(&mut self,subnet:Ipv4Addr,prefix:u8){
-        self.room_network=Some((subnet,prefix));
+        if !self.room_networks.contains(&(subnet,prefix)){self.room_networks.push((subnet,prefix));}
         self.refresh_interfaces();
+    }
+    fn excluded(&self,addr:SocketAddr)->bool{
+        matches!(addr.ip(),IpAddr::V4(ip) if self.room_networks.iter().any(|&(net,prefix)|super::wire::same_net(ip,net,prefix)))
     }
     pub fn refresh_interfaces(&mut self){
         let p4=self.v4.as_ref().and_then(|s|s.local_addr().ok()).map(|a|a.port());
@@ -68,7 +71,7 @@ impl UdpPair {
                 let name=name.to_lowercase();
                 if name.contains("meshlink")||name.contains("wintun")||name.contains("loopback")||["v2ray","sing-box","mihomo","clash"].iter().any(|s|name.contains(s))||ip.is_loopback(){continue;}
                 // Do not feed the room's own overlay subnet back into its UDP transport.
-                if matches!(ip,IpAddr::V4(v) if v.octets()[..2]==[10,89]||self.room_network.is_some_and(|(net,prefix)|super::wire::same_net(v,net,prefix))){continue;}
+                if matches!(ip,IpAddr::V4(v) if self.room_networks.iter().any(|&(net,prefix)|super::wire::same_net(v,net,prefix))){continue;}
                 if let Some(port)=if ip.is_ipv6(){p6}else{p4}{
                     let a=SocketAddr::new(ip,port);
                     if valid_endpoint(&a)&&!hosts.contains(&a){hosts.push(a);}
@@ -83,7 +86,7 @@ impl UdpPair {
         let mut out:Vec<_>=self.hosts.iter().filter(|a|a.is_ipv6()).take(4).copied().collect();
         out.extend(self.mapped.values().take(4).copied().map(SocketAddr::V4));
         out.extend(self.hosts.iter().filter(|a|a.is_ipv4()).take(4).copied());
-        endpoints(out)
+        endpoints(out.into_iter().filter(|a|!self.excluded(*a)).collect())
     }
     pub fn expire_stun(&mut self){
         if self.pending_since.elapsed()>=Duration::from_secs(2) {
@@ -95,7 +98,7 @@ impl UdpPair {
         for addr in self.servers.clone() {
             let txid=new_txid();
             let req=StunMessage::binding_request(txid).encode();
-            if self.send(SocketAddr::V4(addr),&req).is_ok(){self.pending.insert(txid,addr);}
+            if self.send(SocketAddr::V4(addr),&req).is_ok(){self.pending.insert(txid,addr);}else{self.mapped.remove(&addr);}
         }
     }
     pub fn handle_stun(&mut self,from:SocketAddr,bytes:&[u8])->bool{
@@ -104,6 +107,7 @@ impl UdpPair {
             if let Some(server)=self.pending.get(&msg.txid).copied(){
                 if from==SocketAddr::V4(server){
                     self.pending.remove(&msg.txid);
+                    self.mapped.remove(&server);
                     if let Some(mapped)=msg.get_xor_mapped().or_else(||msg.attrs.iter().find_map(|a|if let StunAttr::Mapped(m)=a{Some(*m)}else{None})){
                         if valid_endpoint(&SocketAddr::V4(mapped)){self.mapped.insert(server,mapped);}
                     }
@@ -113,6 +117,7 @@ impl UdpPair {
         true
     }
     pub fn send(&self,to:SocketAddr,data:&[u8])->io::Result<usize>{
+        if self.excluded(to){return Err(io::Error::new(io::ErrorKind::InvalidInput,"底层 UDP 端点与虚拟网段冲突"));}
         #[cfg(test)] if self.blocked(to.is_ipv6()){return Err(io::Error::new(io::ErrorKind::NetworkUnreachable,"simulated family outage"));}
         let socket=if to.is_ipv6(){self.v6.as_ref()}else{self.v4.as_ref()};
         socket.ok_or_else(||io::Error::new(io::ErrorKind::AddrNotAvailable,"地址族不可用"))?.send_to(data,to)
@@ -126,9 +131,44 @@ impl UdpPair {
         let mut out=Vec::new();let mut buf=[0u8;65507];
         for s in [&self.v6,&self.v4].into_iter().flatten(){
             for _ in 0..per_socket{
-                match s.recv_from(&mut buf){Ok((n,from))=>{#[cfg(test)] if self.blocked(from.is_ipv6()){continue;}out.push((from,buf[..n].to_vec()));},Err(_)=>break,}
+                match s.recv_from(&mut buf){Ok((n,from))=>{if self.excluded(from){continue;}#[cfg(test)] if self.blocked(from.is_ipv6()){continue;}out.push((from,buf[..n].to_vec()));},Err(_)=>break,}
             }
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod tests{
+    use super::*;
+    #[test]
+    fn overlay_endpoint_cannot_reenter_udp_tunnel(){
+        let mut net=UdpPair::bind(vec![],false,true).unwrap();
+        net.exclude_room_network(Ipv4Addr::new(127,0,0,0),8);
+        net.exclude_room_network(Ipv4Addr::new(192,168,10,155),32);
+        assert!(net.excluded("192.168.10.155:12345".parse().unwrap()));
+        assert!(!net.excluded("192.168.10.156:12345".parse().unwrap()));
+        let dest:SocketAddr="127.0.0.1:12345".parse().unwrap();
+        assert_eq!(net.send(dest,b"test").unwrap_err().kind(),io::ErrorKind::InvalidInput);
+        assert!(net.candidates().iter().all(|a|!a.is_ipv4()));
+    }
+
+    #[test]
+    fn stun_failure_or_empty_response_invalidates_old_mapping(){
+        let mut net=UdpPair::bind(vec![],false,true).unwrap();
+        let server:SocketAddrV4="127.0.0.1:12345".parse().unwrap();
+        let mapped:SocketAddrV4="203.0.113.8:4567".parse().unwrap();
+        net.mapped.insert(server,mapped);
+        let txid=[4;12];
+        net.pending.insert(txid,server);
+        let response=StunMessage{msg_type:BINDING_RESPONSE,txid,attrs:vec![]}.encode();
+        assert!(net.handle_stun(SocketAddr::V4(server),&response));
+        assert!(!net.mapped.contains_key(&server));
+        net.mapped.insert(server,mapped);
+        net.servers.push(server);
+        net.exclude_room_network(Ipv4Addr::LOCALHOST,32);
+        net.refresh_stun();
+        assert!(!net.mapped.contains_key(&server));
+        assert!(!valid_endpoint(&"[::ffff:192.168.1.1]:1234".parse().unwrap()));
     }
 }

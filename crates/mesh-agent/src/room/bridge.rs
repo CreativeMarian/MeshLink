@@ -217,6 +217,11 @@ fn adapter_guid(index:u32,ip:Ipv4Addr)->Result<String,String>{
     }
     Ok(guid.to_owned())
 }
+// Recheck immediately before a property write: an interface index can be
+// reused after a driver or VPN reconnect. GUID and IPv4 must still match.
+fn assert_adapter_script(index:u32,ip:Ipv4Addr,guid:&str)->String{
+    format!("$a=Get-NetAdapter -IncludeHidden -InterfaceIndex {index}; if(([string]$a.InterfaceGuid -ne '{guid}' -and [string]$a.InterfaceGuid -ne '{{{guid}}}') -or -not (Get-NetIPAddress -InterfaceIndex {index} -IPAddress '{ip}' -AddressFamily IPv4 -ErrorAction SilentlyContinue)){{throw 'Adapter identity changed'}}; ")
+}
 fn restore_interface(guid:&str,property:&str)->Result<(),String>{
     // property is only an internal fixed constant.
     powershell(&format!("$a=@(Get-NetAdapter -IncludeHidden | Where-Object {{ [string]$_.InterfaceGuid -eq '{guid}' -or [string]$_.InterfaceGuid -eq '{{{guid}}}' }}); if($a.Count -ne 1){{throw 'Original adapter unavailable'}}; Set-NetIPInterface -InterfaceIndex ($a[0].InterfaceIndex) -AddressFamily IPv4 -PolicyStore ActiveStore -{property} Disabled")).map(|_|())
@@ -229,8 +234,9 @@ impl ForwardingLease{
         match old.trim(){
             "Enabled"=>Ok(()),
             "Disabled"=>{
+                let check=assert_adapter_script(index,ip,&guid);
                 self.changes.push(guid);
-                powershell(&format!("Set-NetIPInterface -InterfaceIndex {index} -AddressFamily IPv4 -PolicyStore ActiveStore -Forwarding Enabled; (Get-NetIPInterface -InterfaceIndex {index} -AddressFamily IPv4 -PolicyStore ActiveStore).Forwarding"))
+                powershell(&format!("{check}Set-NetIPInterface -InterfaceIndex {index} -AddressFamily IPv4 -PolicyStore ActiveStore -Forwarding Enabled; (Get-NetIPInterface -InterfaceIndex {index} -AddressFamily IPv4 -PolicyStore ActiveStore).Forwarding"))
                     .and_then(|v|if v.trim()=="Enabled"{Ok(())}else{Err("网卡 IPv4 转发未启用".into())})
             }
             _=>Err(format!("无法确定接口 {index} 的原始转发设置")),
@@ -346,7 +352,7 @@ impl WeakHostLease{
         let old=powershell(&format!("$i=Get-NetIPInterface -InterfaceIndex {index} -AddressFamily IPv4 -PolicyStore ActiveStore; Write-Output (\"$($i.WeakHostReceive)|$($i.WeakHostSend)\")"))?;
         let (receive,send)=match old.trim(){"Enabled|Enabled"=>(false,false),"Disabled|Enabled"=>(true,false),"Enabled|Disabled"=>(false,true),"Disabled|Disabled"=>(true,true),_=>return Err("无法读取 Windows 弱主机模式".into())};
         let lease=Self{guid,receive,send};
-        if receive||send{powershell(&format!("Set-NetIPInterface -InterfaceIndex {index} -AddressFamily IPv4 -PolicyStore ActiveStore -WeakHostReceive Enabled -WeakHostSend Enabled"))?;}
+        if receive||send{let check=assert_adapter_script(index,ip,&lease.guid);powershell(&format!("{check}Set-NetIPInterface -InterfaceIndex {index} -AddressFamily IPv4 -PolicyStore ActiveStore -WeakHostReceive Enabled -WeakHostSend Enabled"))?;}
         Ok(lease)
     }
 }
@@ -415,9 +421,15 @@ impl SameLanRuntime{
     pub fn install(&mut self,overlay:&super::Overlay,ip:Ipv4Addr)->Result<(),String>{
         if self.proxies.contains_key(&ip){return Ok(());}
         if !arp_free(ip,self.plan.network.host,self.mock)?{return Err(format!("IP {ip} 在加入期间已被 LAN 设备占用"));}
-        if let Err(e)=self.enable_forwarding(){self.fault.get_or_insert(e.clone());self.idle_cleanup();return Err(e);}
+        // Confirm this /32 is safe before any physical-interface changes.
+        overlay.lock().unwrap().add_lan_route(ip,32).map_err(|e|e.to_string())?;
+        if let Err(e)=self.enable_forwarding(){
+            self.fault.get_or_insert(e.clone());
+            let _=overlay.lock().unwrap().remove_lan_route(ip,32);
+            self.idle_cleanup();
+            return Err(e);
+        }
         let result=(||{
-            overlay.lock().unwrap().add_lan_route(ip,32).map_err(|e|e.to_string())?;
             match ProxyArpLease::create(ip,self.plan.index,self.mock){
                 Ok(lease)=>{
                     // If the first real forwarding activation disrupted an

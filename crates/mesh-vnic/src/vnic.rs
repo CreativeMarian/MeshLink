@@ -15,7 +15,7 @@
 //!   ↓
 //! WintunLibrary Drop = FreeLibrary（最后）
 //! ```
-//! 超时异常路径：受控泄漏 session/adapter/library，绝不 use-after-free。
+//! 超时异常路径：未退出的 worker 自持 session/adapter/library/event，退出后自动释放。
 //!
 //! 线程安全（要求十九）：
 //! - `send()`：&self，经有界 sync_channel 交 TX worker（Sender 实现 Sync）
@@ -270,21 +270,8 @@ impl Drop for ShutdownEvent {
 unsafe impl Send for ShutdownEvent {}
 unsafe impl Sync for ShutdownEvent {}
 
-/// 可跨线程传递的事件句柄视图（仅用于 WaitForMultipleObjects 等待，绝不关闭；
-/// 真正的所有权仍归 [`ShutdownEvent`]）。
-#[derive(Debug, Clone, Copy)]
-struct ShareableEvent(Handle);
-// SAFETY：句柄只被用于等待（内核对象等待天然跨线程）；CloseHandle 仅由
-// 所有者 ShutdownEvent 在 worker 全部退出后调用。
-unsafe impl Send for ShareableEvent {}
-
-impl ShareableEvent {
-    /// 通过方法读取句柄：closure 捕获整个 `ShareableEvent`（Send），
-    /// 而不是 edition 2021 精确捕获下的裸 `Handle` 字段（非 Send）。
-    fn get(&self) -> Handle {
-        self.0
-    }
-}
+// The RX worker owns an Arc<ShutdownEvent>. Even a timed-out stop cannot close
+// a Windows handle while WaitForMultipleObjects is still using it.
 
 // ---------------------------------------------------------------------------
 // MeshVnic
@@ -303,7 +290,7 @@ pub struct MeshVnic {
     library: Option<Arc<WintunLibrary>>, // 最后 FreeLibrary
     adapter: Option<Arc<WintunAdapter>>, // 然后 CloseAdapter
     session: Option<Arc<WintunSession>>, // 然后 EndSession
-    shutdown_event: Option<ShutdownEvent>,
+    shutdown_event: Option<Arc<ShutdownEvent>>,
     /// 与 RX worker 共享的退出标志（worker 内背压等待也检查它，保证可退出）
     shutdown_flag: Option<Arc<AtomicBool>>,
     rx: Mutex<mpsc::Receiver<PacketBuffer>>,
@@ -394,7 +381,10 @@ impl MeshVnic {
         match crate::ip_config::set_ipv4(luid, config.virtual_ip, config.prefix_len) {
             Ok(()) => {}
             Err(VnicError::IpAlreadyExists { ip }) => {
-                tracing::info!(target: "vnic", "IP 已存在，幂等接受: {ip}");
+                if !crate::ip_config::ip_exists_on(luid, config.virtual_ip)?{
+                    return Err(VnicError::IpAlreadyExists{ip});
+                }
+                tracing::info!(target: "vnic", "IP 已在 MeshLink 网卡存在，幂等接受: {ip}");
             }
             Err(e) => return Err(e),
         }
@@ -402,19 +392,28 @@ impl MeshVnic {
         // 5. 通道 + ShutdownEvent + workers
         let (tx_send, tx_recv) = mpsc::sync_channel::<PacketBuffer>(config.tx_queue_len);
         let (rx_send, rx_recv) = mpsc::sync_channel::<PacketBuffer>(config.tx_queue_len);
-        let shutdown_event = ShutdownEvent::new()?;
+        let shutdown_event = Arc::new(ShutdownEvent::new()?);
         let shutdown_flag = Arc::new(AtomicBool::new(false));
         let counters = Arc::new(Counters::default());
 
         let rx_worker = spawn_rx_worker(
             Arc::clone(&session),
-            ShareableEvent(shutdown_event.handle),
+            Arc::clone(&shutdown_event),
             Arc::clone(&shutdown_flag),
             rx_send,
             Arc::clone(&counters),
             allow_group,
-        );
-        let tx_worker = spawn_tx_worker(Arc::clone(&session), tx_recv, Arc::clone(&counters));
+        ).map_err(worker_start_error)?;
+        let tx_worker = match spawn_tx_worker(Arc::clone(&session), tx_recv, Arc::clone(&counters)) {
+            Ok(worker) => worker,
+            Err(e) => {
+                shutdown_flag.store(true, Ordering::Release);
+                shutdown_event.set();
+                // RX owns the session and event until it actually exits.
+                drop(rx_worker);
+                return Err(worker_start_error(e));
+            }
+        };
 
         tracing::info!(
             target: "vnic",
@@ -512,9 +511,9 @@ impl MeshVnic {
             field: "vnic.luid",
             reason: "VNIC 未启动，无法安装路由".into(),
         })?);
+        let mut routes = self.peer_routes.lock().expect("peer_routes 锁中毒");
         crate::ip_config::validate_adapter_identity(luid, &self.config.adapter_name)?;
         crate::ip_config::set_host_route(luid, peer)?;
-        let mut routes = self.peer_routes.lock().expect("peer_routes 锁中毒");
         if !routes.contains(&peer) {
             routes.push(peer);
         }
@@ -549,26 +548,34 @@ impl MeshVnic {
     pub fn remove_room_lan_route(&self,subnet:Ipv4Addr,prefix:u8)->Result<(),VnicError>{
         let mut routes=self.lan_routes.lock().expect("lan_routes");
         if !routes.contains(&(subnet,prefix)){return Ok(());}
-        if let Some(luid)=self.luid{crate::ip_config::remove_room_lan_route(NetLuid(luid),subnet,prefix)?;}
+        if let Some(luid)=self.luid{
+            crate::ip_config::validate_adapter_identity(NetLuid(luid),&self.config.adapter_name)?;
+            crate::ip_config::remove_room_lan_route(NetLuid(luid),subnet,prefix)?;
+        }
         routes.retain(|r|*r!=(subnet,prefix));Ok(())
     }
     pub fn installed_room_lan_routes(&self)->Vec<(Ipv4Addr,u8)>{self.lan_routes.lock().expect("lan_routes").clone()}
-    fn remove_all_lan_routes(&mut self){
-        let routes=std::mem::take(&mut *self.lan_routes.lock().expect("lan_routes"));
-        if let Some(luid)=self.luid{
-            for (subnet,prefix) in routes{
-                if let Err(e)=crate::ip_config::remove_room_lan_route(NetLuid(luid),subnet,prefix){tracing::warn!(target:"vnic","LAN route cleanup {subnet}/{prefix}: {e}");}
+    fn remove_all_lan_routes(&mut self)->Result<(),VnicError>{
+        let mut result=Ok(());
+        for (subnet,prefix) in self.installed_room_lan_routes(){
+            if let Err(e)=self.remove_room_lan_route(subnet,prefix){
+                tracing::warn!(target:"vnic","LAN route cleanup {subnet}/{prefix}: {e}");
+                result=Err(e);
             }
         }
+        result
     }
 
     /// 删除对端 /32 路由（幂等：未安装 → `Ok(())`）。
     pub fn remove_peer_route(&self, peer: Ipv4Addr) -> Result<(), VnicError> {
-        self.peer_routes.lock().expect("peer_routes 锁中毒").retain(|&p| p != peer);
-        match self.luid {
-            Some(l) => crate::ip_config::remove_host_route(NetLuid(l), peer),
-            None => Ok(()),
+        let mut routes=self.peer_routes.lock().expect("peer_routes 锁中毒");
+        if !routes.contains(&peer){return Ok(());}
+        if let Some(l)=self.luid{
+            crate::ip_config::validate_adapter_identity(NetLuid(l),&self.config.adapter_name)?;
+            crate::ip_config::remove_host_route(NetLuid(l),peer)?;
         }
+        // Keep ownership recorded if deletion fails, so shutdown can retry it.
+        routes.retain(|&p|p!=peer);Ok(())
     }
 
     /// 当前已安装（且由本 VNIC 跟踪）的对端 /32 路由列表（诊断/GetDiagnostics 用）。
@@ -576,22 +583,16 @@ impl MeshVnic {
         self.peer_routes.lock().expect("peer_routes 锁中毒").clone()
     }
 
-    /// 回收全部对端 /32 路由（shutdown 路径，best-effort：
-    /// 失败只记录日志，绝不阻塞关停——路由随接口消失最终也会被系统回收）。
-    fn remove_all_peer_routes(&mut self) {
-        let peers: Vec<Ipv4Addr> =
-            std::mem::take(&mut *self.peer_routes.lock().expect("peer_routes 锁中毒"));
-        if peers.is_empty() {
-            return;
-        }
-        if let Some(l) = self.luid {
-            let luid = NetLuid(l);
-            for peer in peers {
-                if let Err(e) = crate::ip_config::remove_host_route(luid, peer) {
-                    tracing::warn!(target: "vnic", "stop 回收对端 /32 路由失败: {peer} ({e})");
-                }
+    /// Attempt all route removals, but report a failure after shutdown.
+    fn remove_all_peer_routes(&mut self) -> Result<(),VnicError> {
+        let mut result=Ok(());
+        for peer in self.installed_peer_routes(){
+            if let Err(e)=self.remove_peer_route(peer){
+                tracing::warn!(target:"vnic", "stop 回收对端 /32 路由失败: {peer} ({e})");
+                result=Err(e);
             }
         }
+        result
     }
 
     /// 发送一个 L3 包（&self，线程安全）。
@@ -628,6 +629,7 @@ impl MeshVnic {
         match r {
             Ok(pkt) => Ok(Some(pkt)),
             Err(RecvTimeoutError::Timeout) => Ok(None),
+            Err(RecvTimeoutError::Disconnected) if self.session.is_some()=>Err(VnicError::ReceiveOther{os:0}),
             Err(RecvTimeoutError::Disconnected) => Ok(None),
         }
     }
@@ -649,8 +651,8 @@ impl MeshVnic {
         let started = Instant::now();
         // 0. 规格八：回收本会话安装的对端 /32 路由（先于一切资源释放；
         //    路由生命周期 = 会话生命周期，绝不遗留）
-        self.remove_all_lan_routes();
-        self.remove_all_peer_routes();
+        let lan_cleanup=self.remove_all_lan_routes();
+        let peer_cleanup=self.remove_all_peer_routes();
         // 1. 停止接受新包：drop TX sender → TX worker 退出
         self.tx = None;
         // 2. 置退出标志 + 唤醒 RX worker（背压等待中的 worker 依赖该标志退出）
@@ -671,13 +673,11 @@ impl MeshVnic {
                             target: "vnic",
                             event = "VNIC_SHUTDOWN_TIMEOUT",
                             waited_ms = waited,
-                            "worker 未在超时内退出；泄漏 session/adapter/library 资源防止 use-after-free（进程退出由 OS 回收）"
+                            "worker 未在超时内退出；由 worker 持有 session、adapter 和等待事件，防止提前释放"
                         );
-                        // 要求六：worker 仍持 Arc 引用时绝不能 EndSession/CloseAdapter/FreeLibrary。
-                        // 超时场景 M0 策略 = 受控泄漏（绝不 UB），产生 ShutdownTimeout 事件。
-                        if let Some(s) = self.session.take() { std::mem::forget(s); }
-                        if let Some(a) = self.adapter.take() { std::mem::forget(a); }
-                        if let Some(l) = self.library.take() { std::mem::forget(l); }
+                        // Each worker owns its session Arc, and RX owns the wait-event Arc.
+                        // Release only our references. Running workers keep resources alive.
+                        self.session.take();self.adapter.take();self.library.take();self.shutdown_event.take();
                         return Err(VnicError::ShutdownTimeout { waited_ms: waited });
                     }
                     std::thread::sleep(Duration::from_millis(1));
@@ -689,7 +689,9 @@ impl MeshVnic {
         self.session = None;
         self.adapter = None;
         tracing::info!(target: "vnic", "MeshVnic 已停止（{}ms）", started.elapsed().as_millis());
-        Ok(())
+        // The adapter is gone; do not retry mutations using its stale LUID.
+        self.luid=None;
+        lan_cleanup.and(peer_cleanup)
     }
 
     /// ICMP Echo Reply 辅助（集成测试/将来 agent 内置 ping 应答用）：
@@ -730,15 +732,19 @@ impl Drop for MeshVnic {
 // Workers
 // ---------------------------------------------------------------------------
 
+fn worker_start_error(e: std::io::Error) -> VnicError {
+    VnicError::ConfigInvalid { field: "vnic_worker", reason: e.to_string() }
+}
+
 /// RX worker：正确的等待机制（要求八）——绝不 busy-spin。
 fn spawn_rx_worker(
     session: Arc<WintunSession>,
-    shutdown_event: ShareableEvent,
+    shutdown_event: Arc<ShutdownEvent>,
     shutdown_flag: Arc<AtomicBool>,
     rx_send: mpsc::SyncSender<PacketBuffer>,
     counters: Arc<Counters>,
     allow_group:bool,
-) -> std::thread::JoinHandle<()> {
+) -> std::io::Result<std::thread::JoinHandle<()>> {
     std::thread::Builder::new()
         .name("vnic-rx".into())
         .spawn(move || {
@@ -813,7 +819,7 @@ fn spawn_rx_worker(
                     Ok(None) => {
                         // ring 空 → WaitForMultipleObjects([ReadWaitEvent, ShutdownEvent])
                         const WAIT_SHUTDOWN: u32 = WAIT_OBJECT_0 + 1;
-                        let handles = [read_event, shutdown_event.get()];
+                        let handles = [read_event, shutdown_event.handle];
                         let r = unsafe { win::WaitForMultipleObjects(2, handles.as_ptr(), 0, INFINITE) };
                         match r {
                             WAIT_OBJECT_0 => {}                        // 有新包 → 继续 drain
@@ -845,7 +851,6 @@ fn spawn_rx_worker(
             }
             tracing::debug!(target: "vnic", "RX worker 已退出");
         })
-        .expect("RX worker 启动失败")
 }
 
 /// TX worker：有界队列消费 + ring 满丢弃计数（要求十）。
@@ -853,7 +858,7 @@ fn spawn_tx_worker(
     session: Arc<WintunSession>,
     tx_recv: mpsc::Receiver<PacketBuffer>,
     counters: Arc<Counters>,
-) -> std::thread::JoinHandle<()> {
+) -> std::io::Result<std::thread::JoinHandle<()>> {
     std::thread::Builder::new()
         .name("vnic-tx".into())
         .spawn(move || {
@@ -885,7 +890,6 @@ fn spawn_tx_worker(
             }
             tracing::debug!(target: "vnic", "TX worker 已退出");
         })
-        .expect("TX worker 启动失败")
 }
 
 #[cfg(test)]

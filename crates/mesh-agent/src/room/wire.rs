@@ -110,7 +110,7 @@ pub fn valid_endpoint(a:&SocketAddr)->bool {
     if a.port()==0 || a.ip().is_unspecified() || a.ip().is_multicast() { return false; }
     match a {
         SocketAddr::V4(a)=>!a.ip().is_broadcast(),
-        SocketAddr::V6(a)=>a.scope_id()==0 && (a.ip().segments()[0]&0xffc0)!=0xfe80,
+        SocketAddr::V6(a)=>a.scope_id()==0 && a.ip().to_ipv4_mapped().is_none() && (a.ip().segments()[0]&0xffc0)!=0xfe80,
     }
 }
 pub fn endpoints(values:Vec<SocketAddr>)->Vec<SocketAddr>{

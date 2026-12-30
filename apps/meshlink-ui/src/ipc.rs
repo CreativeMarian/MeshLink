@@ -640,7 +640,7 @@ fn spawn_dev_supernode_and_register(state: &IpcState) -> Result<(), String> {
 /// 转发一条 IPC 命令（统一入口；未知命令 serde 直接拒绝）。
 /// wire 构造复用 `mesh_ipc::build_request`——与 GUI Bridge 集成测试同一路径。
 #[tauri::command]
-pub fn ipc_request(
+pub async fn ipc_request(
     state: State<'_, IpcState>,
     cmd: String,
     payload: Option<serde_json::Value>,
@@ -659,11 +659,13 @@ pub fn ipc_request(
     tx.send(IpcJob::Request { req, reply: reply_tx })
         .map_err(|_| "IPC 线程已退出".to_string())?;
 
-    match reply_rx.recv_timeout(Duration::from_secs(20)) {
-        Ok(Ok(resp)) => Ok(IpcReply::from_response(&resp)),
-        Ok(Err(e)) => Ok(parse_wire_error(e)),
-        Err(_) => Ok(IpcReply::err("AGENT_TIMEOUT", "后台服务响应超时")),
-    }
+    tauri::async_runtime::spawn_blocking(move || {
+        match reply_rx.recv_timeout(Duration::from_secs(20)) {
+            Ok(Ok(resp)) => Ok(IpcReply::from_response(&resp)),
+            Ok(Err(e)) => Ok(parse_wire_error(e)),
+            Err(_) => Ok(IpcReply::err("AGENT_TIMEOUT", "后台服务响应超时")),
+        }
+    }).await.map_err(|e| e.to_string())?
 }
 
 /// 解析 ipc_loop 透传的 `CODE:msg` 错误；无前缀则按 AGENT_STOPPED 兜底。

@@ -545,7 +545,7 @@ fn write_all(pipe: HANDLE, data: &[u8]) -> Result<(), MeshError> {
         let ok = unsafe {
             WriteFile(pipe, data[off..].as_ptr(), (data.len() - off).min(u32::MAX as usize) as u32, &mut written, std::ptr::null_mut())
         };
-        if ok == 0 {
+        if ok == 0 || written == 0 {
             return Err(MeshError::new(ErrorCode::Internal, "管道写入失败"));
         }
         off += written as usize;
@@ -668,6 +668,23 @@ mod tests {
             other => panic!("应为 Punching 事件: {other:?}"),
         }
         drop(tx_ev);
+        server.stop();
+    }
+
+    #[test]
+    fn delayed_response_does_not_satisfy_next_request() {
+        let name = unique_pipe("late-response");
+        let (_tx_ev, rx_ev) = mpsc::channel::<Event>();
+        let handler: RequestHandler = Arc::new(|req: Request| {
+            if req.id == 1 { std::thread::sleep(Duration::from_millis(150)); }
+            Response { id: req.id, ok: true, data: Some(serde_json::json!({"request":req.id})), error: None }
+        });
+        let server = spawn_server(&name, handler, rx_ev).expect("spawn server");
+        let mut client = wait_connect(&name);
+        assert!(client.request_timeout(&Request { id: 1, command: Command::GetStatus }, Duration::from_millis(10)).is_err());
+        let next = client.request(&Request { id: 2, command: Command::GetStatus }).expect("second response");
+        assert_eq!(next.id, 2);
+        assert_eq!(next.data.unwrap()["request"], 2);
         server.stop();
     }
 

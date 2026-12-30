@@ -627,8 +627,11 @@ impl AgentCore {
             }
             CommandKind::LeaveRoom => {
                 let core = self.clone();
-                let _ = tokio::task::spawn_blocking(move || core.room.leave()).await;
-                let _ = reply.send(ok(serde_json::to_value(self.room.status()).unwrap_or_default()));
+                let result = tokio::task::spawn_blocking(move || core.room.leave()).await;
+                let _ = reply.send(match result {
+                    Ok(()) => ok(serde_json::to_value(self.room.status()).unwrap_or_default()),
+                    Err(e) => error_response(id, "ROOM_STOP_FAILED", e.to_string()),
+                });
             }
             CommandKind::CreateQuickSession => {
                 if let Err((code, msg)) = self.ensure_can_start_session() {

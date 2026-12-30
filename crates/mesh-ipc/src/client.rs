@@ -124,7 +124,7 @@ impl PipeClient {
             if let Some(pos) = self
                 .pending
                 .iter()
-                .position(|m| matches!(m, ServerMessage::Response(_)))
+                .position(|m| matches!(m, ServerMessage::Response(r) if r.id == req.id))
             {
                 match self.pending.remove(pos) {
                     Some(ServerMessage::Response(r)) => return Ok(r),
@@ -137,10 +137,15 @@ impl PipeClient {
             }
             match self.poll_read(remain)? {
                 Some(msg) => {
-                    if let ServerMessage::Response(r) = msg {
-                        return Ok(r);
+                    match msg {
+                        ServerMessage::Response(r) if r.id == req.id => return Ok(r),
+                        // Calls are serialized; another response can only be late
+                        // (e.g. after the previous request timed out).
+                        ServerMessage::Response(r) => {
+                            tracing::debug!(expected=req.id, received=r.id, "Discarding unmatched IPC response");
+                        }
+                        event => self.pending.push_back(event),
                     }
-                    self.pending.push_back(msg);
                 }
                 None => continue,
             }

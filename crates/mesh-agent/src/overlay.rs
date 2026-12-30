@@ -42,6 +42,7 @@ pub trait OverlayBackend: Send {
     fn recv_timeout(&self, timeout: Duration) -> Result<Option<Vec<u8>>, MeshError>;
     /// 安装对端 /32 主机路由（规格八：仅对端 Overlay IP，绝不抢默认路由）。
     fn add_peer_route(&mut self, peer: Ipv4Addr) -> Result<(), MeshError>;
+    fn remove_peer_route(&mut self, peer: Ipv4Addr) -> Result<(), MeshError>;
     /// Explicit real LAN destination prefix for Room clients only.
     fn add_lan_route(&mut self,_subnet:Ipv4Addr,_prefix:u8)->Result<(),MeshError>{
         Err(MeshError::new(ErrorCode::ConfigInvalid,"此网络后端不支持真实 LAN 路由"))
@@ -134,6 +135,11 @@ impl OverlayBackend for WintunOverlay {
         v.add_peer_route(peer).map_err(|e| overlay_err("安装对端 /32 路由失败", e))
     }
 
+    fn remove_peer_route(&mut self, peer: Ipv4Addr)->Result<(),MeshError>{
+        if let Some(v)=&self.vnic{v.remove_peer_route(peer).map_err(|e|overlay_err("回收对端路由失败",e))?;}
+        Ok(())
+    }
+
     fn add_lan_route(&mut self,subnet:Ipv4Addr,prefix:u8)->Result<(),MeshError>{
         let v=self.vnic.as_ref().ok_or_else(||MeshError::new(ErrorCode::VnicOverlaySetupFailed,"Overlay 未启动"))?;
         v.add_room_lan_route(subnet,prefix).map_err(|e|overlay_err("安装真实 LAN 路由失败",e))
@@ -152,10 +158,10 @@ impl OverlayBackend for WintunOverlay {
     }
 
     fn teardown(&mut self) -> Result<(), MeshError> {
+        self.ip = None;
         if let Some(mut v) = self.vnic.take() {
             v.stop().map_err(|e| overlay_err("Wintun Overlay 停止失败", e))?;
         }
-        self.ip = None;
         Ok(())
     }
 
@@ -301,6 +307,10 @@ impl OverlayBackend for MockOverlay {
             s.routes.push(peer);
         }
         Ok(())
+    }
+
+    fn remove_peer_route(&mut self,peer:Ipv4Addr)->Result<(),MeshError>{
+        self.state.lock().unwrap().routes.retain(|p|*p!=peer);Ok(())
     }
 
     fn add_lan_route(&mut self,subnet:Ipv4Addr,prefix:u8)->Result<(),MeshError>{

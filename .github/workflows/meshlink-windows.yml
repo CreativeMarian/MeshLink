@@ -53,7 +53,9 @@ jobs:
       - name: Rust compile and test
         shell: pwsh
         run: |
-          cargo check --locked --workspace
+          cargo check --locked --workspace --all-targets
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked -p circuit-breaker -p config-manager -p controller-client -p directlink -p metrics -p transport-api --lib
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test --locked -p mesh-ipc
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

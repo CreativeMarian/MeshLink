@@ -35,7 +35,8 @@ use crate::api::{
     WAIT_TIMEOUT,
 };
 use crate::error::VnicError;
-use std::sync::Arc;
+use std::sync::{mpsc, Arc};
+use std::thread::{self, JoinHandle};
 
 /// 同名 Adapter 冲突判定（WintunCreateAdapter 返回 OS ERROR_ALREADY_EXISTS）。
 pub(crate) fn create_error(os: u32) -> VnicError {
@@ -55,6 +56,15 @@ pub(crate) fn create_error(os: u32) -> VnicError {
 /// 用稳定哈希保证跨进程、跨重启动的 adapter-name → mutex-name 一致性；
 /// 选用 FNV-1a 无 std 外依赖、输出固定 16 hex 字符，不触碰 Global\ 对象名长度上限（260 chars）。
 pub(crate) fn adapter_key(adapter_name: &str) -> String {
+    // Preserve the historical default mutex name while treating aliases case-insensitively.
+    if adapter_name.eq_ignore_ascii_case("MeshLink") {
+        legacy_adapter_key("MeshLink")
+    } else {
+        legacy_adapter_key(&adapter_name.to_lowercase())
+    }
+}
+
+fn legacy_adapter_key(adapter_name: &str) -> String {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325; // FNV-1a offset basis 64-bit
     for b in adapter_name.bytes() {
         h ^= b as u64;
@@ -67,7 +77,7 @@ pub(crate) fn adapter_key(adapter_name: &str) -> String {
 /// 在任何 WintunCreateAdapter / OpenAdapter **前**必须成功构造；失败一律返回
 /// `AdapterLockedByOtherProcess`，绝不调用 Wintun DLL API（硬契约，防事故复发）。
 #[derive(Debug)]
-pub(crate) struct AdapterLock {
+struct RawAdapterLock {
     handle: Handle,
     name: String,
     /// true 表示 WAIT_ABANDONED 后取得所有权：前 Owner 崩溃退出，Mutex 由内核
@@ -76,7 +86,7 @@ pub(crate) struct AdapterLock {
     pub abandoned: bool,
 }
 
-impl AdapterLock {
+impl RawAdapterLock {
     /// 在 Create/Open 之前获取系统级互斥体。**绝不调用任何 Wintun DLL API 前未持锁。**
     ///
     /// 获取策略（ownership 与"对象是否存在"是两个独立状态，后者不作判定依据）：
@@ -90,9 +100,7 @@ impl AdapterLock {
     ///    - `WAIT_TIMEOUT`   → 另一进程正常持有 → `AdapterLockedByOtherProcess`
     ///    - `WAIT_FAILED`    → 按最后一错误分类：`ERROR_ACCESS_DENIED` →
     ///      `AdapterMutexAccessDenied`，其它 → `AdapterMutexWaitFailed`
-    pub(crate) fn acquire_for(adapter_name: &str) -> Result<Self, VnicError> {
-        let key = adapter_key(adapter_name);
-        let name = format!("Global\\MeshLink-Vnic-{key}");
+    fn acquire_named(name: String) -> Result<Self, VnicError> {
         let name_w = win::str_to_wide(&name);
         let (handle, _created_new) = unsafe { win::create_named_mutex_global(&name_w) };
         if handle.is_null() || handle == INVALID_HANDLE_VALUE {
@@ -150,29 +158,93 @@ impl AdapterLock {
         }
     }
 
-    pub fn mutex_name(&self) -> &str {
-        &self.name
-    }
 }
 
-impl Drop for AdapterLock {
+impl Drop for RawAdapterLock {
     fn drop(&mut self) {
         // 先 ReleaseMutex（归还所有权），再 CloseHandle（释放内核对象引用）。
         // 顺序保证：即使 ReleaseMutex 失败（如 handle 无效或非当前 Owner），
         // 也不阻止 CloseHandle，避免句柄泄漏。
         if !self.handle.is_null() && self.handle != INVALID_HANDLE_VALUE {
-            let _ok = unsafe { win::ReleaseMutex(self.handle) };
+            if unsafe { win::ReleaseMutex(self.handle) } == 0 {
+                tracing::error!(target: "vnic", mutex = %self.name, os = unsafe { win::GetLastError() }, "ReleaseMutex failed");
+            }
             unsafe { win::CloseHandle(self.handle) };
             self.handle = INVALID_HANDLE_VALUE;
         }
     }
 }
 
-// SAFETY：AdapterLock 的内核句柄 HANDLE 只由当前 Owner 通过 ReleaseMutex/CloseHandle
-// 操作；跨线程无数据竞争。WintunAdapter（包含 AdapterLock）已 Send+Sync，本互斥
-// 体的 Send+Sync 与整体架构一致（单 Owner，多线程只读查询 mutex_name）。
-unsafe impl Send for AdapterLock {}
-unsafe impl Sync for AdapterLock {}
+// Windows mutex ownership belongs to the acquiring thread, not the process.
+ // The dedicated owner stays alive until the adapter (including all worker Arcs) shuts down.
+#[derive(Debug)]
+pub(crate) struct AdapterLock {
+    name: String,
+    pub abandoned: bool,
+    release: Option<mpsc::Sender<()>>,
+    owner: Option<JoinHandle<()>>,
+}
+
+impl AdapterLock {
+    pub(crate) fn acquire_for(adapter_name: &str) -> Result<Self, VnicError> {
+        let name = format!("Global\\MeshLink-Vnic-{}", adapter_key(adapter_name));
+        let legacy = format!("Global\\MeshLink-Vnic-{}", legacy_adapter_key(adapter_name));
+        let owner_name = name.clone();
+        let (ready_tx, ready_rx) = mpsc::sync_channel(1);
+        let (release, release_rx) = mpsc::channel::<()>();
+        let owner = thread::Builder::new().name("mesh-vnic-mutex".into()).spawn(move || {
+            let acquired = (|| {
+                let primary = RawAdapterLock::acquire_named(owner_name.clone())?;
+                // Older binaries may still use the original case-sensitive key.
+                let secondary = if legacy != owner_name {
+                    Some(RawAdapterLock::acquire_named(legacy)?)
+                } else {
+                    None
+                };
+                Ok::<_, VnicError>((primary, secondary))
+            })();
+            match acquired {
+                Ok((primary, secondary)) => {
+                    let abandoned = primary.abandoned || secondary.as_ref().is_some_and(|l| l.abandoned);
+                    if ready_tx.send(Ok(abandoned)).is_ok() {
+                        let _ = release_rx.recv();
+                    }
+                    drop(secondary);
+                    drop(primary);
+                }
+                Err(e) => { let _ = ready_tx.send(Err(e)); }
+            }
+        }).map_err(|e| VnicError::AdapterMutexWaitFailed {
+            mutex_name: name.clone(),
+            os: e.raw_os_error().unwrap_or_default() as u32,
+        })?;
+        match ready_rx.recv() {
+            Ok(Ok(abandoned)) => Ok(Self { name, abandoned, release: Some(release), owner: Some(owner) }),
+            result => {
+                let _ = owner.join();
+                match result {
+                    Ok(Err(e)) => Err(e),
+                    _ => Err(VnicError::AdapterMutexWaitFailed { mutex_name: name, os: 0 }),
+                }
+            }
+        }
+    }
+
+    pub fn mutex_name(&self) -> &str { &self.name }
+}
+
+impl Drop for AdapterLock {
+    fn drop(&mut self) {
+        if let Some(release) = self.release.take() {
+            let _ = release.send(());
+        }
+        if let Some(owner) = self.owner.take() {
+            if owner.join().is_err() {
+                tracing::error!(target: "vnic", mutex = %self.name, "Mutex owner thread panicked");
+            }
+        }
+    }
+}
 
 // ---------------------------------------------------------------------------
 // WintunAdapter（M0-3 原结构 + 新增 AdapterLock 字段）
@@ -319,7 +391,8 @@ mod tests {
     fn skip_if_access_denied(e: &VnicError) {
         if let VnicError::AdapterMutexAccessDenied { os: 5, .. } = e {
             eprintln!("SKIP: 当前进程无 Mutex 访问权（非管理员），单元级语义验证跳过");
-            std::process::exit(0);
+        } else {
+            panic!("Unexpected mutex error: {e}");
         }
     }
 
@@ -330,7 +403,8 @@ mod tests {
         let k = adapter_key("MeshLink");
         assert_eq!(k.len(), 16);
         assert!(k.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
-        assert_ne!(adapter_key("MeshLink"), adapter_key("meshlink"));
+        assert_eq!(adapter_key("MeshLink"), adapter_key("meshlink"));
+        assert_eq!(adapter_key("MyTunnel"), adapter_key("mytunnel"));
     }
 
     #[test]
@@ -340,6 +414,8 @@ mod tests {
             Ok(l) => l,
             Err(e) => { skip_if_access_denied(&e); return; }
         };
+        assert!(matches!(AdapterLock::acquire_for(&name), Err(VnicError::AdapterLockedByOtherProcess { .. })));
+        assert!(matches!(AdapterLock::acquire_for(&name.to_uppercase()), Err(VnicError::AdapterLockedByOtherProcess { .. })));
         // Windows Mutex ownership 归属**线程**：同线程重复 wait 是递归获取
         // （立即 WAIT_OBJECT_0，计数 +1），因此"另一个 Owner"必须由**另一个
         // 线程**模拟。第二 acquirer 必须得到 WAIT_TIMEOUT → Locked，且绝不把
@@ -370,13 +446,17 @@ mod tests {
         let holder = std::thread::spawn({
             let name = name.clone();
             move || {
-                match AdapterLock::acquire_for(&name) {
-                    Ok(l) => std::mem::forget(l), // 单元级等价 taskkill /F
-                    Err(e) => skip_if_access_denied(&e),
+                match RawAdapterLock::acquire_named(format!("Global\\MeshLink-Vnic-{}", adapter_key(&name))) {
+                    Ok(l) => {
+                        let handle = l.handle as usize;
+                        std::mem::forget(l);
+                        Some(handle)
+                    }
+                    Err(e) => { skip_if_access_denied(&e); None }
                 }
             }
         });
-        holder.join().expect("持锁线程退出");
+        let Some(leaked_handle) = holder.join().expect("持锁线程退出") else { return; };
         // 主线程从未拥有该 Mutex → wait 才是真正的跨 Owner 竞争语义。
         for _ in 0..50 {
             match AdapterLock::acquire_for(&name) {
@@ -384,6 +464,7 @@ mod tests {
                     assert!(next.abandoned, "接管者必须观察到 WAIT_ABANDONED（abandoned=true）");
                     assert_eq!(next.mutex_name(), &format!("Global\\MeshLink-Vnic-{}", adapter_key(&name)));
                     drop(next); // ReleaseMutex + CloseHandle 正常归还
+                    unsafe { win::CloseHandle(leaked_handle as Handle) };
                     return;
                 }
                 Err(VnicError::AdapterLockedByOtherProcess { .. }) => {
@@ -393,6 +474,20 @@ mod tests {
             }
         }
         panic!("50 次重试后仍未观察到 abandoned 接管");
+    }
+
+    #[test]
+    fn mutex_survives_creator_thread_and_can_drop_on_another_thread() {
+        let name = unique_name("transfer");
+        let copy = name.clone();
+        let lock = match thread::spawn(move || AdapterLock::acquire_for(&copy)).join().unwrap() {
+            Ok(l) => l,
+            Err(e) => { skip_if_access_denied(&e); return; }
+        };
+        assert!(matches!(AdapterLock::acquire_for(&name), Err(VnicError::AdapterLockedByOtherProcess { .. })));
+        drop(lock);
+        let next = AdapterLock::acquire_for(&name).unwrap();
+        assert!(!next.abandoned);
     }
 
     #[test]

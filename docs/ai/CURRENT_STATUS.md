@@ -1,5 +1,9 @@
 # MeshLink Current Status
 
+## 2026-12-31 代码审查修复
+
+- 详见 [代码审查记录](CODE_AUDIT_2026-12-31.md)。本地 Windows 目标全 workspace/all-targets 编译、Clippy 检查与 52 个可运行的原生单测通过；Windows CI 和实际用户网络验收另行确认。
+
 ## v0.2.0 正式发布基线
 
 - Windows 验证 run 52781940961 已通过 workspace check、IPC 22、overlay-router 16、mesh-vnic 34、Tauri Rust UI 12、Room 10、三 Agent IPC 1、N2N 3、真实 Wintun 1、公共 MQTT 1，合计 100 项；五套 Node 前端测试、两种窗口 Edge 布局和 release 便携 ZIP 构建通过。

@@ -58,14 +58,18 @@ func (b *Bus) Subscribe(deviceID string) (<-chan Event, func()) {
 	b.mu.Unlock()
 	cancel := func() {
 		b.mu.Lock()
+		defer b.mu.Unlock()
+		// Idempotent cancellation; close while holding the same mutex used
+		// by Publish so it can never send to an already-closed channel.
 		if set, ok := b.subs[deviceID]; ok {
-			delete(set, ch)
-			if len(set) == 0 {
-				delete(b.subs, deviceID)
+			if _, subscribed := set[ch]; subscribed {
+				delete(set, ch)
+				close(ch)
+				if len(set) == 0 {
+					delete(b.subs, deviceID)
+				}
 			}
 		}
-		b.mu.Unlock()
-		close(ch)
 	}
 	return ch, cancel
 }
@@ -76,17 +80,15 @@ func (b *Bus) Publish(deviceID string, ev Event) {
 	b.mu.Lock()
 	b.high++
 	ev.Seq = b.high
+	defer b.mu.Unlock()
 	set := b.subs[deviceID]
-	chans := make([]chan Event, 0, len(set))
-	for ch := range set {
-		chans = append(chans, ch)
-	}
 	b.log[deviceID] = append(b.log[deviceID], ev)
 	if len(b.log[deviceID]) > RetainPerDevice {
 		b.log[deviceID] = b.log[deviceID][len(b.log[deviceID])-RetainPerDevice:]
 	}
-	b.mu.Unlock()
-	for _, ch := range chans {
+	// Nonblocking sends are safe while locked; cancellation cannot close
+	// a channel partway through publication.
+	for ch := range set {
 		select {
 		case ch <- ev:
 		default: // 慢消费者：丢弃（轮询是权威通道）
