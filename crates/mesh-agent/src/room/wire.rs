@@ -58,6 +58,29 @@ impl RoomNetwork {
     pub fn group(&self,ip:Ipv4Addr)->bool{ip==Ipv4Addr::BROADCAST||ip==self.broadcast()||ip.is_multicast()}
 }
 
+/// A separately routed real LAN address/network. This is never an IPAM
+/// member range and does not change the virtual interface's room prefix.
+#[derive(Debug,Clone,Copy,Serialize,Deserialize,PartialEq,Eq)]
+pub struct LanRoute {
+    pub subnet:Ipv4Addr,
+    pub prefix:u8,
+    pub target:Ipv4Addr,
+}
+impl LanRoute {
+    pub fn cidr(&self)->String{format!("{}/{}",self.subnet,self.prefix)}
+    pub fn contains(&self,ip:Ipv4Addr)->bool{same_net(self.subnet,ip,self.prefix)}
+    pub fn allows(&self,ip:Ipv4Addr)->bool{
+        self.contains(ip)&&(self.prefix>=31||(ip!=self.subnet&&ip!=Ipv4Addr::from(u32::from(self.subnet)|!mask(self.prefix))))
+    }
+    pub fn validate(&self,room:RoomNetwork)->Result<(),String>{
+        if !(16..=32).contains(&self.prefix)||u32::from(self.subnet)&mask(self.prefix)!=u32::from(self.subnet)
+           ||!self.subnet.is_private()||!Ipv4Addr::from(u32::from(self.subnet)|!mask(self.prefix)).is_private()
+           ||!self.allows(self.target) {return Err("真实局域网路由须为有效的私有 IPv4 /16–/32 网段，且包含游戏服务器 IP".into());}
+        if same_net(room.subnet,self.subnet,room.prefix.min(self.prefix)){return Err("真实 LAN 与房间虚拟网段冲突，请更换房间虚拟网段".into());}
+        if room.vm_alias.is_some(){return Err("不能同时启用真实 LAN 路由与虚拟 IP 映射".into());}
+        Ok(())
+    }
+}
 #[derive(Clone)]
 pub struct Invite {
     pub secret: [u8;32],
@@ -66,11 +89,13 @@ pub struct Invite {
     pub brokers: Vec<String>,
     pub candidates: Vec<SocketAddr>,
     pub custom: Option<RoomNetwork>,
+    pub lan:Option<LanRoute>,
 }
 #[derive(Serialize, Deserialize)]
 struct Code {
     v: u8, k: String, h: String, p: String, b: Vec<String>, c: Vec<SocketAddr>,
     #[serde(default,skip_serializing_if="Option::is_none")] n:Option<RoomNetwork>,
+    #[serde(default,skip_serializing_if="Option::is_none")] l:Option<LanRoute>,
 }
 pub fn random<const N:usize>() -> Result<[u8;N],String> {
     let mut b=[0;N];
@@ -109,7 +134,7 @@ impl Invite {
         if self.custom.is_some(){self.network().member(ip)}else{inside(self.subnet(),ip)}
     }
     pub fn group(&self,ip:Ipv4Addr)->bool{self.network().group(ip)}
-    pub fn target_ip(&self,ip:Ipv4Addr)->bool{self.member_ip(ip)||self.network().vm_alias==Some(ip)}
+    pub fn target_ip(&self,ip:Ipv4Addr)->bool{self.member_ip(ip)||self.network().vm_alias==Some(ip)||self.lan.is_some_and(|l|l.allows(ip))}
     pub fn choose_ip(&self,preferred:Option<Ipv4Addr>,used:impl Fn(Ipv4Addr)->bool)->Option<Ipv4Addr>{
         let has=|ip|self.member_ip(ip)&&ip!=self.host_ip()&&!used(ip);
         if let Some(ip)=preferred{return has(ip).then_some(ip);}
@@ -119,7 +144,7 @@ impl Invite {
         (start..end).map(Ipv4Addr::from).find(|ip|has(*ip))
     }
     pub fn code(&self)->Result<String,String>{
-        let code=Code{v:if self.custom.is_some(){3}else{2},n:self.custom,k:URL_SAFE_NO_PAD.encode(self.secret),h:self.host_id.clone(),p:URL_SAFE_NO_PAD.encode(self.host_key),b:self.brokers.clone(),c:self.candidates.clone()};
+        let code=Code{v:if self.lan.is_some(){4}else if self.custom.is_some(){3}else{2},n:self.custom,l:self.lan,k:URL_SAFE_NO_PAD.encode(self.secret),h:self.host_id.clone(),p:URL_SAFE_NO_PAD.encode(self.host_key),b:self.brokers.clone(),c:self.candidates.clone()};
         let json=serde_json::to_vec(&code).map_err(|e| e.to_string())?;
         Ok(format!("{CODE_PREFIX}{}",URL_SAFE_NO_PAD.encode(json)))
     }
@@ -129,11 +154,13 @@ impl Invite {
         if text.len()>8192 {return Err("连接码过长".into());}
         let data=URL_SAFE_NO_PAD.decode(text.strip_prefix(CODE_PREFIX).ok_or("请输入 ML2 房间连接码")?).map_err(|_|"连接码编码非法")?;
         let c:Code=serde_json::from_slice(&data).map_err(|_|"连接码格式非法")?;
-        if !matches!((c.v,c.n.is_some()),(2,false)|(3,true)) || !valid_id(&c.h)||c.b.len()>MAX_ROOM_BROKERS||c.b.iter().any(|b|!valid_broker(b))||c.c.len()>MAX_CANDIDATES||c.c.iter().any(|a|!valid_endpoint(a)) { return Err("不兼容或无效的房间连接码".into()); }
+        if !matches!((c.v,c.n.is_some(),c.l.is_some()),(2,false,false)|(3,true,false)|(4,_,true)) || !valid_id(&c.h)||c.b.len()>MAX_ROOM_BROKERS||c.b.iter().any(|b|!valid_broker(b))||c.c.len()>MAX_CANDIDATES||c.c.iter().any(|a|!valid_endpoint(a)) { return Err("不兼容或无效的房间连接码".into()); }
         let secret=URL_SAFE_NO_PAD.decode(c.k).map_err(|_|"房间密钥非法")?.try_into().map_err(|_|"房间密钥长度非法")?;
         let host_key=URL_SAFE_NO_PAD.decode(c.p).map_err(|_|"房主公钥非法")?.try_into().map_err(|_|"房主公钥长度非法")?;
         if let Some(n)=c.n{n.validate()?;}
-        Ok(Self{secret,host_id:c.h,host_key,brokers:c.b,candidates:endpoints(c.c),custom:c.n})
+        let invite=Self{secret,host_id:c.h,host_key,brokers:c.b,candidates:endpoints(c.c),custom:c.n,lan:c.l};
+        if let Some(l)=invite.lan{l.validate(invite.network())?;}
+        Ok(invite)
     }
     fn signal_key(&self)->[u8;32]{
         let mut h=Sha256::new();h.update(b"MeshLink room signal v2");h.update(self.secret);h.finalize().into()
@@ -192,7 +219,7 @@ pub fn wrap(kind:u8,data:&[u8])->Vec<u8> { let mut out=Vec::with_capacity(1+data
 mod tests {
     use super::*;
     #[test] fn invitation_and_signal_roundtrip(){
-        let inv=Invite{secret:[7;32],host_id:"host".into(),host_key:[8;32],brokers:vec!["broker.emqx.io:8883".into()],candidates:vec!["[2001:db8::1]:8888".parse().unwrap(),"203.0.113.5:1234".parse().unwrap()],custom:None};
+        let inv=Invite{secret:[7;32],host_id:"host".into(),host_key:[8;32],brokers:vec!["broker.emqx.io:8883".into()],candidates:vec!["[2001:db8::1]:8888".parse().unwrap(),"203.0.113.5:1234".parse().unwrap()],custom:None,lan:None};
         let decoded=Invite::parse(&inv.code().unwrap()).unwrap();
         assert_eq!(decoded.secret,inv.secret); assert_eq!(decoded.candidates,inv.candidates); assert_eq!(decoded.room_id(),inv.room_id());
         let msg=Signal::Join{guest:"guest".into(),request:"n1".into(),key:[3;32],candidates:vec![],preferred_ip:None};
@@ -203,7 +230,7 @@ mod tests {
     }
     #[test] fn custom_network_allocates_full_host_range_and_excludes_alias(){
         let n=RoomNetwork::from_cidr("10.77.8.0/23","10.77.9.9".parse().unwrap(),Some("10.77.9.200".parse().unwrap())).unwrap();
-        let inv=Invite{secret:[9;32],host_id:"host".into(),host_key:[7;32],brokers:vec![],candidates:vec![],custom:Some(n)};
+        let inv=Invite{secret:[9;32],host_id:"host".into(),host_key:[7;32],brokers:vec![],candidates:vec![],custom:Some(n),lan:None};
         let back=Invite::parse(&inv.code().unwrap()).unwrap();
         assert_eq!(back.custom,Some(n));
         assert_eq!(n.broadcast(),"10.77.9.255".parse::<Ipv4Addr>().unwrap());
@@ -219,4 +246,18 @@ mod tests {
         assert!(inside(net,address(net,32)));assert!(!inside(net,address(net,33)));
         assert!(group(net,address(net,255)));assert!(!group(net,address(net,2)));
     }
+    #[test]fn real_lan_invite_has_separate_target_route(){
+        let addr=|s:&str|s.parse::<Ipv4Addr>().unwrap();
+        let n=RoomNetwork::from_cidr("10.77.0.0/24",addr("10.77.0.1"),None).unwrap();
+        let target=addr("192.168.10.155");
+        let lan=LanRoute{subnet:target,prefix:32,target};
+        lan.validate(n).unwrap();
+        let inv=Invite{secret:[9;32],host_id:"host".into(),host_key:[7;32],brokers:vec![],candidates:vec![],custom:Some(n),lan:Some(lan)};
+        let back=Invite::parse(&inv.code().unwrap()).unwrap();
+        assert_eq!(back.lan,Some(lan));assert!(back.target_ip(target));assert!(!back.member_ip(target));assert!(!back.target_ip(addr("192.168.10.156")));
+        let whole=LanRoute{subnet:addr("192.168.10.0"),prefix:24,target};
+        assert!(whole.validate(n).is_ok());assert!(whole.allows(addr("192.168.10.156")));assert!(!whole.allows(addr("192.168.10.255")));
+        assert!(LanRoute{subnet:addr("10.77.0.0"),prefix:24,target:addr("10.77.0.22")}.validate(n).is_err());
+    }
+
 }

@@ -30,7 +30,7 @@ const sandbox={console,setTimeout:()=>1,clearTimeout(){},setInterval:()=>1,clear
   window:{__MESHLINK_TEST__:{},__TAURI__:{core:{invoke:async(name,args)=>{
     if(name==="ipc_request"){calls.push([args.cmd,args.payload]);switch(args.cmd){
       case "GetRoomStatus":if(holdStatus){holdStatus=false;const snapshot=room;return new Promise(resolve=>{finishStatus=()=>resolve({ok:true,data:snapshot});});}return {ok:true,data:room};
-      case "CreateRoomConfigured": case "CreateRoom":room=host;return {ok:true,data:room};
+      case "CreateRoomAdvanced": case "CreateRoomConfigured": case "CreateRoom":room={...host,short_code:args.payload?.options?.short_code||host.short_code};return {ok:true,data:room};
       case "JoinRoomConfigured": case "JoinRoom":room={...host,role:"client",code:null,local_ip:"10.89.3.2"};return {ok:true,data:room};
       case "LeaveRoom":room={active:false,state:"IDLE"};return {ok:true,data:room};
     }}
@@ -42,8 +42,9 @@ sandbox.window.document=sandbox.document;sandbox.globalThis=sandbox;vm.createCon
   await new Promise(r=>setImmediate(r));
   await sandbox.openRoom("host");
   assert.equal(get("room-idle-service-list").children[0].children[0].textContent,"fast.example:8883");
+  get("room-host-code").value="00123456";get("room-route-mode").value="room";
   await sandbox.startRoom("host");
-  assert(calls.some(([cmd])=>cmd==="CreateRoom"));
+  assert(calls.some(([cmd,p])=>cmd==="CreateRoomAdvanced"&&p.options.short_code==="00123456"));
   assert.equal(get("room-code").value,"00123456");
   assert.equal(get("room-member-count").textContent,"2");
   assert.equal(get("room-signal-count").textContent,"1");
@@ -81,11 +82,23 @@ sandbox.window.document=sandbox.document;sandbox.globalThis=sandbox;vm.createCon
   get("room-custom-toggle").checked=true;
   get("room-cidr").value="10.77.0.0/24";
   get("room-host-ip").value="10.77.0.1";
-  get("room-vm-toggle").checked=true;
+  get("room-route-mode").value="alias";
   get("room-vm-alias-input").value="10.77.0.10";
   get("room-vm-target").value="192.168.1.50";
   await sandbox.startRoom("host");
-  assert(calls.some(([c,p])=>c==="CreateRoomConfigured"&&p.network.vm_bridge.virtual_ip==="10.77.0.10"));
+  assert(calls.some(([c,p])=>c==="CreateRoomAdvanced"&&p.options.network?.vm_bridge?.virtual_ip==="10.77.0.10"));
+  await sandbox.leaveRoom();
+  get("room-route-mode").value="lan";
+  get("room-custom-toggle").checked=false;
+  get("room-host-code").value="19210155";
+  get("room-lan-target").value="192.168.10.155";
+  get("room-lan-nat").checked=true;
+  await sandbox.startRoom("host");
+  assert(calls.some(([c,p])=>c==="CreateRoomAdvanced"&&p.options.short_code==="19210155"&&p.options.network===null&&p.options.lan.target_ip==="192.168.10.155"&&p.options.lan.auto_nat===true));
+  room={...room,network_cidr:"10.89.3.0/24",lan_route:{subnet:"192.168.10.155",prefix:32,target:"192.168.10.155"},lan_status:{return_mode:"route",gateway_ip:"192.168.10.147",warning:"自动 NAT 不可用",windows_route:"route add 10.89.3.0 mask 255.255.255.0 192.168.10.147"}};
+  await sandbox.refreshRoom();
+  assert.equal(get("room-lan-ip").textContent,"192.168.10.155");
+  assert(!get("room-lan-manual").classList.contains("hidden"));
   await sandbox.leaveRoom();
   get("room-join-code").value="00123456";
   get("room-preferred-ip").value="10.77.0.20";

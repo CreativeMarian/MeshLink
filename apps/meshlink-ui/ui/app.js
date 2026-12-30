@@ -1525,7 +1525,7 @@ async function boot() {
 
 /* ---------------- Room v2 dashboard ---------------- */
 
-const ROOM_STATES = { RESOLVING:"正在查找房间", IDLE:"未连接", STARTING:"正在准备", WAITING:"等待成员", JOINING:"正在建立直连", RECONNECTING:"正在自动重连", CONNECTED:"已连接", CLOSED:"已退出", FAILED:"连接失败" };
+const ROOM_STATES = { CHECKING_CODE:"检查连接码是否可用", RESOLVING:"正在查找房间", IDLE:"未连接", STARTING:"正在准备", WAITING:"等待成员", JOINING:"正在建立直连", RECONNECTING:"正在自动重连", CONNECTED:"已连接", CLOSED:"已退出", FAILED:"连接失败" };
 function roomJoinCode(value) {
   const code = typeof value === 'string' ? value.trim() : '';
   return /^[0-9]{8}$/.test(code) ? code : roomLinkCode(code);
@@ -1601,7 +1601,7 @@ function renderRoom(v) {
   roomEl("room-title", active ? (v.role === "host" ? "我的房间" : "已加入的房间") : "你的虚拟局域网");
   roomEl("room-subtitle", active ? "房主控制成员与虚拟网络，游戏数据端到端直连。" : "创建房间，或输入房主的连接码。");
   roomEl("room-status-text", ROOM_STATES[v.state] || v.state);
-  const pill=$("room-status-pill"); if(pill){pill.classList.toggle("mode-warning",v.state==="RECONNECTING"||v.state==="JOINING"||v.state==="RESOLVING"||v.state==="STARTING");pill.classList.toggle("mode-offline",v.state==="FAILED"||v.state==="IDLE"||v.state==="CLOSED");}
+  const pill=$("room-status-pill"); if(pill){pill.classList.toggle("mode-warning",v.state==="RECONNECTING"||v.state==="JOINING"||v.state==="CHECKING_CODE"||v.state==="RESOLVING"||v.state==="STARTING");pill.classList.toggle("mode-offline",v.state==="FAILED"||v.state==="IDLE"||v.state==="CLOSED");}
   roomEl("room-member-count", String(members.length));
   roomEl("room-capacity", "最多 " + (v.max_members || 32) + " 人");
   roomEl("room-local-ip", v.local_ip || "--");
@@ -1626,6 +1626,19 @@ function renderRoom(v) {
   roomEl("room-vm-real", v.vm_bridge?.target_ip || "--");roomEl("room-vm-lan", v.vm_bridge?.gateway_ip || "--");
   $("room-vm-win-route").value=v.vm_bridge?.windows_route || "";
   $("room-vm-linux-route").value=v.vm_bridge?.linux_route || "";
+  const lan = v.lan_route;
+  roomVisible("room-lan-panel",active&&!!lan);
+  roomEl("room-lan-prefix",lan ? lan.subnet+"/"+lan.prefix : "--");
+  roomEl("room-lan-ip",lan?.target || "--");
+  const ls=v.lan_status;
+  roomVisible("room-lan-host-status",active&&v.role==="host"&&!!ls);
+  roomEl("room-lan-host-ip",ls?.gateway_ip || "--");
+  roomEl("room-lan-return",ls?.return_mode==="nat" ? "已配置 Windows 自动回程 NAT" : "需要在虚拟机或 LAN 网关设置回程路由");
+  roomEl("room-lan-warning",ls?.warning || "");
+  roomVisible("room-lan-warning",!!ls?.warning);
+  roomVisible("room-lan-manual",!!ls&&ls.return_mode!=="nat");
+  $("room-lan-win-route").value=ls?.windows_route || "";
+  $("room-lan-linux-route").value=ls?.linux_route || "";
   roomList("room-members", members, roomMemberRow, "等待其他成员加入...");
   roomList("room-service-list", activeServices, service=>roomServiceRow(service,online), "尚无实测可用服务");
   roomList("room-idle-service-list", services, roomServiceRow, "尚无实测可用服务");
@@ -1666,14 +1679,24 @@ async function startRoom(mode) {
   roomVisible("room-error", false);
   try {
     const value = id => ($(id)?.value || "").trim();
-    if (mode === "host" && $("room-custom-toggle")?.checked) {
-      const network = {cidr:value("room-cidr"),host_ip:value("room-host-ip"),vm_bridge:null};
-      if (!network.cidr || !network.host_ip) throw new Error("请填写房间网段和房主 IP。");
-      if ($("room-vm-toggle")?.checked) {
-        network.vm_bridge={virtual_ip:value("room-vm-alias-input"),target_ip:value("room-vm-target"),gateway_ip:value("room-vm-gateway") || null};
-        if(!network.vm_bridge.virtual_ip || !network.vm_bridge.target_ip)throw new Error("请填写虚拟机映射 IP 和实际 LAN IP。");
+    if (mode === "host") {
+      const short_code=value("room-host-code");
+      if(!/^[0-9]{8}$/.test(short_code))throw new Error("请自行填写完整的 8 位数字连接码。");
+      const routeMode=value("room-route-mode") || "lan";
+      let network=null, lan=null;
+      if ($("room-custom-toggle")?.checked || routeMode==="alias") {
+        network={cidr:value("room-cidr"),host_ip:value("room-host-ip"),vm_bridge:null};
+        if (!network.cidr || !network.host_ip) throw new Error("请填写房间虚拟网段和房主 IP。");
+        if (routeMode==="alias") {
+          network.vm_bridge={virtual_ip:value("room-vm-alias-input"),target_ip:value("room-vm-target"),gateway_ip:value("room-vm-gateway") || null};
+          if(!network.vm_bridge.virtual_ip || !network.vm_bridge.target_ip)throw new Error("请填写映射 IP 和实际 LAN IP。");
+        }
       }
-      renderRoom(await send("CreateRoomConfigured",{network}));
+      if(routeMode==="lan"){
+        lan={target_ip:value("room-lan-target"),gateway_ip:value("room-lan-gateway")||null,whole_lan:!!$("room-lan-whole")?.checked,cidr:value("room-lan-cidr")||null,auto_nat:!!$("room-lan-nat")?.checked};
+        if(!lan.target_ip)throw new Error("请填写虚拟机游戏服务器的实际 LAN IP。");
+      }
+      renderRoom(await send("CreateRoomAdvanced",{options:{short_code,network,lan}}));
     } else if(mode === "join" && value("room-preferred-ip")){
       renderRoom(await send("JoinRoomConfigured",{code,local_ip:value("room-preferred-ip")}));
     } else {
@@ -1720,14 +1743,25 @@ async function loadControllerStatus() {
 
 $("btn-new-room").addEventListener("click", () => openRoom("host"));
 function syncRoomConfiguration(){
-  const custom=!!$("room-custom-toggle")?.checked;
-  roomVisible("room-custom-fields",custom);
-  roomVisible("room-vm-fields",custom&&!!$("room-vm-toggle")?.checked);
+  const mode=$("room-route-mode")?.value||"lan";
+  roomVisible("room-lan-fields",mode==="lan");
+  roomVisible("room-custom-fields",mode==="alias"||!!$("room-custom-toggle")?.checked);
+  roomVisible("room-vm-fields",mode==="alias");
+  roomVisible("room-lan-cidr-field",!!$("room-lan-whole")?.checked);
 }
-$("room-custom-toggle").addEventListener("change",syncRoomConfiguration);
-$("room-vm-toggle").addEventListener("change",syncRoomConfiguration);
+for (const id of ["room-custom-toggle","room-route-mode","room-lan-whole"])$(id).addEventListener("change",syncRoomConfiguration);
+$("room-host-code").addEventListener("input",()=>{$("room-host-code").value=$("room-host-code").value.replace(/[^0-9]/g,"").slice(0,8);});
+$("room-random-code").addEventListener("click",()=>{
+  if(!globalThis.crypto?.getRandomValues){toast("请手动输入 8 位数字",true);return;}
+  const values=new Uint32Array(1);do{crypto.getRandomValues(values);}while(values[0]>=4200000000);
+  $("room-host-code").value=String(values[0]%100000000).padStart(8,"0");
+});
+syncRoomConfiguration();
 for(const [id,value] of [
   ["room-copy-vm-ip",()=>S.roomStatus?.vm_alias],
+  ["room-copy-lan-ip",()=>S.roomStatus?.lan_route?.target],
+  ["room-copy-lan-win",()=>S.roomStatus?.lan_status?.windows_route],
+  ["room-copy-lan-linux",()=>S.roomStatus?.lan_status?.linux_route],
   ["room-copy-win-route",()=>S.roomStatus?.vm_bridge?.windows_route],
   ["room-copy-linux-route",()=>S.roomStatus?.vm_bridge?.linux_route]
 ]){

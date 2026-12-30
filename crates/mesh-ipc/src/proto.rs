@@ -18,6 +18,24 @@ pub struct RoomNetworkOptions {
     #[serde(default)] pub vm_bridge:Option<VmBridgeOptions>,
 }
 
+/// Real LAN route settings. A single target is the default (/32); whole_lan
+/// optionally advertises an on-link private CIDR. The room IPAM remains separate.
+#[derive(Debug,Clone,PartialEq,Serialize,Deserialize)]
+pub struct LanRouteOptions {
+    pub target_ip:Ipv4Addr,
+    #[serde(default)] pub gateway_ip:Option<Ipv4Addr>,
+    #[serde(default)] pub whole_lan:bool,
+    #[serde(default)] pub cidr:Option<String>,
+    #[serde(default="default_true")] pub auto_nat:bool,
+}
+fn default_true()->bool{true}
+#[derive(Debug,Clone,PartialEq,Serialize,Deserialize)]
+pub struct RoomCreateOptions {
+    pub short_code:String,
+    #[serde(default)] pub network:Option<RoomNetworkOptions>,
+    #[serde(default)] pub lan:Option<LanRouteOptions>,
+}
+
 /// UI → Agent 命令（M1-1：好友/设备/直连/Controller 配置）。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "cmd")]
@@ -31,6 +49,7 @@ pub enum Command {
     /// Room v2：房主创建多人房间，公共信令不承载业务数据。
     CreateRoom,
     CreateRoomConfigured { network:RoomNetworkOptions },
+    CreateRoomAdvanced { options:RoomCreateOptions },
     JoinRoom { code: String },
     JoinRoomConfigured { code:String, local_ip:Ipv4Addr },
     GetRoomStatus,

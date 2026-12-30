@@ -317,6 +317,7 @@ pub struct MeshVnic {
     /// 本会话经 `add_peer_route` 安装的对端 Overlay IP /32 路由
     /// （stop 时统一回收——规格八：路由生命周期 = 会话生命周期）
     peer_routes: Mutex<Vec<Ipv4Addr>>,
+    lan_routes:Mutex<Vec<(Ipv4Addr,u8)>>,
     /// M0-3.1：Mutex 获取时是否观察到 WAIT_ABANDONED（前 Owner 崩溃 → 本进程接管）
     lock_recovered_from_abandoned: bool,
 }
@@ -429,6 +430,7 @@ impl MeshVnic {
             allow_group,
             luid: Some(luid.0),
             peer_routes: Mutex::new(Vec::new()),
+            lan_routes:Mutex::new(Vec::new()),
             lock_recovered_from_abandoned,
         })
     }
@@ -509,6 +511,39 @@ impl MeshVnic {
             routes.push(peer);
         }
         Ok(())
+    }
+
+    /// Room-only real LAN routes. The tunnel's separate room prefix remains
+    /// unchanged; a /32 may deliberately override a less-specific local LAN.
+    pub fn add_room_lan_route(&self,subnet:Ipv4Addr,prefix:u8)->Result<(),VnicError>{
+        let invalid=|reason:String|VnicError::ConfigInvalid{field:"room_lan_route",reason};
+        if !self.allow_group||!(16..=32).contains(&prefix){return Err(invalid("只允许房间模式的私有 IPv4 /16–/32 路由".into()));}
+        let m=u32::MAX << (32-prefix as u32);
+        if u32::from(subnet)&m!=u32::from(subnet)||!subnet.is_private()||!Ipv4Addr::from(u32::from(subnet)|!m).is_private(){return Err(invalid("真实 LAN 路由必须为规范私有网段".into()));}
+        let overlap_prefix=prefix.min(self.config.overlay_prefix);
+        let overlap_mask=if overlap_prefix==0{0}else{u32::MAX << (32-overlap_prefix as u32)};
+        if u32::from(subnet)&overlap_mask==u32::from(self.config.overlay_net)&overlap_mask{return Err(invalid("真实 LAN 与虚拟网段冲突".into()));}
+        let luid=NetLuid(self.luid.ok_or_else(||invalid("虚拟网卡未启动".into()))?);
+        let mut routes=self.lan_routes.lock().expect("lan_routes");
+        if routes.contains(&(subnet,prefix)){return Ok(());}
+        if prefix<32{
+            let conflicts=crate::ip_config::detect_subnet_conflicts(subnet,prefix,Some(luid.0))?;
+            if !conflicts.is_empty(){return Err(invalid(format!("真实 LAN 与客户端实际网段冲突：{}。请房主选择仅路由游戏服务器 IP",conflicts.join(", "))));}
+        }else if crate::ip_config::local_ipv4_interfaces()?.iter().any(|(ip,_,_)|*ip==subnet){
+            return Err(invalid("游戏服务器 IP 与客户端本机 IP 相同，不能覆盖".into()));
+        }
+        crate::ip_config::check_room_lan_routes(luid.0,subnet,prefix)?;
+        crate::ip_config::set_room_lan_route(luid,subnet,prefix)?;
+        routes.push((subnet,prefix));Ok(())
+    }
+    pub fn installed_room_lan_routes(&self)->Vec<(Ipv4Addr,u8)>{self.lan_routes.lock().expect("lan_routes").clone()}
+    fn remove_all_lan_routes(&mut self){
+        let routes=std::mem::take(&mut *self.lan_routes.lock().expect("lan_routes"));
+        if let Some(luid)=self.luid{
+            for (subnet,prefix) in routes{
+                if let Err(e)=crate::ip_config::remove_room_lan_route(NetLuid(luid),subnet,prefix){tracing::warn!(target:"vnic","LAN route cleanup {subnet}/{prefix}: {e}");}
+            }
+        }
     }
 
     /// 删除对端 /32 路由（幂等：未安装 → `Ok(())`）。
@@ -598,6 +633,7 @@ impl MeshVnic {
         let started = Instant::now();
         // 0. 规格八：回收本会话安装的对端 /32 路由（先于一切资源释放；
         //    路由生命周期 = 会话生命周期，绝不遗留）
+        self.remove_all_lan_routes();
         self.remove_all_peer_routes();
         // 1. 停止接受新包：drop TX sender → TX worker 退出
         self.tx = None;

@@ -122,11 +122,28 @@
         <article class="room-launch-card host-launch">
           <div class="launch-icon" aria-hidden="true">＋</div><div><h2>创建房间</h2><p>你将成为服务端，负责成员和虚拟 IP 分配。</p></div>
           <div class="room-settings">
-            <label class="room-check"><input id="room-custom-toggle" type="checkbox"> 自定义虚拟 IP 网段</label>
+            <label>自定义 8 位连接码</label>
+            <div class="room-code-input-row"><input id="room-host-code" class="room-input" inputmode="numeric" maxlength="8" autocomplete="off" spellcheck="false" placeholder="例如 12345678" aria-label="自定义 8 位连接码"><button id="room-random-code" class="btn btn-secondary btn-sm" type="button">随机生成</button></div>
+            <label>房间用途<select id="room-route-mode" class="room-input"><option value="lan" selected>真实局域网 · 直接访问原始 IP</option><option value="room">普通虚拟局域网</option><option value="alias">虚拟 IP 映射（兼容模式）</option></select></label>
+            <div id="room-lan-fields" class="room-settings">
+              <label>游戏服务端实际 IP<input id="room-lan-target" class="room-input" placeholder="例如 192.168.10.155" spellcheck="false"></label>
+              <p>玩家加入房间后，游戏中直接输入上面的原始 IP，无需设置映射别名。</p>
+              <details class="room-advanced">
+                <summary>高级路由设置</summary>
+                <div class="room-settings">
+                  <label class="room-check"><input id="room-lan-whole" type="checkbox"> 路由整个真实 LAN 网段</label>
+                  <label id="room-lan-cidr-field" class="hidden">真实 LAN 网段（留空自动检测）<input id="room-lan-cidr" class="room-input" placeholder="192.168.10.0/24" spellcheck="false"></label>
+                  <label>宿主机 LAN IP（留空自动检测）<input id="room-lan-gateway" class="room-input" placeholder="192.168.10.147" spellcheck="false"></label>
+                  <label class="room-check"><input id="room-lan-nat" type="checkbox" checked> 尝试自动回程 NAT（无需配置虚拟机）</label>
+                  <p>若 Windows 不支持或已存在 NAT，软件会提示手动回程路由，不改变现有 NAT。</p>
+                </div>
+              </details>
+            </div>
+            <label class="room-check"><input id="room-custom-toggle" type="checkbox"> 自定义房间内部虚拟网段（通常无需修改）</label>
             <div id="room-custom-fields" class="room-settings hidden">
               <label>房间网段<input id="room-cidr" class="room-input" value="10.77.0.0/24" spellcheck="false"></label>
               <label>房主虚拟 IP<input id="room-host-ip" class="room-input" value="10.77.0.1" spellcheck="false"></label>
-              <label class="room-check"><input id="room-vm-toggle" type="checkbox"> 映射桥接虚拟机的游戏服务端</label>
+              
               <div id="room-vm-fields" class="room-settings hidden">
                 <label>游戏服务端虚拟 IP<input id="room-vm-alias-input" class="room-input" placeholder="10.77.0.10" spellcheck="false"></label>
                 <label>虚拟机实际 LAN IP<input id="room-vm-target" class="room-input" placeholder="192.168.1.50" spellcheck="false"></label>
@@ -168,6 +185,20 @@
               <p>在虚拟机内以管理员权限执行对应命令，为房间网段添加回程路由。</p>
               <label>Windows<input id="room-vm-win-route" class="room-input" readonly></label><button id="room-copy-win-route" class="btn btn-secondary btn-sm">复制 Windows 命令</button>
               <label>Linux<input id="room-vm-linux-route" class="room-input" readonly></label><button id="room-copy-linux-route" class="btn btn-secondary btn-sm">复制 Linux 命令</button>
+            </div>
+          </article>
+          <article id="room-lan-panel" class="glass-panel hidden">
+            <div class="panel-title-row"><div><h2>真实局域网</h2><p>游戏客户端直接使用以下原始地址连接</p></div><span id="room-lan-prefix" class="path-tag">--</span></div>
+            <div class="room-network-row"><span>游戏服务端实际 IP</span><strong id="room-lan-ip">--</strong><button id="room-copy-lan-ip" class="btn btn-secondary btn-sm" type="button">复制 IP</button></div>
+            <div id="room-lan-host-status" class="room-settings hidden">
+              <div class="room-network-row"><span>宿主 LAN IP</span><strong id="room-lan-host-ip">--</strong></div>
+              <strong id="room-lan-return">--</strong>
+              <p id="room-lan-warning" class="muted hidden"></p>
+              <div id="room-lan-manual" class="room-settings hidden">
+                <p>自动回程未启用。在虚拟机或实际 LAN 网关内执行相应命令后，玩家才可正常收发数据。</p>
+                <label>Windows<input id="room-lan-win-route" class="room-input" readonly></label><button id="room-copy-lan-win" class="btn btn-secondary btn-sm" type="button">复制 Windows 命令</button>
+                <label>Linux<input id="room-lan-linux-route" class="room-input" readonly></label><button id="room-copy-lan-linux" class="btn btn-secondary btn-sm" type="button">复制 Linux 命令</button>
+              </div>
             </div>
           </article>
           <article class="glass-panel members-panel">

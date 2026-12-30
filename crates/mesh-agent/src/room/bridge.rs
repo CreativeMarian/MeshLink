@@ -84,6 +84,97 @@ impl BridgeRuntime{
         Ok(Self{info:status(net,&config,gateway),_lease:Some(lease)})
     }
 }
+/// Real LAN mode keeps the actual server IP on both directions. The plan
+/// is computed before advertising the room and contains only an on-link
+/// RFC1918 target or subnet selected by the host.
+#[derive(Clone,Copy)]
+pub struct LanPlan{
+    pub route:wire::LanRoute,
+    gateway:Ipv4Addr,index:u32,auto_nat:bool,
+}
+impl LanPlan{
+    pub fn prepare(net:RoomNetwork,config:&mesh_ipc::proto::LanRouteOptions,mock:bool)->Result<Self,String>{
+        if !config.target_ip.is_private()||net.contains(config.target_ip){return Err("游戏服务端实际 IP 必须位于房间虚拟网段之外的私有 LAN".into());}
+        let interfaces=if mock{
+            vec![(config.gateway_ip.ok_or("Mock 真实 LAN 需要宿主 LAN IP")?,24,1)]
+        }else{mesh_vnic::local_ipv4_interfaces().map_err(|e|format!("枚举宿主 IPv4 网卡失败: {e}"))?};
+        let (gateway,index)=gateway_for(config.target_ip,config.gateway_ip,&interfaces)?;
+        if net.contains(gateway){return Err("真实 LAN 网卡与房间虚拟网段重叠".into());}
+        let physical_prefix=interfaces.iter().find(|(ip,_,i)|*ip==gateway&&*i==index).ok_or("LAN 网卡已改变")?.1;
+        let physical_subnet=Ipv4Addr::from(u32::from(gateway)&wire::mask(physical_prefix));
+        if physical_prefix<31&&(config.target_ip==physical_subnet||config.target_ip==Ipv4Addr::from(u32::from(physical_subnet)|!wire::mask(physical_prefix))){return Err("游戏服务端实际 IP 不能为 LAN 网段地址或广播地址".into());}
+        let (subnet,prefix)=if !config.whole_lan{(config.target_ip,32)}else if let Some(cidr)=config.cidr.as_deref().filter(|s|!s.trim().is_empty()){
+            let (a,p)=cidr.trim().split_once('/').ok_or("实际 LAN 网段格式示例 192.168.10.0/24")?;
+            (a.parse::<Ipv4Addr>().map_err(|_|"实际 LAN IPv4 非法")?,p.parse::<u8>().map_err(|_|"实际 LAN 前缀非法")?)
+        }else{(physical_subnet,physical_prefix)};
+        let route=wire::LanRoute{subnet,prefix,target:config.target_ip};
+        route.validate(net)?;
+        if prefix<physical_prefix||!wire::same_net(subnet,physical_subnet,physical_prefix){
+            return Err("路由网段必须完全位于宿主机选定的直连 LAN 内".into());
+        }
+        Ok(Self{route,gateway,index,auto_nat:config.auto_nat})
+    }
+}
+#[derive(Debug,Clone,Serialize)]
+pub struct LanStatus{
+    pub route_cidr:String,pub target_ip:Ipv4Addr,pub gateway_ip:Ipv4Addr,
+    pub return_mode:String,pub warning:Option<String>,
+    pub windows_route:String,pub linux_route:String,
+}
+pub struct LanRuntime{pub info:LanStatus,_nat:Option<NatLease>,_forwarding:Option<ForwardingLease>}
+impl LanRuntime{
+    pub fn activate(net:RoomNetwork,plan:LanPlan,room_id:&str,mock:bool)->Result<Self,String>{
+        let mut info=LanStatus{
+            route_cidr:plan.route.cidr(),target_ip:plan.route.target,gateway_ip:plan.gateway,
+            return_mode:"route".into(),warning:None,
+            windows_route:format!("route add {} mask {} {}",net.subnet,Ipv4Addr::from(wire::mask(net.prefix)),plan.gateway),
+            linux_route:format!("sudo ip route add {} via {}",net.cidr(),plan.gateway),
+        };
+        if mock{return Ok(Self{info,_nat:None,_forwarding:None});}
+        let interfaces=mesh_vnic::local_ipv4_interfaces().map_err(|e|e.to_string())?;
+        let room_indexes:Vec<_>=interfaces.iter().filter(|(ip,_,_)|*ip==net.host).map(|(_,_,i)|*i).collect();
+        if room_indexes.len()!=1||room_indexes[0]==plan.index{return Err("未找到独立的 MeshLink 与实际 LAN 网卡".into());}
+        let result=powershell(&format!(
+            "$r=@(Find-NetRoute -RemoteIPAddress '{}' | Where-Object {{ $_.DestinationPrefix }}); if($r.Count -ne 1){{throw 'Cannot determine unique route'}}; Write-Output (\"$($r[0].InterfaceIndex)|$($r[0].NextHop)\")",
+            plan.route.target))?;
+        if result.trim()!=format!("{}|0.0.0.0",plan.index){return Err(format!("游戏服务器不经选定网卡直连：{result}"));}
+        let mut forwarding=ForwardingLease{changes:vec![]};
+        forwarding.enable(room_indexes[0],net.host)?;
+        forwarding.enable(plan.index,plan.gateway)?;
+        let nat=if plan.auto_nat{
+            match NatLease::create(net,room_id){
+                Ok(lease)=>{info.return_mode="nat".into();Some(lease)}
+                Err(e)=>{info.warning=Some(format!("自动 NAT 不可用，未修改其他 NAT。请在游戏服务端添加回程路由：{e}"));None}
+            }
+        }else{None};
+        Ok(Self{info,_nat:nat,_forwarding:Some(forwarding)})
+    }
+}
+/// WinNAT has one internal prefix on many Windows versions. Never change
+/// or delete pre-existing NATs (e.g. Hyper-V or Docker). Only remove our own.
+struct NatLease{name:String,prefix:String}
+impl NatLease{
+    fn create(net:RoomNetwork,room_id:&str)->Result<Self,String>{
+        if room_id.len()!=32||!room_id.bytes().all(|b|b.is_ascii_hexdigit()){return Err("无效房间标识".into());}
+        // Do not register a cleanup lease until absence of all NATs is proven.
+        powershell("if(@(Get-NetNat).Count -ne 0){throw 'Existing Windows NAT detected'}")?;
+        let lease=Self{name:format!("MeshLinkRoom-{room_id}"),prefix:net.cidr()};
+        let result=powershell(&format!("if(@(Get-NetNat).Count -ne 0){{throw 'Existing Windows NAT detected'}}; New-NetNat -Name '{}' -InternalIPInterfaceAddressPrefix '{}' | Out-Null; (Get-NetNat -Name '{}').InternalIPInterfaceAddressPrefix",lease.name,lease.prefix,lease.name));
+        match result{
+            Ok(v) if v.trim()==lease.prefix=>Ok(lease),
+            Ok(_)=>Err("Windows 未确认该 NAT 配置".into()),
+            Err(e)=>Err(e),
+        }
+    }
+}
+impl Drop for NatLease{
+    fn drop(&mut self){
+        if let Err(e)=powershell(&format!("$n=Get-NetNat -Name '{}' -ErrorAction SilentlyContinue; if($n -and $n.InternalIPInterfaceAddressPrefix -eq '{}'){{$n | Remove-NetNat -Confirm:$false}}",self.name,self.prefix)){
+            tracing::warn!(error=%e,"LAN NAT cleanup failed");
+        }
+    }
+}
+
 /// Run a narrowly scoped local Windows network cmdlet. Only typed IPv4 and
 /// OS interface indexes enter the command, and output is drained while waiting
 /// so the host worker can time out instead of hanging during room shutdown.
@@ -283,6 +374,118 @@ mod tests{
         assert_eq!(pseudo_sum(&translated),0);
         drop(vm);lan.stop().unwrap();room.stop().unwrap();
         println!("Actual Windows IPv4 forwarding and VM alias round trip PASS");
+    }
+
+    #[test]
+    fn lan_plan_selects_single_real_target_or_subnet(){
+        let ip=|s:&str|s.parse::<Ipv4Addr>().unwrap();
+        let n=RoomNetwork::from_cidr("10.77.0.0/24",ip("10.77.0.1"),None).unwrap();
+        let mut opt=mesh_ipc::proto::LanRouteOptions{target_ip:ip("192.168.10.155"),gateway_ip:Some(ip("192.168.10.147")),whole_lan:false,cidr:None,auto_nat:true};
+        assert_eq!(LanPlan::prepare(n,&opt,true).unwrap().route.cidr(),"192.168.10.155/32");
+        opt.whole_lan=true;
+        assert_eq!(LanPlan::prepare(n,&opt,true).unwrap().route.cidr(),"192.168.10.0/24");
+        opt.cidr=Some("192.168.0.0/16".into());
+        assert!(LanPlan::prepare(n,&opt,true).is_err());
+    }
+    #[test]
+    #[ignore]
+    fn windows_real_lan_forwarding_smoke(){
+        use mesh_vnic::{MeshVnic,VnicConfig};
+        let ip=|s:&str|s.parse::<Ipv4Addr>().unwrap();
+        let host=ip("10.219.178.1");let guest=ip("10.219.178.2");
+        let gateway=ip("10.219.179.1");let target=ip("10.219.179.2");
+        let network=RoomNetwork::from_cidr("10.219.178.0/24",host,None).unwrap();
+        let config=|name:&str,addr,subnet|VnicConfig{
+            adapter_name:name.into(),tunnel_type:"MeshLink".into(),ring_capacity:0x400000,virtual_ip:addr,
+            prefix_len:24,overlay_net:subnet,overlay_prefix:24,tx_queue_len:1024,
+            shutdown_timeout:Duration::from_secs(5),requested_guid:None,
+        };
+        let dll=std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../third_party/wintun/bin/amd64/wintun.dll");
+        let mut room=MeshVnic::create_room_with_dll(&dll,config("MeshLinkRealLanRoom",host,network.subnet)).expect("create room adapter");
+        let mut lan=MeshVnic::create_room_with_dll(&dll,config("MeshLinkRealLanSide",gateway,ip("10.219.179.0"))).expect("create LAN adapter");
+        let plan=LanPlan::prepare(network,&mesh_ipc::proto::LanRouteOptions{target_ip:target,gateway_ip:Some(gateway),whole_lan:false,cidr:None,auto_nat:false},false).unwrap();
+        let runtime=LanRuntime::activate(network,plan,"11111111111111111111111111111111",false).expect("enable IPv4 forwarding");
+        room.add_peer_route(guest).unwrap();
+        let observe=|nic:&MeshVnic,src,dst|{
+            let deadline=Instant::now()+Duration::from_secs(10);
+            while Instant::now()<deadline{
+                if let Some(p)=nic.recv_timeout(Duration::from_millis(200)).unwrap(){
+                    if wire::ipv4(&p)==Some((src,dst))&&p.get(9)==Some(&17){return p;}
+                }
+            }
+            panic!("Windows failed to forward {src} -> {dst}");
+        };
+        room.send(packet(guest,target,17)).unwrap();
+        assert_eq!(pseudo_sum(&observe(&lan,guest,target)),0);
+        lan.send(packet(target,guest,17)).unwrap();
+        assert_eq!(pseudo_sum(&observe(&room,target,guest)),0);
+        drop(runtime);lan.stop().unwrap();room.stop().unwrap();
+        // On a fresh guest adapter, an actual host route outside the room is
+        // installed and used by a real Windows UDP socket.
+        let local=ip("10.221.178.3");let server=ip("192.168.243.55");
+        let mut guest_nic=MeshVnic::create_room_with_dll(&dll,config("MeshLinkRealLanGuest",local,ip("10.221.178.0"))).expect("guest adapter");
+        guest_nic.add_room_lan_route(server,32).unwrap();
+        assert!(guest_nic.routes_via_self().unwrap().contains(&(server,32)));
+        let socket=std::net::UdpSocket::bind((local,0)).unwrap();
+        let marker=b"meshlink-original-server-address";
+        let deadline=Instant::now()+Duration::from_secs(8);
+        let mut captured=false;
+        while Instant::now()<deadline{
+            let _=socket.send_to(marker,(server,27191));
+            if let Some(p)=guest_nic.recv_timeout(Duration::from_millis(200)).unwrap(){
+                if wire::ipv4(&p)==Some((local,server))&&p.windows(marker.len()).any(|x|x==marker){captured=true;break;}
+            }
+        }
+        assert!(captured,"real Windows UDP must use the installed original-IP host route");
+        guest_nic.stop().unwrap();
+        println!("Actual LAN packet forwarding and Windows original-IP host route PASS");
+    }
+
+    // Optional real WinNAT test: only the ephemeral runner, never remove an
+    // existing NAT. If unavailable, the product reports the manual route.
+    #[test]
+    #[ignore]
+    fn windows_real_lan_auto_nat_smoke(){
+        use mesh_vnic::{MeshVnic,VnicConfig};
+        let ip=|s:&str|s.parse::<Ipv4Addr>().unwrap();
+        let host=ip("10.220.178.1");let guest=ip("10.220.178.2");
+        let gateway=ip("10.220.179.1");let target=ip("10.220.179.2");
+        let network=RoomNetwork::from_cidr("10.220.178.0/24",host,None).unwrap();
+        let config=|name:&str,addr,subnet|VnicConfig{
+            adapter_name:name.into(),tunnel_type:"MeshLink".into(),ring_capacity:0x400000,virtual_ip:addr,
+            prefix_len:24,overlay_net:subnet,overlay_prefix:24,tx_queue_len:1024,
+            shutdown_timeout:Duration::from_secs(5),requested_guid:None,
+        };
+        let dll=std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../third_party/wintun/bin/amd64/wintun.dll");
+        let mut room=MeshVnic::create_room_with_dll(&dll,config("MeshLinkNatRoomSmoke",host,network.subnet)).expect("create room adapter");
+        let mut lan=MeshVnic::create_room_with_dll(&dll,config("MeshLinkNatLanSmoke",gateway,ip("10.220.179.0"))).expect("create LAN adapter");
+        let plan=LanPlan::prepare(network,&mesh_ipc::proto::LanRouteOptions{target_ip:target,gateway_ip:Some(gateway),whole_lan:false,cidr:None,auto_nat:true},false).unwrap();
+        let runtime=LanRuntime::activate(network,plan,"22222222222222222222222222222222",false).expect("enable IPv4 forwarding");
+        assert_eq!(runtime.info.return_mode,"nat","WinNAT unavailable: {:?}",runtime.info.warning);
+        room.add_peer_route(guest).unwrap();
+        room.send(packet(guest,target,17)).unwrap();
+        let observe=|nic:&MeshVnic,src,dst|{
+            let deadline=Instant::now()+Duration::from_secs(10);
+            while Instant::now()<deadline{
+                if let Some(p)=nic.recv_timeout(Duration::from_millis(200)).unwrap(){
+                    if wire::ipv4(&p)==Some((src,dst))&&p.get(9)==Some(&17){return p;}
+                }
+            }
+            panic!("WinNAT failed to translate {src} -> {dst}");
+        };
+        let outbound=observe(&lan,gateway,target);
+        assert_eq!(pseudo_sum(&outbound),0);
+        let mut reply=packet(target,gateway,17);
+        reply[20..22].copy_from_slice(&outbound[22..24]);
+        reply[22..24].copy_from_slice(&outbound[20..22]);
+        reply[26..28].fill(0);
+        let sum=pseudo_sum(&reply);reply[26..28].copy_from_slice(&sum.to_be_bytes());
+        lan.send(reply).unwrap();
+        let inbound=observe(&room,target,guest);
+        assert_eq!(pseudo_sum(&inbound),0);
+        assert_eq!(&inbound[22..24],&27015u16.to_be_bytes());
+        drop(runtime);lan.stop().unwrap();room.stop().unwrap();
+        println!("Actual WinNAT UDP original server address round trip PASS");
     }
 
 }

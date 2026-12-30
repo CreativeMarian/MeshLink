@@ -521,3 +521,11 @@ h2 {font-size:20px;font-weight:650;}
 .room-network-row strong {font-variant-numeric:tabular-nums;overflow-wrap:anywhere;}
 .room-network-row button {flex:none;}
 .room-settings.hidden,.room-network-row.hidden {display:none!important;}
+
+.room-code-input-row {display:flex;align-items:center;gap:8px;min-width:0;}
+.room-code-input-row input {flex:1;min-width:0;font-size:17px;font-weight:650;letter-spacing:.08em;}
+.room-code-input-row button {flex:none;white-space:nowrap;}
+.room-advanced {border:1px solid #485d3233;border-radius:12px;padding:8px 10px;background:#ffffff35;}
+.room-advanced summary {cursor:pointer;font-size:12px;font-weight:600;}
+.room-advanced .room-settings {margin-bottom:0;}
+.room-settings label.hidden {display:none!important;}

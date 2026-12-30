@@ -33,10 +33,10 @@ fn three_agents_room_via_gui_ipc_works_without_controller(){
     let (a,sa)=spawn_service(config(0),&names[0]).unwrap();let (b,sb)=spawn_service(config(1),&names[1]).unwrap();let (c,sc)=spawn_service(config(2),&names[2]).unwrap();
     let mut uis:Vec<_>=names.iter().map(|n|PipeClient::connect(n,Duration::from_secs(8)).unwrap()).collect();
     let id=AtomicU64::new(1);
-    ok(&mut uis[0],&id,"CreateRoomConfigured",Some(json!({"network":{"cidr":"10.77.8.0/23","host_ip":"10.77.8.9"}})));
+    ok(&mut uis[0],&id,"CreateRoomAdvanced",Some(json!({"options":{"short_code":"00987654","network":{"cidr":"10.77.8.0/23","host_ip":"10.77.8.9"},"lan":{"target_ip":"192.168.10.155","gateway_ip":"192.168.10.147","auto_nat":false}}})));
     let mut code=String::new();let mut short=String::new();
     until(||{let v=ok(&mut uis[0],&id,"GetRoomStatus",None);if let (Some(value),Some(s))=(v["code"].as_str(),v["short_code"].as_str()){code=value.to_owned();short=s.to_owned();true}else{false}});
-    assert!(code.starts_with("ML2-"));assert_eq!(short.len(),8);assert!(short.bytes().all(|b|b.is_ascii_digit()));
+    assert!(code.starts_with("ML2-"));assert_eq!(short,"00987654");
     let diag=ok(&mut uis[0],&id,"GetDiagnostics",None);
     assert!(diag["room"]["code"].is_null()&&diag["room"]["short_code"].is_null(),"diagnostics must not expose invite");
     ok(&mut uis[1],&id,"JoinRoom",Some(json!({"code":format!("meshlink://room/{code}")})));
@@ -53,6 +53,14 @@ fn three_agents_room_via_gui_ipc_works_without_controller(){
     let packet=mesh_agent::icmp::echo_request(ip1,ip2);
     b.mock_overlay().unwrap().inject_outgoing(packet.clone());let overlay=c.mock_overlay().unwrap();
     until(||overlay.take_injected().contains(&packet));
+    let server="192.168.10.155".parse::<Ipv4Addr>().unwrap();
+    let direct=mesh_agent::icmp::echo_request(ip2,server);
+    overlay.inject_outgoing(direct.clone());
+    let host_overlay=a.mock_overlay().unwrap();
+    until(||host_overlay.take_injected().contains(&direct));
+    let reply=mesh_agent::icmp::echo_request(server,ip2);
+    host_overlay.inject_outgoing(reply.clone());until(||overlay.take_injected().contains(&reply));
+    assert_eq!(overlay.lan_routes(),vec![(server,32)]);
     ok(&mut uis[0],&id,"LeaveRoom",None);
     until(||!uis.iter_mut().skip(1).any(|ui|ok(ui,&id,"GetRoomStatus",None)["active"]==true));
     for ui in &mut uis{ok(ui,&id,"Shutdown",None);}

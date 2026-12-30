@@ -398,6 +398,9 @@ pub fn routes_via(luid: u64) -> Result<Vec<(Ipv4Addr, u8)>, VnicError> {
 ///   路由只负责把该 /32 的最长前缀匹配钉在 Wintun 接口上；
 /// - 不触碰默认路由 / DNS / 其它接口的路由。
 fn build_host_route_row(luid: NetLuid, peer_ip: Ipv4Addr) -> (MibIpForwardRow, OsError) {
+    build_route_row(luid,peer_ip,32)
+}
+fn build_route_row(luid:NetLuid,peer_ip:Ipv4Addr,prefix:u8)->(MibIpForwardRow,OsError){
     let mut if_index: u32 = 0;
     let os_conv = unsafe { ConvertInterfaceLuidToIndex(&luid, &mut if_index) };
     if os_conv != 0 {
@@ -409,7 +412,7 @@ fn build_host_route_row(luid: NetLuid, peer_ip: Ipv4Addr) -> (MibIpForwardRow, O
     // DestinationPrefix = IP_ADDRESS_PREFIX{ SOCKADDR_INET(ip), PrefixLength=32 }
     row.destination_prefix[0..2].copy_from_slice(&AF_INET.to_le_bytes());
     row.destination_prefix[4..8].copy_from_slice(&peer_ip.octets());
-    row.destination_prefix[28] = 32;
+    row.destination_prefix[28] = prefix;
     // NextHop：on-link 路由必须清零（仅 family 标记 IPv4）
     row.next_hop[0..2].copy_from_slice(&AF_INET.to_le_bytes());
     row.interface_luid = luid.0;
@@ -478,6 +481,45 @@ pub fn remove_host_route(luid: NetLuid, peer_ip: Ipv4Addr) -> Result<(), VnicErr
             Err(VnicError::RouteConfigurationFailed { os })
         }
     }
+}
+
+/// Explicit Room LAN route only. Keep the existing host-route API unchanged.
+pub fn set_room_lan_route(luid:NetLuid,subnet:Ipv4Addr,prefix:u8)->Result<(),VnicError>{
+    let (row,_)=build_route_row(luid,subnet,prefix);
+    let os=unsafe{CreateIpForwardEntry2(&row)};
+    if os==0||os==ERROR_OBJECT_ALREADY_EXISTS||os==ERROR_ALREADY_EXISTS{Ok(())}
+    else{Err(VnicError::RouteConfigurationFailed{os})}
+}
+pub fn remove_room_lan_route(luid:NetLuid,subnet:Ipv4Addr,prefix:u8)->Result<(),VnicError>{
+    let (row,_)=build_route_row(luid,subnet,prefix);
+    let os=unsafe{DeleteIpForwardEntry2(&row)};
+    if os==0||os==ERROR_NOT_FOUND{Ok(())}else{Err(VnicError::RouteConfigurationFailed{os})}
+}
+/// Reject a LAN route that would hijack an existing default next hop
+/// or an equal/more-specific route on another interface. The direct LAN
+/// connected prefix may be less-specific for a single /32 game server.
+pub fn check_room_lan_routes(luid:u64,subnet:Ipv4Addr,prefix:u8)->Result<(),VnicError>{
+    let mut table:*mut MibIpForwardTable=std::ptr::null_mut();
+    let os=unsafe{GetIpForwardTable2(AF_INET,&mut table)};
+    if os!=0{return Err(VnicError::RouteConfigurationFailed{os});}
+    let rows=unsafe{std::slice::from_raw_parts((*table).first.as_ptr(),(*table).num_entries as usize)};
+    let contains=|ip:Ipv4Addr|(u32::from(ip)&mask(prefix))==u32::from(subnet);
+    let mut conflict=None;
+    for r in rows{
+        if r.interface_luid==luid{continue;}
+        let d=&r.destination_prefix;let n=&r.next_hop;
+        if u16::from_le_bytes([d[0],d[1]])!=AF_INET{continue;}
+        let p=d[28];let dst=Ipv4Addr::new(d[4],d[5],d[6],d[7]);
+        let gateway=Ipv4Addr::new(n[4],n[5],n[6],n[7]);
+        if p==0&&!gateway.is_unspecified()&&contains(gateway){
+            conflict=Some(format!("目标 LAN 包含本机默认网关 {gateway}，不能覆盖它"));break;
+        }
+        if p>=prefix&&p<=32&&contains(dst){
+            conflict=Some(format!("目标 LAN 与本机现有路由 {dst}/{p} 冲突，请选单个服务器或修改网络"));break;
+        }
+    }
+    unsafe{FreeMibTable(table as *mut _)};
+    if let Some(reason)=conflict{Err(VnicError::ConfigInvalid{field:"room_lan_route",reason})}else{Ok(())}
 }
 
 #[cfg(test)]

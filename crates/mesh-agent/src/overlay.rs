@@ -42,6 +42,10 @@ pub trait OverlayBackend: Send {
     fn recv_timeout(&self, timeout: Duration) -> Result<Option<Vec<u8>>, MeshError>;
     /// 安装对端 /32 主机路由（规格八：仅对端 Overlay IP，绝不抢默认路由）。
     fn add_peer_route(&mut self, peer: Ipv4Addr) -> Result<(), MeshError>;
+    /// Explicit real LAN destination prefix for Room clients only.
+    fn add_lan_route(&mut self,_subnet:Ipv4Addr,_prefix:u8)->Result<(),MeshError>{
+        Err(MeshError::new(ErrorCode::ConfigInvalid,"此网络后端不支持真实 LAN 路由"))
+    }
     /// 已安装的对端 /32 路由（诊断）。
     fn routes_installed(&self) -> Vec<Ipv4Addr>;
     /// 本机 Overlay IP（未 up = None）。
@@ -129,6 +133,11 @@ impl OverlayBackend for WintunOverlay {
         v.add_peer_route(peer).map_err(|e| overlay_err("安装对端 /32 路由失败", e))
     }
 
+    fn add_lan_route(&mut self,subnet:Ipv4Addr,prefix:u8)->Result<(),MeshError>{
+        let v=self.vnic.as_ref().ok_or_else(||MeshError::new(ErrorCode::VnicOverlaySetupFailed,"Overlay 未启动"))?;
+        v.add_room_lan_route(subnet,prefix).map_err(|e|overlay_err("安装真实 LAN 路由失败",e))
+    }
+
     fn routes_installed(&self) -> Vec<Ipv4Addr> {
         self.vnic.as_ref().map(|v| v.installed_peer_routes()).unwrap_or_default()
     }
@@ -161,6 +170,7 @@ struct MockState {
     subnet: Option<Ipv4Addr>,
     prefix: u8,
     routes: Vec<Ipv4Addr>,
+    lan_routes:Vec<(Ipv4Addr,u8)>,
     /// 本机"协议栈"待发出（recv_timeout 取走 → 上行加密）
     outbound: VecDeque<Vec<u8>>,
     /// 已注入本机"协议栈"（send_packet 写入 → 测试断言）
@@ -187,6 +197,8 @@ impl Default for MockOverlay {
 }
 
 impl MockOverlay {
+    pub fn lan_routes(&self)->Vec<(Ipv4Addr,u8)>{self.state.lock().unwrap().lan_routes.clone()}
+
     /// 测试驱动：模拟本机协议栈/应用发出一个 L3 包（对端收方视角 = 加密上行）。
     pub fn inject_outgoing(&self, pkt: Vec<u8>) {
         let mut s = self.state.lock().unwrap();
@@ -286,6 +298,13 @@ impl OverlayBackend for MockOverlay {
         Ok(())
     }
 
+    fn add_lan_route(&mut self,subnet:Ipv4Addr,prefix:u8)->Result<(),MeshError>{
+        let mut s=self.state.lock().unwrap();
+        if !s.up{return Err(MeshError::new(ErrorCode::VnicOverlaySetupFailed,"Overlay 未启动（Mock）"));}
+        if !s.lan_routes.contains(&(subnet,prefix)){s.lan_routes.push((subnet,prefix));}
+        Ok(())
+    }
+
     fn routes_installed(&self) -> Vec<Ipv4Addr> {
         self.state.lock().unwrap().routes.clone()
     }
@@ -300,6 +319,7 @@ impl OverlayBackend for MockOverlay {
         s.local_ip = None;
         s.subnet = None;
         s.routes.clear();
+        s.lan_routes.clear();
         s.outbound.clear();
         s.injected.clear();
         Ok(())

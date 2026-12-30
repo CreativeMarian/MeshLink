@@ -75,9 +75,19 @@ impl Host{
     }
 }
 pub fn lookup(code:&str,pool:&SignalPool,stop:&Arc<AtomicBool>)->Result<Invite,String>{
-    lookup_inner(code,pool,stop,true)
+    lookup_inner(code,pool,stop,true,LOOKUP_TIMEOUT)?.ok_or_else(||"无法找到该房间：检查 8 位连接码、房主是否在线，或使用备用邀请链接".into())
 }
-fn lookup_inner(code:&str,pool:&SignalPool,stop:&Arc<AtomicBool>,use_lan:bool)->Result<Invite,String>{
+/// Best-effort collision check. MQTT is not a globally consistent registry;
+/// no answer cannot prove uniqueness during a network partition.
+pub fn ensure_available(code:&str,pool:&SignalPool,stop:&Arc<AtomicBool>)->Result<(),String>{
+    let timeout=if pool.directory_brokers().is_empty(){Duration::from_secs(2)}else{Duration::from_secs(7)};
+    match lookup_inner(code,pool,stop,true,timeout){
+        Ok(None)=>Ok(()),
+        Ok(Some(_))=>Err("该 8 位连接码已有在线房间使用，请换一个数字码".into()),
+        Err(e)=>Err(e),
+    }
+}
+fn lookup_inner(code:&str,pool:&SignalPool,stop:&Arc<AtomicBool>,use_lan:bool,timeout:Duration)->Result<Option<Invite>,String>{
     if !valid(code){return Err("请输入完整的 8 位数字连接码".into());}
     let request=wire::random::<16>()?;
     let query=seal(code,&Message::Query{request}).ok_or("无法构建房间查询")?;
@@ -97,7 +107,7 @@ fn lookup_inner(code:&str,pool:&SignalPool,stop:&Arc<AtomicBool>,use_lan:bool)->
         }
         Ok(())
     };
-    while start.elapsed()<LOOKUP_TIMEOUT&&!stop.load(Ordering::Acquire){
+    while start.elapsed()<timeout&&!stop.load(Ordering::Acquire){
         if last.is_none_or(|t:Instant|t.elapsed()>=Duration::from_secs(1)){
             bus.reconcile(&pool.directory_brokers());bus.publish(&query);
             if let Some(lan)=&lan{
@@ -111,11 +121,11 @@ fn lookup_inner(code:&str,pool:&SignalPool,stop:&Arc<AtomicBool>,use_lan:bool)->
         if let Some(lan)=&lan{
             for _ in 0..32{let Ok((n,_))=lan.recv_from(&mut buf)else{break;};receive(&buf[..n],&mut found)?;}
         }
-        if found.as_ref().is_some_and(|(t,_)|t.elapsed()>=Duration::from_millis(650)){return Ok(found.take().unwrap().1);}
+        if found.as_ref().is_some_and(|(t,_)|t.elapsed()>=Duration::from_millis(900)){return Ok(Some(found.take().unwrap().1));}
         std::thread::sleep(Duration::from_millis(20));
     }
     if stop.load(Ordering::Acquire){return Err("已取消房间查询".into());}
-    found.map(|(_,i)|i).ok_or_else(||"无法找到该房间：检查 8 位连接码、房主是否在线，或使用备用邀请链接".into())
+    Ok(found.map(|(_,i)|i))
 }
 #[cfg(test)]
 mod tests{
@@ -135,7 +145,7 @@ mod tests{
         assert!(!pool.ranked().is_empty(),"No public MQTT brokers reachable");
         let stop=Arc::new(AtomicBool::new(false));
         let code=new_code().unwrap();
-        let invite=Invite{secret:[19;32],host_id:"directory-ci-host".into(),host_key:[29;32],brokers:pool.room_brokers(),candidates:vec!["127.0.0.1:12345".parse().unwrap()],custom:None};
+        let invite=Invite{secret:[19;32],host_id:"directory-ci-host".into(),host_key:[29;32],brokers:pool.room_brokers(),candidates:vec!["127.0.0.1:12345".parse().unwrap()],custom:None,lan:None};
         let expected=invite.room_id();
         let mut host=Host::new(code.clone(),&pool,stop.clone());
         host.lan=None;
@@ -143,9 +153,9 @@ mod tests{
         let thread=std::thread::spawn(move||{
             while !s.load(Ordering::Acquire){host.poll(&invite,&p);std::thread::sleep(Duration::from_millis(20));}
         });
-        let result=lookup_inner(&code,&pool,&stop,false);
+        let result=lookup_inner(&code,&pool,&stop,false,LOOKUP_TIMEOUT);
         stop.store(true,Ordering::Release);thread.join().unwrap();
-        assert_eq!(result.expect("Public MQTT 8-digit lookup").room_id(),expected);
+        assert_eq!(result.expect("Public MQTT 8-digit lookup").expect("room found").room_id(),expected);
         println!("Public MQTT eight-digit code roundtrip PASS without LAN");
     }
 

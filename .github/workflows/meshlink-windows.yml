@@ -147,6 +147,15 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test --locked -p mesh-agent --lib room::bridge::tests::windows_vm_forwarding_smoke -- --ignored --test-threads=1 --nocapture
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked -p mesh-agent --lib room::bridge::tests::windows_real_lan_forwarding_smoke -- --ignored --test-threads=1 --nocapture
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Real Windows automatic return NAT (best effort)
+        if: always()
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          cargo test --locked -p mesh-agent --lib room::bridge::tests::windows_real_lan_auto_nat_smoke -- --ignored --test-threads=1 --nocapture
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Live public MQTT pool probe (best effort)
         if: always()
         continue-on-error: true
