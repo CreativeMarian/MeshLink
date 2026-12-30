@@ -21,6 +21,19 @@ function show(view){
   document.querySelectorAll(".nav-btn").forEach(b=>b.classList.toggle("active",b.dataset.view===view));
   if(view==="diag"){renderDiag();}
 }
+const GUIDE_TOPICS=["overview","same","room","lan","troubleshoot"];
+function showGuide(topic="overview"){
+  if(!GUIDE_TOPICS.includes(topic))topic="overview";
+  S.guideTopic=topic;
+  show("guide");
+  for(const key of GUIDE_TOPICS){
+    const active=key===topic,tab=$("guide-tab-"+key);
+    roomVisible("guide-page-"+key,active);
+    tab?.classList.toggle("active",active);
+    tab?.setAttribute?.("aria-pressed",String(active));
+  }
+  window.scrollTo?.(0,0);
+}
 function roomLinkCode(v){if(typeof v!=="string")return null;const c=v.trim().replace(/^meshlink:\/\/room\//,"");return /^ML2-[A-Za-z0-9_-]+$/.test(c)&&c.length<=8192?c:null;}
 function roomJoinCode(v){const c=String(v??"").trim();return /^[0-9]{8}$/.test(c)?c:roomLinkCode(c);}
 function ipv4(v){return /^\d{1,3}(\.\d{1,3}){3}$/.test(v)&&v.split(".").every(x=>Number(x)<=255);}
@@ -143,17 +156,23 @@ async function runRouteProbe(){
 async function runProbe(){const address=value("probe-address"),port=Number(value("probe-port"));if(!ipv4(address)||!Number.isInteger(port)||port<1||port>65535){roomEl("probe-result","请填写服务器 IPv4 和实际 TCP 登录端口（1–65535）。");return;}
   $("probe-run").disabled=true;roomEl("probe-result","正在检测 TCP 连接...");try{const r=await invoke("probe_game_tcp",{address,port});roomEl("probe-result",r?.reachable?"TCP 端口可达 · "+r.elapsed_ms+" ms · 本机源 IP "+(r.local_ip||"--")+"。若仍登录失败，请检查游戏版本、协议握手及其他服务地址。":"TCP 端口不可达："+(r?.error||"未知错误")+"。请核对服务器地址、端口、网络路由和服务监听。");}catch(e){roomEl("probe-result",formatError(e));}finally{$("probe-run").disabled=false;}}
 function bind(id,fn){$(id)?.addEventListener("click",fn);}
-document.querySelectorAll(".nav-btn").forEach(b=>b.addEventListener("click",()=>{error("");show(b.dataset.view);}));
+document.querySelectorAll(".nav-btn").forEach(b=>b.addEventListener("click",()=>{error("");if(b.dataset.view==="guide")showGuide(S.guideTopic);else show(b.dataset.view);}));
 document.querySelectorAll(".select-mode").forEach(b=>b.addEventListener("click",()=>chooseMode(b.dataset.mode)));
 for(const id of ["room-route-mode","room-lan-whole"])$(id).addEventListener("change",syncMode);
 $("guest-ip-mode").addEventListener("change",()=>roomVisible("guest-ip-field",value("guest-ip-mode")==="manual"));
 for(const id of ["btn-new-room","idle-create"])bind(id,()=>openRoom("host"));
 for(const id of ["btn-enter-room","idle-join"])bind(id,()=>openRoom("join"));
+for(const topic of GUIDE_TOPICS)bind("guide-tab-"+topic,()=>showGuide(topic));
+for(const topic of ["same","room","lan"])for(const prefix of ["guide-mode-","guide-overview-"])bind(prefix+topic,()=>showGuide(topic));
+for(const id of ["settings-guide","guide-join"])bind(id,()=>showGuide("overview"));
+bind("guide-create-current",()=>showGuide(value("room-route-mode")));
+bind("guide-diag",()=>showGuide("troubleshoot"));
+bind("guide-create",()=>openRoom("host"));bind("guide-join-now",()=>openRoom("join"));
 bind("btn-open-room",()=>openRoom());bind("more-modes",()=>show("modes"));
 bind("room-create",()=>startRoom("host"));bind("room-join",()=>startRoom("join"));bind("room-leave",leaveRoom);
 for(const [id,fn] of [["room-copy",()=>S.roomStatus?.short_code],["room-copy-link",()=>S.roomStatus?.code?"meshlink://room/"+S.roomStatus.code:""],["room-copy-lan-ip",()=>S.roomStatus?.lan_route?.target],["room-copy-lan-win",()=>S.roomStatus?.lan_status?.windows_route],["room-copy-lan-linux",()=>S.roomStatus?.lan_status?.linux_route],["room-copy-vm-ip",()=>S.roomStatus?.vm_alias],["room-copy-win-route",()=>S.roomStatus?.vm_bridge?.windows_route],["room-copy-linux-route",()=>S.roomStatus?.vm_bridge?.linux_route],["diag-copy",()=>$("diag-status").textContent]])bind(id,async()=>{try{await copyText(fn());}catch(e){error(formatError(e));}});
 for(const id of ["agent-retry","settings-retry"])bind(id,async()=>{await ensureAgent(true);await refreshRoom();});
-for(const id of ["btn-diag","settings-diag"])bind(id,()=>{show("diag");if(S.roomStatus?.lan_route?.target&&!value("probe-address"))$("probe-address").value=S.roomStatus.lan_route.target;});
+for(const id of ["btn-diag","settings-diag","guide-open-diag"])bind(id,()=>{show("diag");if(S.roomStatus?.lan_route?.target&&!value("probe-address"))$("probe-address").value=S.roomStatus.lan_route.target;});
 bind("route-probe-run",runRouteProbe);bind("probe-run",runProbe);bind("diag-logs",loadLogs);
 async function boot(){
   syncMode();setInterval(()=>{void refreshRoom();void pollInvite();},1200);
@@ -161,4 +180,4 @@ async function boot(){
   if(listen){try{await listen("meshlink-invite",e=>void applyInvite(e.payload?.value));}catch{}}
 }
 boot();
-if(window.__MESHLINK_TEST__)Object.assign(window.__MESHLINK_TEST__,{S,MODES,show,chooseMode,startRoom,refreshRoom,leaveRoom,runProbe,runRouteProbe,roomJoinCode,renderRoom,formatError});
+if(window.__MESHLINK_TEST__)Object.assign(window.__MESHLINK_TEST__,{S,MODES,show,showGuide,chooseMode,startRoom,refreshRoom,leaveRoom,runProbe,runRouteProbe,roomJoinCode,renderRoom,formatError});

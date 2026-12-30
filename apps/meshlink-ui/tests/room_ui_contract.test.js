@@ -25,11 +25,29 @@ const hook={};const win={__MESHLINK_TEST__:hook,__TAURI__:{core:{invoke:async(na
 const context={window:win,document:{getElementById:get,querySelectorAll:s=>s===".view"?views:s===".nav-btn"?nav:[],createElement:()=>new Elem(),body:{appendChild:()=>{}},execCommand:()=>true},navigator:{clipboard:{writeText:async()=>{}}},setInterval:f=>ticks.push(f),Date,console};
 vm.createContext(context);vm.runInContext(app,context);
 (async()=>{await new Promise(r=>setImmediate(r));assert(ticks.length,"heartbeat must run even when listen fails");
+  get("settings-guide").handlers.click();
+  assert(get("view-guide").classList.contains("active"));
+  const modeBefore=get("room-route-mode").value;
+  const topics=["overview","same","room","lan","troubleshoot"];
+  for(const topic of topics){
+    get("guide-tab-"+topic).handlers.click();
+    assert.equal(hook.S.guideTopic,topic);
+    for(const key of topics){
+      assert.equal(get("guide-page-"+key).classList.contains("hidden"),key!==topic);
+      assert.equal(get("guide-tab-"+key).classList.contains("active"),key===topic);
+    }
+  }
+  assert.equal(get("room-route-mode").value,modeBefore);
+  get("guide-mode-lan").handlers.click();assert.equal(hook.S.guideTopic,"lan");
+  get("guide-join").handlers.click();assert.equal(hook.S.guideTopic,"overview");
+  get("guide-create-current").handlers.click();assert.equal(hook.S.guideTopic,"same");
   hook.show("create");assert(get("view-create").classList.contains("active"));assert(!get("view-join").classList.contains("active"));
   get("same-cidr").value="192.168.10.0/24";get("same-host").value="192.168.10.147";get("same-pool-start").value="192.168.10.200";get("same-pool-end").value="192.168.10.230";
   await hook.startRoom("host");
   const opts=calls.find(([n,a])=>n==="ipc_request"&&a.cmd==="CreateRoomAdvanced")[1].payload.options;
   assert.equal(opts.same_lan.cidr,"192.168.10.0/24");assert.equal(opts.same_lan.host_lan_ip,"192.168.10.147");assert(!("short_code" in opts));assert.equal(get("room-code").value,"00012345");
+  hook.showGuide("same");assert(get("view-guide").classList.contains("active"));
+  assert(hook.S.roomStatus.active);assert.equal(get("room-code").value,"00012345");
   await hook.leaveRoom();hook.show("join");assert(get("view-join").classList.contains("active"));assert(!get("view-create").classList.contains("active"));
   get("room-join-code").value="00012345";get("guest-ip-mode").value="manual";get("room-preferred-ip").value="192.168.10.201";
   await hook.startRoom("join");assert(calls.some(([n,a])=>n==="ipc_request"&&a.cmd==="JoinRoomConfigured"&&a.payload.local_ip==="192.168.10.201"&&a.payload.code==="00012345"));

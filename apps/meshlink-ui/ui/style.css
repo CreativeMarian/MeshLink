@@ -554,3 +554,40 @@ h2 {font-size:20px;font-weight:650;}
 #view-diag > .glass-panel { margin-top:16px; }
 #room-code { font-size:clamp(23px,4vw,36px); letter-spacing:.12em; font-weight:700; text-align:center; }
 @media(max-width:850px){.topbar{gap:8px;}.topnav{order:3;flex:1 0 100%;justify-content:flex-start;overflow-x:auto;flex-wrap:nowrap;}.create-room-grid{grid-template-columns:1fr;}.mode-cards{grid-template-columns:1fr;}.connection-explanation{gap:12px;}}
+
+/* Built-in offline user guide, matching the room glass dashboard. */
+.guide-tabs {display:flex;flex-wrap:wrap;gap:8px;margin-bottom:16px;}
+.guide-tab {font:inherit;font-size:13px;font-weight:600;cursor:pointer;padding:10px 15px;border:1px solid #d5dec7;border-radius:999px;background:#ffffffa8;color:#35402b;}
+.guide-tab:hover,.guide-option:hover {border-color:#788e48;background:#f0f5de;}
+.guide-tab.active {background:#20261b;color:white;border-color:#20261b;}
+.guide-tab:focus-visible,.guide-option:focus-visible {outline:3px solid #829d48;outline-offset:3px;}
+.guide-page {display:flex;flex-direction:column;align-items:flex-start;gap:20px;line-height:1.75;user-select:text;min-width:0;}
+.guide-page.hidden {display:none!important;}
+.guide-page>p,.guide-page li,.guide-page dd {font-size:14px;color:#444d3f;overflow-wrap:anywhere;}
+.guide-page h2 {font-size:25px;}
+.guide-page h3 {font-size:17px;margin-bottom:9px;color:#303b28;}
+.guide-page .mode-diagram,.guide-page .guide-note,.guide-page>section {width:100%;min-width:0;}
+.guide-columns,.guide-options,.guide-commands {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:18px;width:100%;}
+.guide-options {grid-template-columns:repeat(3,minmax(0,1fr));}
+.guide-option {display:flex;flex-direction:column;gap:10px;text-align:left;align-items:flex-start;cursor:pointer;font:inherit;line-height:1.55;border:1px solid #d4dfc4;border-radius:19px;background:#f8faef;padding:18px;min-width:0;color:#303a29;}
+.guide-option strong {font-size:16px;}
+.guide-option span {font-size:13px;color:#505a47;}
+.guide-option .guide-link {color:#506d23;font-weight:700;margin-top:auto;}
+.guide-columns>section {min-width:0;background:#ffffff6b;border:1px solid #dfe4d8;border-radius:18px;padding:18px;}
+.guide-page ol,.guide-page ul {padding-left:22px;display:grid;gap:10px;margin-bottom:8px;}
+.guide-fields {display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:0;margin-bottom:12px;}
+.guide-fields dt,.guide-fields dd {padding:8px 0;border-bottom:1px solid #dfe4d8;min-width:0;overflow-wrap:anywhere;font-size:13px;}
+.guide-fields dt {color:#535d4d;padding-right:10px;}
+.guide-fields dd {font-weight:600;}
+.guide-page code,.guide-commands pre {font-family:Consolas,"Segoe UI",monospace;font-size:13px;overflow-wrap:anywhere;white-space:pre-wrap;user-select:text;}
+.guide-note {border:1px solid #d8e3bb;background:#edf3df;border-radius:16px;padding:15px 18px;font-size:14px;color:#3e4c2b;}
+.guide-note p,.guide-return p {margin-top:5px;font-size:13px;}
+.guide-commands>div {min-width:0;background:#eef0e9;padding:14px;border-radius:14px;}
+.guide-commands pre {margin-top:8px;color:#26351e;}
+.guide-faq {display:grid;gap:5px;}
+.guide-faq dt {font-weight:700;padding-top:12px;}
+.guide-faq dd {padding-bottom:10px;border-bottom:1px solid #dfe4d8;}
+.settings-help {margin-top:16px;}
+.settings-help .btn {margin-top:10px;}
+@media(max-width:850px){.guide-options,.guide-columns,.guide-commands {grid-template-columns:1fr;}.guide-columns>section {padding:14px;}}
+@media(max-width:650px){.guide-tab{padding:9px 11px;font-size:12px;}.guide-page h2{font-size:22px;}.guide-fields {grid-template-columns:1fr;}.guide-fields dt{border-bottom:0;padding-bottom:0;}.guide-fields dd{padding-top:2px;}}

@@ -20,6 +20,21 @@
       await new Promise(r=>setTimeout(r,200));
       check(visible("btn-new-room"),"home create invisible");
       check(document.documentElement.scrollWidth<=innerWidth+2,"home overflow");
+      document.querySelector('[data-view="settings"]').click();
+      check(visible("settings-guide"),"settings guide entry invisible");
+      document.getElementById("settings-guide").click();
+      check(visible("guide-page-overview"),"guide not opened");
+      for(const topic of ["overview","same","room","lan","troubleshoot"]){
+        document.getElementById("guide-tab-"+topic).click();
+        check(visible("guide-page-"+topic),"guide section invisible "+topic);
+        check(document.getElementById("guide-tab-"+topic).getAttribute("aria-pressed")==="true","guide active state");
+        check(document.documentElement.scrollWidth<=innerWidth+2,"guide overflow "+topic);
+      }
+      document.getElementById("guide-tab-lan").click();
+      check(document.getElementById("guide-page-lan").textContent.includes("sudo ip route add"),"LAN return command");
+      document.getElementById("guide-use-lan").click();
+      check(visible("room-lan-target")&&document.getElementById("room-route-mode").value==="lan","LAN guide create CTA");
+      chooseMode("same");
       await openRoom("host");
       check(visible("same-cidr")&&!visible("room-join-code"),"create must be separate from join");
       document.getElementById("same-cidr").value="192.168.10.0/24";
@@ -32,6 +47,9 @@
       check(document.getElementById("room-same-host").textContent==="192.168.10.147","same LAN host");
       check(document.documentElement.scrollWidth<=innerWidth+2,"room overflow");
       check(getComputedStyle(document.getElementById("room-live")).display==="grid","dashboard layout");
+      showGuide("same");
+      check(visible("guide-page-same")&&S.roomStatus.active,"guide during active room");
+      check(document.getElementById("room-code").value==="00123456","guide must not change room");
       await leaveRoom();await openRoom("join");
       check(visible("room-join-code")&&!visible("same-cidr"),"join must be separate from create");
       check(document.documentElement.scrollWidth<=innerWidth+2,"join overflow");

@@ -9,6 +9,7 @@
     <button class="nav-btn" data-view="join">加入房间</button>
     <button class="nav-btn" data-view="room">我的房间</button>
     <button class="nav-btn" data-view="modes">连接方式</button>
+    <button class="nav-btn" data-view="guide">使用教程</button>
     <button class="nav-btn" data-view="settings">设置</button>
   </nav>
   <button id="btn-diag" class="btn-ghost" type="button">诊断</button>
@@ -56,7 +57,7 @@
       </div>
       <button id="room-create" class="launch-button" type="button">创建并生成连接码 ↗</button>
     </article>
-    <article class="glass-panel connection-explanation"><h2 id="mode-title">同网段 IPv4 桥接</h2><p id="mode-fit"></p><div class="mode-diagram" id="mode-diagram"></div><p id="mode-limit" class="muted"></p><button id="more-modes" class="btn btn-secondary">比较全部连接方式</button></article>
+    <article class="glass-panel connection-explanation"><h2 id="mode-title">同网段 IPv4 桥接</h2><p id="mode-fit"></p><div class="mode-diagram" id="mode-diagram"></div><p id="mode-limit" class="muted"></p><div class="action-row"><button id="guide-create-current" class="btn btn-primary">查看当前模式教程</button><button id="more-modes" class="btn btn-secondary">比较全部连接方式</button></div></article>
   </div>
 </section>
 <section id="view-join" class="view">
@@ -68,7 +69,7 @@
       <label id="guest-ip-field" class="hidden">客户端虚拟 IP<input id="room-preferred-ip" class="room-input" placeholder="例如 192.168.10.201"></label>
       <button id="room-join" type="button" class="btn btn-primary">加入房间</button>
     </article>
-    <article class="glass-panel connection-explanation"><h2>连接前确认</h2><p>手动 IP 必须属于房主的房间网段，且不能与房主、游戏服务器、其他成员或本机网卡地址相同。</p><p>加入同网段桥接房间后，游戏中直接输入服务器实际 IP。若本机真实 LAN 和房主网段重叠，可能需要换用独立网段或真实 LAN 路由模式。</p></article>
+    <article class="glass-panel connection-explanation"><h2>连接前确认</h2><p>手动 IP 必须属于房主的房间网段，且不能与房主、游戏服务器、其他成员或本机网卡地址相同。</p><p>加入同网段桥接房间后，游戏中直接输入服务器实际 IP。若本机真实 LAN 和房主网段重叠，可能需要换用独立网段或真实 LAN 路由模式。</p><button id="guide-join" class="btn btn-secondary">查看加入房间教程</button></article>
   </div>
 </section>
 <section id="view-room" class="view">
@@ -143,19 +144,147 @@
 <section id="view-modes" class="view">
   <div class="room-header"><div><h1>连接方式</h1><p>根据游戏服务端所在的环境选择网络模式。</p></div></div>
   <div class="mode-cards">
-    <article class="glass-panel mode-card mode-recommended"><span class="mode-pill">建议 · 桥接虚拟机</span><h2>同网段 IPv4 桥接</h2><p>宿主与桥接虚拟机在同一真实 LAN 中，玩家使用相同网段的独立 IP，通过代理 ARP 与真实设备互通。</p><p class="muted">适合手动填写服务端 IP 的游戏。需实际 LAN 与玩家物理网段无冲突，物理 LAN 的以太网广播搜房暂不支持。</p><button class="btn btn-primary select-mode" data-mode="same">使用此方式</button></article>
-    <article class="glass-panel mode-card"><h2>独立虚拟局域网</h2><p>所有安装 MeshLink 的玩家加入独立虚拟网段，房主负责成员和 IP 分配。</p><p class="muted">适合游戏运行在装有 MeshLink 的电脑、成员互联或房间内广播；不能直接访问房主物理 LAN。</p><button class="btn btn-secondary select-mode" data-mode="room">使用此方式</button></article>
-    <article class="glass-panel mode-card"><h2>真实 LAN 路由</h2><p>使用独立虚拟网段，通过房主路由访问实际服务器 IP 或整个 LAN。</p><p class="muted">适合客户端与房主物理网段重叠或不需要同网段 IP；通常需要 NAT 或虚拟机回程路由。</p><button class="btn btn-secondary select-mode" data-mode="lan">使用此方式</button></article>
+    <article class="glass-panel mode-card mode-recommended"><span class="mode-pill">建议 · 桥接虚拟机</span><h2>同网段 IPv4 桥接</h2><p>宿主与桥接虚拟机在同一真实 LAN 中，玩家使用相同网段的独立 IP，通过代理 ARP 与真实设备互通。</p><p class="muted">适合手动填写服务端 IP 的游戏。需实际 LAN 与玩家物理网段无冲突，物理 LAN 的以太网广播搜房暂不支持。</p><button class="btn btn-primary select-mode" data-mode="same">使用此方式</button><button id="guide-mode-same" class="btn btn-secondary">查看使用教程</button></article>
+    <article class="glass-panel mode-card"><h2>独立虚拟局域网</h2><p>所有安装 MeshLink 的玩家加入独立虚拟网段，房主负责成员和 IP 分配。</p><p class="muted">适合游戏运行在装有 MeshLink 的电脑、成员互联或房间内广播；不能直接访问房主物理 LAN。</p><button class="btn btn-secondary select-mode" data-mode="room">使用此方式</button><button id="guide-mode-room" class="btn btn-secondary">查看使用教程</button></article>
+    <article class="glass-panel mode-card"><h2>真实 LAN 路由</h2><p>使用独立虚拟网段，通过房主路由访问实际服务器 IP 或整个 LAN。</p><p class="muted">适合客户端与房主物理网段重叠或不需要同网段 IP；通常需要 NAT 或虚拟机回程路由。</p><button class="btn btn-secondary select-mode" data-mode="lan">使用此方式</button><button id="guide-mode-lan" class="btn btn-secondary">查看使用教程</button></article>
   </div>
+</section>
+<section id="view-guide" class="view">
+  <div class="room-header"><div><h1>使用教程</h1><p>房主建房，好友凭 8 位连接码加入。按游戏服务端所在的环境选择模式。</p></div></div>
+  <div class="guide-tabs" aria-label="教程章节">
+    <button id="guide-tab-overview" class="guide-tab active" aria-pressed="true" aria-controls="guide-page-overview">入门与加入</button>
+    <button id="guide-tab-same" class="guide-tab" aria-pressed="false" aria-controls="guide-page-same">同网段 IPv4 桥接</button>
+    <button id="guide-tab-room" class="guide-tab" aria-pressed="false" aria-controls="guide-page-room">独立虚拟局域网</button>
+    <button id="guide-tab-lan" class="guide-tab" aria-pressed="false" aria-controls="guide-page-lan">真实 LAN 路由</button>
+    <button id="guide-tab-troubleshoot" class="guide-tab" aria-pressed="false" aria-controls="guide-page-troubleshoot">连接与故障排查</button>
+  </div>
+  <article id="guide-page-overview" class="guide-page glass-panel">
+    <h2>先选择适合你的连接方式</h2>
+    <div class="guide-options">
+      <button id="guide-overview-same" class="guide-option"><strong>同网段 IPv4 桥接</strong><span>游戏服在桥接虚拟机，玩家需要和真实服务器同一网段；双方物理网段不能重叠。推荐你的虚拟机联机场景。</span><span class="guide-link">查看配置 →</span></button>
+      <button id="guide-overview-room" class="guide-option"><strong>独立虚拟局域网</strong><span>游戏服运行在装有 MeshLink 的电脑上，只访问房间内设备。</span><span class="guide-link">查看配置 →</span></button>
+      <button id="guide-overview-lan" class="guide-option"><strong>真实 LAN 路由</strong><span>访问房主真实局域网服务器，无需同网段虚拟 IP；物理网段冲突时可尝试单 IP 路由。</span><span class="guide-link">查看配置 →</span></button>
+    </div>
+    <div class="guide-columns">
+      <section><h3>房主创建房间</h3><ol>
+        <li>所有玩家使用兼容版本的 Windows MeshLink，以管理员身份启动。桥接虚拟机可运行 Windows 或 Linux。</li>
+        <li>在「创建房间」选择模式，按对应教程填地址。系统随机生成 8 位数字连接码，前导零也要保留。</li>
+        <li>在「我的房间」确认连接码与公共信令状态，把连接码和游戏服务器地址发给好友。房主保持在线。</li>
+      </ol></section>
+      <section><h3>客户端加入房间</h3><ol>
+        <li>打开「加入房间」，输入完整 8 位连接码，默认选择「自动获取」IP。</li>
+        <li>如需固定 IP，选择「自定义同网段 IP」，填写房主房间网段内未被使用的主机地址。</li>
+        <li>点「加入房间」，等到显示「已连接」并确认成员与本机房间 IP，再启动游戏，填写该模式规定的服务器地址。</li>
+        <li>数字码查找失败时，可让房主复制「备用邀请链接」再粘贴加入。</li>
+      </ol></section>
+    </div>
+    <div class="guide-note"><strong>IP 与房间</strong><p>房间最多 32 人（含房主）。支持私有 IPv4 /16–/30 网段，不能使用网络地址、广播地址、重复地址或与本机冲突的地址。成员退房只断开自己；房主退房会关闭房间。房间模式由房主统一决定，成员不用重复选择。</p></div>
+    <div class="action-row"><button id="guide-create" class="btn btn-secondary">前往创建房间</button><button id="guide-join-now" class="btn btn-primary">前往加入房间</button></div>
+  </article>
+  <article id="guide-page-same" class="guide-page glass-panel hidden">
+    <h2>同网段 IPv4 桥接</h2><p>适合游戏服在宿主的桥接虚拟机或其他真实 LAN 设备，玩家希望用同网段 IP 直接访问原始服务端地址。</p>
+    <div class="mode-diagram">远程玩家 192.168.10.201 → 房主 192.168.10.147（代理 ARP）→ 虚拟机 192.168.10.155</div>
+    <div class="guide-columns">
+      <section><h3>房主操作</h3><ol>
+        <li>把虚拟机网卡设置为桥接，确保宿主原本就能访问虚拟机游戏服。宿主 Windows 执行 <code>ipconfig</code>，查看实际 LAN 网卡 IPv4 与子网掩码，勿选代理或 MeshLink 网卡。</li>
+        <li>在「创建房间」选同网段 IPv4 桥接，填写下方示例对应的真实网段及宿主 IP。宿主 IP 不是虚拟机 IP；留空时可自动识别。</li>
+        <li>建议在路由器 DHCP 池以外预留一段空闲地址，展开「自动分配地址池」填写起止地址。否则系统从网段末尾的可用地址尝试自动分配。</li>
+        <li>创建房间，分享随机连接码、虚拟机的真实 IP 和游戏端口。正常无需在虚拟机里安装 MeshLink、配置 NAT 或添加回程路由。</li>
+      </ol></section>
+      <section><h3>配置示例（按实际地址修改）</h3><dl class="guide-fields">
+        <dt>真实局域网网段</dt><dd><code>192.168.10.0/24</code></dd>
+        <dt>宿主机 LAN IP</dt><dd><code>192.168.10.147</code></dd>
+        <dt>自动分配地址池</dt><dd><code>192.168.10.200 – 192.168.10.230</code></dd>
+        <dt>虚拟机真实 IP（无需填写映射）</dt><dd><code>192.168.10.155</code></dd>
+        <dt>客户端自定义 IP 示例</dt><dd><code>192.168.10.201</code></dd>
+        <dt>客户端游戏连接 IP</dt><dd><code>192.168.10.155</code></dd>
+      </dl><h3>客户端操作</h3><p>输入连接码，自动获取 IP 或指定同网段空闲 IP。已连接后，在游戏里直接填虚拟机真实 IP 与原端口。</p></section>
+    </div>
+    <div class="guide-note"><strong>注意</strong><p>网段应与房主实际网卡一致（例如 /24 对应 255.255.255.0），不能随意设置成另一个网段。客户端物理 LAN 不得与房主真实网段重叠。代理 ARP 检测在线占用，不能保证发现离线设备或未来 DHCP 冲突。此模式并非完整二层桥接，不支持物理 LAN 广播搜房；网卡不支持代理 ARP 时，请换真实 LAN 路由。</p></div>
+    <button id="guide-use-same" class="btn btn-primary select-mode" data-mode="same">使用此方式创建房间</button>
+  </article>
+  <article id="guide-page-room" class="guide-page glass-panel hidden">
+    <h2>独立虚拟局域网</h2><p>适合所有需要通信的游戏电脑都安装 MeshLink，包括运行游戏服务端的电脑。无需改变家中路由器的真实网段。</p>
+    <div class="mode-diagram">玩家 10.77.0.20 → 房主 10.77.0.1 → 房间内其他成员</div>
+    <div class="guide-columns">
+      <section><h3>房主操作</h3><ol>
+        <li>在「创建房间」选择独立虚拟局域网。选一个不和任何参与者的真实 LAN、VPN 或代理网络重叠的私有网段。</li>
+        <li>填写房间网段和房主虚拟 IP，创建并分享 8 位码。</li>
+        <li>游戏服务端运行在房主或其他房间成员电脑上。如服务端需要绑定监听地址，使用该电脑房间 IP，或按服务端支持的方式监听所有接口。</li>
+      </ol></section>
+      <section><h3>配置示例（按实际地址修改）</h3><dl class="guide-fields">
+        <dt>房间网段</dt><dd><code>10.77.0.0/24</code></dd>
+        <dt>房主虚拟 IP</dt><dd><code>10.77.0.1</code></dd>
+        <dt>客户端虚拟 IP 示例</dt><dd><code>10.77.0.20</code></dd>
+        <dt>游戏服在房主电脑时</dt><dd><code>10.77.0.1</code></dd>
+      </dl><h3>客户端操作</h3><p>加入后自动获取 IP 或指定同网段空闲 IP。游戏中填写运行服务端的成员的房间 IP（如 10.77.0.1），不是其物理网卡 IP。</p></section>
+    </div>
+    <div class="guide-note"><strong>注意</strong><p>此模式支持房间成员之间的单播及尽力广播、组播，不访问房主物理 LAN。若游戏服在没有运行 MeshLink 的独立虚拟机或 NAS 上，应选择同网段 IPv4 桥接或真实 LAN 路由。</p></div>
+    <button id="guide-use-room" class="btn btn-primary select-mode" data-mode="room">使用此方式创建房间</button>
+  </article>
+  <article id="guide-page-lan" class="guide-page glass-panel hidden">
+    <h2>真实 LAN 路由</h2><p>玩家使用独立虚拟 IP，通过房主访问真实局域网服务端。适合访问桥接虚拟机、指定 TCP/UDP 服务，或希望避免两地物理网段冲突。</p>
+    <div class="mode-diagram">玩家 10.77.0.20 → 房主 10.77.0.1 / 192.168.10.147 → 虚拟机 192.168.10.155</div>
+    <div class="guide-columns">
+      <section><h3>房主操作</h3><ol>
+        <li>确认宿主能直接访问实际 LAN 上的游戏服务器。创建房间选择真实 LAN 路由。</li>
+        <li>填写不与真实 LAN 重叠的房间网段、房主虚拟 IP、服务端实际 IP；填写宿主 LAN IP 或留空自动识别。</li>
+        <li>通常保持「路由整个真实 LAN 网段」未勾选，只路由一个服务器 IP（/32）。若需访问多个实际 LAN 设备且两地网段不冲突，再勾选并确认真实 LAN 网段。</li>
+        <li>可先勾选「尝试自动回程 NAT」。建房后查看「我的房间 → 真实局域网」回程状态。若 NAT 不支持或通信不通，按下面的回程步骤操作。</li>
+      </ol></section>
+      <section><h3>配置示例（按实际地址修改）</h3><dl class="guide-fields">
+        <dt>房间网段 / 房主虚拟 IP</dt><dd><code>10.77.0.0/24 / 10.77.0.1</code></dd>
+        <dt>游戏服务端实际 IP</dt><dd><code>192.168.10.155</code></dd>
+        <dt>宿主机 LAN IP</dt><dd><code>192.168.10.147</code></dd>
+        <dt>真实 LAN 网段（仅整网路由）</dt><dd><code>192.168.10.0/24</code></dd>
+        <dt>客户端虚拟 IP 示例</dt><dd><code>10.77.0.20</code></dd>
+        <dt>客户端游戏连接 IP</dt><dd><code>192.168.10.155</code></dd>
+      </dl><h3>客户端操作</h3><p>输入连接码，自动或手动获得房间虚拟 IP。游戏里仍填服务端的实际地址，不是房主虚拟 IP。</p></section>
+    </div>
+    <section class="guide-return"><h3>自动 NAT 不可用时：配置回程路由</h3><ol>
+      <li>房主关闭原房间，取消「尝试自动回程 NAT」，重新建房并分享新连接码。</li>
+      <li>在「我的房间 → 真实局域网」复制适用于 Windows 或 Linux 的回程命令。</li>
+      <li>在游戏服务器虚拟机内以管理员/root 权限执行（或由实际 LAN 网关配置）。下方命令仅对应本示例，实际操作以软件生成的命令为准。</li>
+    </ol><div class="guide-commands"><div><strong>Windows 管理员终端</strong><pre>route add 10.77.0.0 mask 255.255.255.0 192.168.10.147</pre></div><div><strong>Linux 终端</strong><pre>sudo ip route add 10.77.0.0/24 via 192.168.10.147</pre></div></div><p>好友重新加入，再检测游戏端口。不再使用该房间时，删除自己手动添加的对应回程路由即可。</p></section>
+    <div class="guide-note"><strong>注意</strong><p>自动 NAT 并非所有 Windows 都可用。即使采用单 IP 路由，服务器目标 IP 也不能与客户端本机 IP 相同或造成关键路由冲突。整网路由不能与客户端物理网段重叠。本模式为 IPv4 路由，不提供跨真实 LAN 的二层广播。</p></div>
+    <button id="guide-use-lan" class="btn btn-primary select-mode" data-mode="lan">使用此方式创建房间</button>
+  </article>
+  <article id="guide-page-troubleshoot" class="guide-page glass-panel hidden">
+    <h2>连接与故障排查</h2>
+    <div class="guide-columns">
+      <section><h3>公共信令、连接路径与设置</h3><ul>
+        <li>「设置 → 后台网络服务」管理本机 MeshLink 后台，不是联机模式。显示异常才使用「刷新/恢复服务」。</li>
+        <li>公共 MQTT 信令与 STUN 协助查房和打洞，启动自动检测并按延迟排序，不转发游戏流量；成员间由房主转发。</li>
+        <li>IPv6 优先，IPv4 作为备用，连接路径由系统自动尝试与切换。IPv6 是外部传输通道，房间业务地址仍是 IPv4。</li>
+        <li>双方都处于 CGNAT 时，公网 IPv6、NAT 类型及网络规则会影响直连。无法建立直连时不自动使用第三方游戏数据中继，故不能保证所有网络都连接成功。</li>
+      </ul></section>
+      <section><h3>v2rayN / TUN 并行使用</h3><ol>
+        <li>加入房间后，打开「诊断」，填写实际游戏连接 IP，点击「检查路由 / TUN」。</li>
+        <li>远程成员访问房间服务器时，应看到 MeshLink 网卡与正确的房间源 IP。房主访问自家实际 LAN 时使用物理网卡通常正常。</li>
+        <li>若 Windows 选择 v2rayN/sing-box 等代理网卡，先暂时关闭 TUN 做对照；需要同时使用时，在支持的代理配置中排除实际目标 IP、房间网段或需访问的 LAN 路由，再重新检查。仅设置 DIRECT 不一定绕过 TUN。</li>
+        <li>MeshLink 不自动修改你的代理设置。网卡、进程名称识别可能不完整，实际选路结果更重要。</li>
+      </ol></section>
+    </div>
+    <section><h3>常见现象及处理</h3><dl class="guide-faq">
+      <dt>8 位码找不到房间 / 一直连接中</dt><dd>确认房主仍在线、连接码正确、公共信令就绪；尝试备用邀请链接。即使信令可用也不代表 P2P 一定连通；检查双方网络与 IPv6。</dd>
+      <dt>自定义 IP 冲突</dt><dd>选择自动获取，或更换房间网段内未使用的 IP。避免虚拟机、路由器、离线设备、其他成员地址及本地网段冲突。</dd>
+      <dt>房间已连接，游戏服务器不通</dt><dd>先确认房主本地能访问服务端，再在客户端检查路由与实际 TCP 登录端口。同网段桥接检查地址池和代理 ARP；真实 LAN 路由检查自动 NAT 或手动回程。确认目标服务实际监听、系统防火墙与游戏要求。</dd>
+      <dt>能访问数据库端口，游戏却登录失败</dt><dd>组网不限定某个业务端口，但只有服务监听且访问规则允许时才可通信。例如 SQL Server 若实际监听 TCP 1433，可用该端口测试；不能据此判断游戏登录协议是否正常。TCP 检测不验证 UDP 或游戏认证。</dd>
+      <dt>LaTale 出现 PostMsg::EncryptPacket() failed</dt><dd>该断言不能单独确定是 MeshLink 或 TUN 导致。比较房主本地和远程的同版本游戏客户端；核对游戏的登录/后续服务地址及端口；检查 TUN 开关前后实际路由和 TCP 结果。如果路由和端口正常仍失败，需进一步检查游戏协议或客户端配置。</dd>
+    </dl></section>
+    <div class="guide-note"><strong>实测边界</strong><p>连上房间、能 ping 通或 TCP 端口可达，都不等于游戏已经登录成功。真实物理网卡的代理 ARP、自动 NAT、跨运营商 CGNAT 与具体游戏兼容性应以实际设备联机验证为准。</p></div>
+    <button id="guide-open-diag" class="btn btn-primary">打开诊断工具</button>
+  </article>
 </section>
 <section id="view-settings" class="view">
   <div class="room-header"><div><h1>设置</h1><p>后台服务与运行诊断。</p></div></div>
-  <article class="glass-panel"><h2>后台网络服务</h2><p id="settings-agent">正在启动...</p><div class="action-row"><button id="settings-retry" class="btn btn-secondary">刷新/恢复服务</button><button id="settings-diag" class="btn btn-primary">打开诊断</button></div></article>
+  <article class="glass-panel"><h2>后台网络服务</h2><p>这是 MeshLink 的本机后台程序，不是连接模式。正常时无需手动操作。</p><p id="settings-agent">正在启动...</p><div class="action-row"><button id="settings-retry" class="btn btn-secondary">刷新/恢复服务</button><button id="settings-diag" class="btn btn-primary">打开诊断</button></div></article>
+  <article class="glass-panel settings-help"><h2>使用教程</h2><p>三种连接方式、房主与成员配置、虚拟机、IP 分配和 v2rayN/TUN 排查。</p><button id="settings-guide" class="btn btn-primary">打开完整教程</button></article>
 </section>
 <section id="view-diag" class="view">
   <div class="room-header"><div><h1>连接诊断</h1><p>检查 Windows 实际选路、v2rayN/TUN 冲突线索和游戏登录端口。</p></div></div>
   <div class="create-room-grid"><article class="glass-panel join-panel"><h2>游戏服务器连通性</h2><label>服务器实际 IP<input id="probe-address" class="room-input" placeholder="192.168.1.25"></label><label>登录端口<input id="probe-port" class="room-input" inputmode="numeric" placeholder="由房主提供"></label><div class="action-row"><button id="route-probe-run" class="btn btn-secondary">检查路由 / TUN</button><button id="probe-run" class="btn btn-primary">检测 TCP 端口</button></div><pre id="route-probe-result" class="diagnostic-output" role="status">只需服务器 IP，即可检查实际出站网卡。代理识别基于网卡及进程名称，可能不完整。</pre><p id="probe-result" role="status" class="muted">端口检测需填写实际 TCP 登录端口。端口可达不代表游戏协议握手一定成功。</p></article>
-  <article class="glass-panel"><h2>房间状态</h2><pre class="diagnostic-output" id="diag-status">尚未连接</pre><button id="diag-copy" class="btn btn-secondary">复制诊断信息</button></article></div>
+  <article class="glass-panel"><h2>房间状态</h2><pre class="diagnostic-output" id="diag-status">尚未连接</pre><div class="action-row"><button id="diag-copy" class="btn btn-secondary">复制诊断信息</button><button id="guide-diag" class="btn btn-secondary">查看排查教程</button></div></article></div>
   <article class="glass-panel"><div class="panel-title-row"><h2>近期后台日志</h2><button id="diag-logs" class="btn btn-secondary">刷新</button></div><pre class="diagnostic-output" id="diag-log-output">点击刷新查看。</pre></article>
 </section>
 </div><script src="app.js"></script></body></html>
