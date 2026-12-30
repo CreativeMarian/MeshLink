@@ -4,7 +4,7 @@
 <header class="topbar">
   <div class="brand"><span class="brand-dot"></span><span class="brand-name">MeshLink</span></div>
   <nav class="topnav" aria-label="主导航">
-    <button class="nav-btn active" data-view="home">首页</button>
+    <button class="nav-btn active" data-view="home" aria-current="page">首页</button>
     <button class="nav-btn" data-view="create">创建房间</button>
     <button class="nav-btn" data-view="join">加入房间</button>
     <button class="nav-btn" data-view="room">我的房间</button>
@@ -12,23 +12,49 @@
     <button class="nav-btn" data-view="guide">使用教程</button>
     <button class="nav-btn" data-view="settings">设置</button>
   </nav>
-  <button id="btn-diag" class="btn-ghost" type="button">诊断</button>
+  <button id="btn-diag" class="btn-ghost" type="button"><span class="pulse-icon" aria-hidden="true"></span>诊断</button>
 </header>
+<div id="ui-toast" class="ui-toast hidden" role="status" aria-live="polite"></div>
 <div id="room-error" class="error-banner hidden" role="alert"></div>
 <div id="agent-warning" class="ctl-err hidden"><div><strong>后台服务尚未就绪</strong><p id="agent-warning-text"></p></div><button id="agent-retry" class="btn btn-secondary btn-sm">重试</button></div>
 <section id="view-home" class="view active">
-  <div class="home-heading"><div><h1>虚拟局域网</h1><p>通过房间建立多人网络，游戏数据由房主转发。</p></div><span class="mode-pill"><span class="mode-dot"></span><span id="home-agent-state">启动中</span></span></div>
+  <div class="home-heading"><div><h1>虚拟局域网</h1><p>通过房间建立多人网络，游戏数据由房主转发。</p></div><span class="mode-pill mode-warning" id="home-agent-pill"><span class="mode-dot"></span><span id="home-agent-state">启动中</span></span></div>
   <div class="room-home-grid">
-    <article class="room-launch-card host-launch"><div class="launch-icon" aria-hidden="true">＋</div><div><h2>创建房间</h2><p>自定义局域网，系统生成 8 位连接码，邀请好友。</p></div><button id="btn-new-room" class="launch-button">创建房间 <span aria-hidden="true">↗</span></button></article>
-    <article class="room-launch-card guest-launch"><div class="launch-icon" aria-hidden="true">↳</div><div><h2>加入房间</h2><p>输入连接码，自动分配或指定虚拟 IP。</p></div><button id="btn-enter-room" class="launch-button">加入房间 <span aria-hidden="true">↗</span></button></article>
-    <article class="glass-panel room-home-summary"><p class="panel-heading">我的房间</p><div class="big-stat" id="home-room-count">0<span> / 32</span></div><p id="home-room-summary">暂无活动房间</p><button id="btn-open-room" class="text-action">查看详情 ↗</button></article>
+    <article class="room-launch-card host-launch">
+      <div class="launch-icon" aria-hidden="true">＋</div>
+      <div class="launch-copy"><h2>创建房间</h2><p>自定义局域网，系统生成 8 位连接码，邀请好友一起联机。</p></div>
+      <button id="btn-new-room" class="launch-button">创建房间 <span aria-hidden="true">↗</span></button>
+    </article>
+    <article class="room-launch-card guest-launch">
+      <div class="launch-icon enter-symbol" aria-hidden="true"></div>
+      <div class="launch-copy"><h2>加入房间</h2><p>输入好友的连接码，自动获取或自定义虚拟 IP。</p></div>
+      <button id="btn-enter-room" class="launch-button">加入房间 <span aria-hidden="true">↗</span></button>
+    </article>
+    <article class="glass-panel room-home-summary">
+      <div class="panel-title-row"><h2>我的房间</h2><span class="mini-symbol members-symbol" aria-hidden="true"></span></div>
+      <div><div class="occupancy"><strong id="home-room-count" class="big-stat">0</strong><span id="home-room-capacity">/ 32</span></div><p id="home-room-summary">暂无活动房间</p></div>
+      <progress id="home-room-progress" value="0" max="32" aria-label="房间人数"></progress>
+      <button id="btn-open-room" class="text-action">查看房间详情 <span aria-hidden="true">↗</span></button>
+    </article>
   </div>
-  <article class="glass-panel idle-services"><div class="panel-title-row"><div><h2>可用公共信令</h2><p>启动自动实测，按延迟从低到高排列。</p></div><span class="mode-pill"><span class="mode-dot"></span>自动更新</span></div><div id="room-idle-service-list" class="room-service-list"><p class="muted">正在检测...</p></div></article>
+  <div class="home-bottom-grid">
+    <article class="glass-panel idle-services">
+      <div class="panel-title-row"><div><h2>可用公共信令</h2><p>自动实测 · 按延迟排序</p></div><span class="mode-pill"><span id="home-signal-count">0</span> 个可用</span></div>
+      <div class="service-list-head" aria-hidden="true"><span>信令服务</span><span>响应延迟</span></div>
+      <div id="room-idle-service-list" class="room-service-list"><p class="muted">正在检测...</p></div>
+    </article>
+    <article class="glass-panel home-modes">
+      <div class="panel-title-row"><h2>选择连接方式</h2><button id="home-modes" class="text-action" type="button">查看全部 ↗</button></div>
+      <button class="home-mode select-mode" data-mode="same"><span class="mode-symbol symbol-same" aria-hidden="true"></span><span><strong>同网段 IPv4 桥接</strong><small>桥接虚拟机 / 原始服务器 IP</small></span><span aria-hidden="true">↗</span></button>
+      <button class="home-mode select-mode" data-mode="room"><span class="mode-symbol symbol-room" aria-hidden="true"></span><span><strong>独立虚拟局域网</strong><small>房间成员间互通</small></span><span aria-hidden="true">↗</span></button>
+      <button class="home-mode select-mode" data-mode="lan"><span class="mode-symbol symbol-lan" aria-hidden="true"></span><span><strong>真实 LAN 路由</strong><small>访问实际局域网服务器</small></span><span aria-hidden="true">↗</span></button>
+    </article>
+  </div>
 </section>
 <section id="view-create" class="view">
-  <div class="room-header"><div><h1>创建房间</h1><p>你将成为房主和服务端。连接码由系统自动随机生成。</p></div><span class="mode-pill">8 位数字码</span></div>
+  <div class="room-header"><div><h1>创建房间</h1><p>你将成为房主和服务端。连接码由系统自动随机生成。</p></div><span class="mode-pill">随机 8 位连接码</span></div>
   <div class="create-room-grid">
-    <article class="room-launch-card host-launch create-form">
+    <article class="glass-panel create-form"><div class="form-heading"><span class="launch-icon form-icon" aria-hidden="true">＋</span><h2>网络配置</h2></div>
       <label>连接方式<select id="room-route-mode" class="room-input">
         <option value="same" selected>同网段 IPv4 桥接</option>
         <option value="room">独立虚拟局域网</option>
@@ -57,28 +83,28 @@
       </div>
       <button id="room-create" class="launch-button" type="button">创建并生成连接码 ↗</button>
     </article>
-    <article class="glass-panel connection-explanation"><h2 id="mode-title">同网段 IPv4 桥接</h2><p id="mode-fit"></p><div class="mode-diagram" id="mode-diagram"></div><p id="mode-limit" class="muted"></p><div class="action-row"><button id="guide-create-current" class="btn btn-primary">查看当前模式教程</button><button id="more-modes" class="btn btn-secondary">比较全部连接方式</button></div></article>
+    <article class="glass-panel connection-explanation mode-explanation"><div class="form-heading"><span class="mode-symbol symbol-same" id="mode-icon" aria-hidden="true"></span><h2 id="mode-title">同网段 IPv4 桥接</h2></div><p id="mode-fit"></p><div class="mode-diagram diagram-preview" id="mode-diagram"><div class="network-node"><span class="node-icon node-client" aria-hidden="true"></span><strong id="mode-node-source">远程玩家</strong><small id="mode-node-source-note">同网段 IP</small></div><span class="node-link" aria-hidden="true"></span><div class="network-node"><span class="node-icon node-host" aria-hidden="true"></span><strong id="mode-node-host">房主</strong><small id="mode-node-host-note">代理 ARP</small></div><span class="node-link" aria-hidden="true"></span><div class="network-node"><span class="node-icon node-server" aria-hidden="true"></span><strong id="mode-node-target">虚拟机</strong><small id="mode-node-target-note">真实 LAN IP</small></div></div><div class="limit-note"><strong>使用条件</strong><p id="mode-limit" class="muted"></p></div><div class="action-row"><button id="guide-create-current" class="btn btn-primary">查看当前模式教程</button><button id="more-modes" class="btn btn-secondary">比较全部连接方式</button></div></article>
   </div>
 </section>
 <section id="view-join" class="view">
   <div class="room-header"><div><h1>加入房间</h1><p>输入房主提供的 8 位码，由房主分配或确认 IP。</p></div></div>
   <div class="create-room-grid">
     <article class="glass-panel join-panel">
-      <h2>房间连接码</h2><textarea id="room-join-code" class="room-textarea" rows="2" maxlength="8192" autocomplete="off" spellcheck="false" placeholder="例如 01234567，或备用邀请链接"></textarea>
+      <div class="form-heading"><span class="launch-icon join-icon enter-symbol" aria-hidden="true"></span><h2>房间连接码</h2></div><textarea id="room-join-code" aria-label="房间连接码" class="room-textarea" rows="2" maxlength="8192" autocomplete="off" spellcheck="false" placeholder="例如 01234567，或备用邀请链接"></textarea><p class="field-help">支持 8 位数字和完整备用邀请链接。</p>
       <label>虚拟 IP 获取方式<select id="guest-ip-mode" class="room-input"><option value="auto" selected>自动获取</option><option value="manual">自定义同网段 IP</option></select></label>
       <label id="guest-ip-field" class="hidden">客户端虚拟 IP<input id="room-preferred-ip" class="room-input" placeholder="例如 192.168.10.201"></label>
       <button id="room-join" type="button" class="btn btn-primary">加入房间</button>
     </article>
-    <article class="glass-panel connection-explanation"><h2>连接前确认</h2><p>手动 IP 必须属于房主的房间网段，且不能与房主、游戏服务器、其他成员或本机网卡地址相同。</p><p>加入同网段桥接房间后，游戏中直接输入服务器实际 IP。若本机真实 LAN 和房主网段重叠，可能需要换用独立网段或真实 LAN 路由模式。</p><button id="guide-join" class="btn btn-secondary">查看加入房间教程</button></article>
+    <article class="glass-panel connection-explanation join-explanation"><h2>连接前确认</h2><ol class="join-steps"><li><strong>获取连接码</strong><p>房主需要保持在线，将 8 位连接码或备用邀请链接发送给你。</p></li><li><strong>分配 IP</strong><p>建议自动获取；手动设置必须属于房主网段并且是空闲地址。</p></li><li><strong>启动游戏</strong><p>连接成功后，按房主选定的模式填写游戏服务端 IP。若本机真实网段重叠，可请房主尝试真实 LAN 路由。</p></li></ol><button id="guide-join" class="btn btn-secondary">查看加入房间教程</button></article>
   </div>
 </section>
 <section id="view-room" class="view">
-  <div class="room-header"><div><h1 id="room-title">我的房间</h1><p id="room-subtitle">房间状态、成员和连接详情。</p></div><span class="mode-pill" id="room-status-pill"><span class="mode-dot"></span><span id="room-status-text">未连接</span></span></div>
-  <article id="room-idle" class="glass-panel"><h2>暂无活动房间</h2><p>请在创建房间或加入房间页面开始连接。</p><div class="action-row"><button id="idle-create" class="btn btn-primary">创建房间</button><button id="idle-join" class="btn btn-secondary">加入房间</button></div></article>
+  <div class="room-header"><div><h1 id="room-title">我的房间</h1><p id="room-subtitle">房间状态、成员和连接详情。</p></div><div class="room-header-actions"><span class="mode-pill mode-offline" id="room-status-pill"><span class="mode-dot"></span><span id="room-status-text">未连接</span></span><button id="room-leave" class="leave-room-button hidden" type="button">退出房间</button></div></div>
+  <article id="room-idle" class="glass-panel room-empty"><span class="mini-symbol members-symbol" aria-hidden="true"></span><h2>暂无活动房间</h2><p>请在创建房间或加入房间页面开始连接。</p><div class="action-row"><button id="idle-create" class="btn btn-primary">创建房间</button><button id="idle-join" class="btn btn-secondary">加入房间</button></div></article>
       <div id="room-live" class="room-layout hidden">
         <div class="room-main-col">
           <div class="room-metrics">
-            <article class="glass-panel metric-panel"><span>房间成员</span><div class="big-stat" id="room-member-count">0</div><small id="room-capacity">最多 32 人</small></article>
+            <article class="glass-panel metric-panel"><span>房间成员</span><div class="big-stat" id="room-member-count">0</div><small id="room-capacity">最多 32 人</small><progress id="room-member-progress" value="0" max="32" aria-label="房间人数"></progress></article>
             <article class="glass-panel metric-panel"><span>本机房间 IP</span><div class="metric-ip" id="room-local-ip">--</div><small id="room-role">--</small></article>
             <article class="glass-panel metric-panel"><span>连接路径</span><div class="metric-ip" id="room-path">--</div><small id="room-ipv6">正在检测</small><span class="path-health" id="room-path-health">--</span></article>
           </div>
@@ -86,6 +112,10 @@
             <div class="panel-title-row"><div><h2>房间连接码</h2><p>分享 8 位数字，房主在线时可加入。</p></div><div class="invite-actions"><button id="room-copy" class="btn btn-secondary btn-sm" type="button">复制连接码</button><button id="room-copy-link" class="btn btn-primary btn-sm" type="button">备用邀请链接</button></div></div>
             <p id="room-directory-status" class="muted room-directory-status"></p>
             <textarea id="room-code" class="room-textarea room-code" rows="1" readonly spellcheck="false" aria-label="房间连接码"></textarea>
+          </article>
+          <article class="glass-panel members-panel">
+            <div class="panel-title-row"><h2>房间成员</h2><span class="muted">实时连接状态</span></div>
+            <div id="room-members" class="room-members"><p class="muted">等待其他成员加入...</p></div>
           </article>
           <article id="room-network-panel" class="glass-panel hidden">
             <div class="panel-title-row"><h2>虚拟网络</h2><span id="room-network-cidr" class="path-tag">--</span></div>
@@ -122,10 +152,6 @@
               </div>
             </div>
           </article>
-          <article class="glass-panel members-panel">
-            <div class="panel-title-row"><h2>房间成员</h2><span class="muted">实时连接状态</span></div>
-            <div id="room-members" class="room-members"><p class="muted">等待其他成员加入...</p></div>
-          </article>
         </div>
         <aside class="room-service-panel">
           <div class="panel-title-row"><div><p>连接服务</p><h2>公共信令</h2></div><div class="service-icon" aria-hidden="true">↗</div></div>
@@ -135,7 +161,6 @@
           <p class="signal-label">可用服务 · 延迟排序</p>
           <div id="room-service-list" class="room-service-list"><p class="signal-empty">等待实测结果</p></div>
           <div class="direct-note">游戏数据仅通过 P2P 传输，其他成员间的数据由房主转发。</div>
-          <button id="room-leave" class="leave-room-button" type="button">退出房间</button>
         </aside>
       </div>
 
@@ -144,9 +169,9 @@
 <section id="view-modes" class="view">
   <div class="room-header"><div><h1>连接方式</h1><p>根据游戏服务端所在的环境选择网络模式。</p></div></div>
   <div class="mode-cards">
-    <article class="glass-panel mode-card mode-recommended"><span class="mode-pill">建议 · 桥接虚拟机</span><h2>同网段 IPv4 桥接</h2><p>宿主与桥接虚拟机在同一真实 LAN 中，玩家使用相同网段的独立 IP，通过代理 ARP 与真实设备互通。</p><p class="muted">适合手动填写服务端 IP 的游戏。需实际 LAN 与玩家物理网段无冲突，物理 LAN 的以太网广播搜房暂不支持。</p><button class="btn btn-primary select-mode" data-mode="same">使用此方式</button><button id="guide-mode-same" class="btn btn-secondary">查看使用教程</button></article>
-    <article class="glass-panel mode-card"><h2>独立虚拟局域网</h2><p>所有安装 MeshLink 的玩家加入独立虚拟网段，房主负责成员和 IP 分配。</p><p class="muted">适合游戏运行在装有 MeshLink 的电脑、成员互联或房间内广播；不能直接访问房主物理 LAN。</p><button class="btn btn-secondary select-mode" data-mode="room">使用此方式</button><button id="guide-mode-room" class="btn btn-secondary">查看使用教程</button></article>
-    <article class="glass-panel mode-card"><h2>真实 LAN 路由</h2><p>使用独立虚拟网段，通过房主路由访问实际服务器 IP 或整个 LAN。</p><p class="muted">适合客户端与房主物理网段重叠或不需要同网段 IP；通常需要 NAT 或虚拟机回程路由。</p><button class="btn btn-secondary select-mode" data-mode="lan">使用此方式</button><button id="guide-mode-lan" class="btn btn-secondary">查看使用教程</button></article>
+    <article class="glass-panel mode-card mode-recommended"><div class="mode-card-head"><span class="mode-symbol symbol-same" aria-hidden="true"></span><span class="mode-pill">桥接虚拟机推荐</span></div><h2>同网段 IPv4 桥接</h2><p>宿主与桥接虚拟机在同一真实 LAN 中，玩家使用相同网段的独立 IP，通过代理 ARP 与真实设备互通。</p><p class="muted">适合手动填写服务端 IP 的游戏。需实际 LAN 与玩家物理网段无冲突，物理 LAN 的以太网广播搜房暂不支持。</p><button class="btn btn-primary select-mode" data-mode="same">使用此方式</button><button id="guide-mode-same" class="btn btn-secondary">查看使用教程</button></article>
+    <article class="glass-panel mode-card mode-private"><div class="mode-card-head"><span class="mode-symbol symbol-room" aria-hidden="true"></span></div><h2>独立虚拟局域网</h2><p>所有安装 MeshLink 的玩家加入独立虚拟网段，房主负责成员和 IP 分配。</p><p class="muted">适合游戏运行在装有 MeshLink 的电脑、成员互联或房间内广播；不能直接访问房主物理 LAN。</p><button class="btn btn-secondary select-mode" data-mode="room">使用此方式</button><button id="guide-mode-room" class="btn btn-secondary">查看使用教程</button></article>
+    <article class="glass-panel mode-card mode-routing"><div class="mode-card-head"><span class="mode-symbol symbol-lan" aria-hidden="true"></span></div><h2>真实 LAN 路由</h2><p>使用独立虚拟网段，通过房主路由访问实际服务器 IP 或整个 LAN。</p><p class="muted">适合客户端与房主物理网段重叠或不需要同网段 IP；通常需要 NAT 或虚拟机回程路由。</p><button class="btn btn-secondary select-mode" data-mode="lan">使用此方式</button><button id="guide-mode-lan" class="btn btn-secondary">查看使用教程</button></article>
   </div>
 </section>
 <section id="view-guide" class="view">
@@ -278,8 +303,8 @@
 </section>
 <section id="view-settings" class="view">
   <div class="room-header"><div><h1>设置</h1><p>后台服务与运行诊断。</p></div></div>
-  <article class="glass-panel"><h2>后台网络服务</h2><p>这是 MeshLink 的本机后台程序，不是连接模式。正常时无需手动操作。</p><p id="settings-agent">正在启动...</p><div class="action-row"><button id="settings-retry" class="btn btn-secondary">刷新/恢复服务</button><button id="settings-diag" class="btn btn-primary">打开诊断</button></div></article>
-  <article class="glass-panel settings-help"><h2>使用教程</h2><p>三种连接方式、房主与成员配置、虚拟机、IP 分配和 v2rayN/TUN 排查。</p><button id="settings-guide" class="btn btn-primary">打开完整教程</button></article>
+  <div class="settings-grid"><article class="glass-panel settings-card"><div class="form-heading"><span class="mode-symbol symbol-room" aria-hidden="true"></span><h2>后台网络服务</h2></div><p>这是 MeshLink 的本机后台程序，不是连接模式。正常时无需手动操作。</p><div class="settings-state"><span class="mode-pill mode-warning" id="settings-agent-pill"><span class="mode-dot"></span><span id="settings-agent">正在启动...</span></span></div><div class="action-row"><button id="settings-retry" class="btn btn-secondary">刷新/恢复服务</button><button id="settings-diag" class="btn btn-primary">打开诊断</button></div></article>
+  <article class="glass-panel settings-help settings-card"><div class="form-heading"><span class="mode-symbol symbol-lan" aria-hidden="true"></span><h2>使用教程</h2></div><p>三种连接方式、房主与成员配置、虚拟机、IP 分配和 v2rayN/TUN 排查。</p><button id="settings-guide" class="btn btn-primary">打开完整教程</button></article></div>
 </section>
 <section id="view-diag" class="view">
   <div class="room-header"><div><h1>连接诊断</h1><p>检查 Windows 实际选路、v2rayN/TUN 冲突线索和游戏登录端口。</p></div></div>
