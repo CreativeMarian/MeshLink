@@ -1,0 +1,51 @@
+name: MeshLink Windows compile and tests
+
+on:
+  push:
+    branches:
+      - codex/m1-3b-path-manager-prep
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: meshlink-windows-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install pinned project toolchain
+        shell: pwsh
+        run: |
+          rustup toolchain install stable-x86_64-pc-windows-msvc --profile minimal
+          cargo --version
+      - name: Frontend contracts
+        shell: pwsh
+        run: |
+          Get-ChildItem apps/meshlink-ui/tests/*.test.js | ForEach-Object {
+            node $_.FullName
+            if ($LASTEXITCODE -ne 0) { throw "UI tests failed: $($_.Name)" }
+          }
+      - name: Rust compile and test
+        shell: pwsh
+        run: |
+          cargo check --locked --workspace
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked -p mesh-ipc
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked -p overlay-router
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked -p mesh-agent --lib room:: -- --test-threads=1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked -p transport-n2n --test n2n_e2e -- --test-threads=1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Build Windows x64 release binaries
+        shell: pwsh
+        run: |
+          cargo build --locked --release -p mesh-agent -p meshlink-ui
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
