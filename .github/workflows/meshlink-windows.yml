@@ -97,6 +97,37 @@ jobs:
             Write-Warning 'NSIS missing on this runner; portable build only.'
           }
           Get-ChildItem dist/ci-check -File | Select-Object Name,Length
+      - name: Verify the client preview portable package
+        if: success() && steps.release_gate.outputs.publish != 'true'
+        shell: pwsh
+        run: |
+          $zip = Resolve-Path 'dist/ci-check/MeshLink-room-windows-x64.zip'
+          $unpack = Join-Path $env:RUNNER_TEMP 'MeshLink-client-preview-check'
+          Expand-Archive $zip.Path -DestinationPath $unpack -Force
+          foreach ($file in @('MeshLink.exe','mesh-agent.exe','wintun.dll','WINTUN-LICENSE.txt','ROOM_V2.md','register-room-link.ps1')) {
+            if (!(Test-Path (Join-Path $unpack $file) -PathType Leaf)) { throw "Preview portable missing $file" }
+          }
+          $manifest = (Get-Content 'dist/ci-check/MeshLink-room-windows-x64.sha256' -Raw).Trim()
+          $actual = (Get-FileHash $zip.Path -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($manifest.Split(' ')[0] -ne $actual) { throw 'Preview portable SHA256 mismatch' }
+          @(
+            'MeshLink Windows x64 client preview (not a formal release)'
+            "Commit: $env:GITHUB_SHA"
+            'Extract the inner portable ZIP into a new directory, run MeshLink.exe as administrator.'
+            'Use this same preview on hosts and clients; create a room or join with its 8-digit code.'
+            'VM bridge and public MQTT checks are reported separately in this Actions run.'
+          ) | Set-Content -Encoding utf8 'dist/ci-check/PREVIEW.txt'
+      - name: Upload Windows client preview for hands-on testing
+        if: success() && steps.release_gate.outputs.publish != 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: MeshLink-client-preview-windows-x64
+          retention-days: 7
+          if-no-files-found: error
+          path: |
+            dist/ci-check/MeshLink-room-windows-x64.zip
+            dist/ci-check/MeshLink-room-windows-x64.sha256
+            dist/ci-check/PREVIEW.txt
       - name: Actual Windows Edge layout checks
         if: always()
         shell: pwsh
