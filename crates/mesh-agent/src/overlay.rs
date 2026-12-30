@@ -46,6 +46,7 @@ pub trait OverlayBackend: Send {
     fn add_lan_route(&mut self,_subnet:Ipv4Addr,_prefix:u8)->Result<(),MeshError>{
         Err(MeshError::new(ErrorCode::ConfigInvalid,"此网络后端不支持真实 LAN 路由"))
     }
+    fn remove_lan_route(&mut self,_subnet:Ipv4Addr,_prefix:u8)->Result<(),MeshError>{Ok(())}
     /// 已安装的对端 /32 路由（诊断）。
     fn routes_installed(&self) -> Vec<Ipv4Addr>;
     /// 本机 Overlay IP（未 up = None）。
@@ -138,6 +139,10 @@ impl OverlayBackend for WintunOverlay {
         v.add_room_lan_route(subnet,prefix).map_err(|e|overlay_err("安装真实 LAN 路由失败",e))
     }
 
+    fn remove_lan_route(&mut self,subnet:Ipv4Addr,prefix:u8)->Result<(),MeshError>{
+        if let Some(v)=self.vnic.as_ref(){v.remove_room_lan_route(subnet,prefix).map_err(|e|overlay_err("回收 LAN 路由失败",e))?;}
+        Ok(())
+    }
     fn routes_installed(&self) -> Vec<Ipv4Addr> {
         self.vnic.as_ref().map(|v| v.installed_peer_routes()).unwrap_or_default()
     }
@@ -305,6 +310,9 @@ impl OverlayBackend for MockOverlay {
         Ok(())
     }
 
+    fn remove_lan_route(&mut self,subnet:Ipv4Addr,prefix:u8)->Result<(),MeshError>{
+        self.state.lock().unwrap().lan_routes.retain(|r|*r!=(subnet,prefix));Ok(())
+    }
     fn routes_installed(&self) -> Vec<Ipv4Addr> {
         self.state.lock().unwrap().routes.clone()
     }

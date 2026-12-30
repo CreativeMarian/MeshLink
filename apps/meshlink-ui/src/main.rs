@@ -12,6 +12,7 @@
 mod ipc;
 mod supervisor;
 mod invite;
+mod diagnostics;
 
 use tauri::Manager;
 
@@ -33,11 +34,8 @@ fn main() {
             ipc::agent_connect,
             ipc::ensure_agent_running,
             ipc::ipc_request,
-            ipc::load_ui_config,
-            ipc::save_controller_url,
-            ipc::save_controller_config,
-            ipc::get_controller_config,
-            ipc::get_controller_default,
+            diagnostics::probe_game_tcp,
+            diagnostics::probe_game_route,
             ipc::read_log_files,
         ])
         .build(tauri::generate_context!())

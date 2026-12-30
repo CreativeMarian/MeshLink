@@ -63,6 +63,24 @@ fn three_agents_room_via_gui_ipc_works_without_controller(){
     assert_eq!(overlay.lan_routes(),vec![(server,32)]);
     ok(&mut uis[0],&id,"LeaveRoom",None);
     until(||!uis.iter_mut().skip(1).any(|ui|ok(ui,&id,"GetRoomStatus",None)["active"]==true));
+    // A second room uses the new same-subnet request, with no supplied code.
+    ok(&mut uis[0],&id,"CreateRoomAdvanced",Some(json!({"options":{"same_lan":{"cidr":"192.168.10.0/24","host_lan_ip":"192.168.10.147","pool_start":"192.168.10.200","pool_end":"192.168.10.220"}}})));
+    let mut random=String::new();
+    until(||{let v=ok(&mut uis[0],&id,"GetRoomStatus",None);if let Some(s)=v["short_code"].as_str(){random=s.into();v["same_lan"]==true}else{false}});
+    assert_eq!(random.len(),8);assert!(random.bytes().all(|b|b.is_ascii_digit()));
+    ok(&mut uis[1],&id,"JoinRoomConfigured",Some(json!({"code":random,"local_ip":"192.168.10.201"})));
+    until(||{let v=ok(&mut uis[1],&id,"GetRoomStatus",None);v["state"]=="CONNECTED"&&v["local_ip"]=="192.168.10.201"});
+    let guest="192.168.10.201".parse::<Ipv4Addr>().unwrap();
+    let client_overlay=b.mock_overlay().unwrap();
+    let direct=mesh_agent::icmp::echo_request(guest,server);
+    client_overlay.inject_outgoing(direct.clone());
+    until(||host_overlay.take_injected().contains(&direct));
+    let reply=mesh_agent::icmp::echo_request(server,guest);
+    host_overlay.inject_outgoing(reply.clone());until(||client_overlay.take_injected().contains(&reply));
+    assert!(host_overlay.lan_routes().contains(&(guest,32)));
+    ok(&mut uis[1],&id,"LeaveRoom",None);
+    until(||!host_overlay.lan_routes().contains(&(guest,32)));
+    ok(&mut uis[0],&id,"LeaveRoom",None);
     for ui in &mut uis{ok(ui,&id,"Shutdown",None);}
     drop(uis);sa.stop();sb.stop();sc.stop();drop((sa,sb,sc,a,b,c));
     done.store(true,Ordering::Release);reject_thread.join().unwrap();let _=std::fs::remove_dir_all(dir);

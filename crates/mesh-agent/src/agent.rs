@@ -1429,10 +1429,17 @@ pub struct AgentHandle {
     core: Arc<AgentCore>,
 }
 
+/// The desktop product is room-only. Legacy transport/controller code remains
+/// available to existing internal integration tests and development tooling.
+fn room_only()->bool{std::env::var("MESHLINK_ROOM_ONLY").is_ok_and(|v|v=="1")}
+
 impl AgentHandle {
     /// 处理一条 IPC 请求（同步：查询直读共享状态，动作经命令通道）。
     pub fn request(&self, req: Request) -> Response {
         let Request { id, command } = req;
+        if room_only()&&!matches!(&command,Command::GetStatus|Command::GetDiagnostics|Command::GetRoomStatus|Command::GetSignalServices|Command::CreateRoom|Command::CreateRoomConfigured{..}|Command::CreateRoomAdvanced{..}|Command::JoinRoom{..}|Command::JoinRoomConfigured{..}|Command::LeaveRoom|Command::Shutdown){
+            return error_response(id,"ROOM_ONLY","桌面版仅支持多人房间");
+        }
         match command {
             Command::GetStatus => Response { id, ok: true, data: Some(serde_json::to_value(self.core.snapshot()).unwrap()), error: None },
             Command::ListPeers => {
@@ -1443,7 +1450,7 @@ impl AgentHandle {
             Command::GetRoomStatus => Response { id, ok: true, data: Some(serde_json::to_value(self.core.room.status()).unwrap_or_default()), error: None },
             Command::GetSignalServices => Response { id, ok: true, data: Some(serde_json::json!({"services":self.core.room.pool.ranked()})), error: None },
             Command::CreateRoom => self.dispatch(id, CommandKind::CreateRoom),
-            Command::CreateRoomAdvanced { options } => self.dispatch(id,CommandKind::CreateRoomAdvanced{options}),
+            Command::CreateRoomAdvanced { mut options } =>{if room_only(){options.short_code.clear();}self.dispatch(id,CommandKind::CreateRoomAdvanced{options})},
             Command::CreateRoomConfigured { network } => self.dispatch(id,CommandKind::CreateRoomConfigured{network}),
             Command::JoinRoomConfigured {code,local_ip}=>self.dispatch(id,CommandKind::JoinRoomConfigured{code,local_ip}),
             Command::JoinRoom { code } => self.dispatch(id, CommandKind::JoinRoom { code }),
@@ -1647,6 +1654,14 @@ async fn startup(core: Arc<AgentCore>) {
         tokio::spawn(async move { refresh_public_stun(&core, false).await })
     };
 
+    if room_only(){
+        core.ready.store(true,Ordering::Release);
+        core.set_state(AgentState::Ready);
+        core.runtime.write_token(&core.device_id);
+        tracing::info!(target:"agent","Room service READY (no controller)");
+        let _=stun_job.await;
+        return;
+    }
     // healthz 重试（Controller 可能晚于 Agent 启动）。
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
@@ -1821,6 +1836,7 @@ async fn reconnect_controller(core: Arc<AgentCore>) -> bool {
 /// 后台循环（M1-1）：事件轮询（权威通道）+ 心跳 + 好友在线状态刷新。
 /// 仅 ready 后工作；失败静默（Controller 重启后 startup 会重连）。
 async fn background_loop(core: Arc<AgentCore>) {
+    if room_only(){return;}
     let mut heartbeat_tick: u32 = 0;
     let mut presence_tick: u32 = 0;
     // P2-2：事件轮询动态背压——空轮询退避（2s→4s→8s→10s，上限 5 tick），有事件

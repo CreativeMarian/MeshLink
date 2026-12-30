@@ -529,3 +529,28 @@ h2 {font-size:20px;font-weight:650;}
 .room-advanced summary {cursor:pointer;font-size:12px;font-weight:600;}
 .room-advanced .room-settings {margin-bottom:0;}
 .room-settings label.hidden {display:none!important;}
+
+/* Room-first desktop: separate creation, join, connection mode and diagnostics. */
+.topnav { flex-wrap:wrap; gap:4px; }
+.topbar { align-items:center; flex-wrap:wrap; }
+.topnav .nav-btn { white-space:nowrap; padding-left:12px; padding-right:12px; }
+.create-room-grid { display:grid; grid-template-columns:minmax(0,1.08fr) minmax(0,.92fr); gap:18px; align-items:start; }
+.create-form { display:flex; flex-direction:column; gap:18px; min-height:0; }
+.create-form label,.join-panel label { display:grid; gap:7px; color:inherit; font-weight:600; }
+.create-form .room-check { display:flex; flex-direction:row; align-items:center; }
+.create-form .room-input,.join-panel .room-input,.room-textarea { width:100%; min-width:0; }
+.create-form .launch-button { align-self:flex-start; margin-top:12px; }
+.connection-explanation { display:flex; flex-direction:column; gap:16px; }
+.mode-diagram { background:rgba(195,232,111,.18); border:1px solid rgba(115,138,67,.18); border-radius:18px; padding:24px; font-size:17px; line-height:1.55; font-weight:700; color:#37441e; overflow-wrap:anywhere; }
+.mode-cards { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:16px; }
+.mode-card { display:flex; flex-direction:column; align-items:flex-start; gap:14px; }
+.mode-card p { line-height:1.6; }
+.mode-card button { margin-top:auto; }
+.mode-recommended { background:linear-gradient(145deg, #f8f9ee, #e4efcb); }
+.diagnostic-output { white-space:pre-wrap; overflow-wrap:anywhere; max-height:330px; overflow:auto; background:rgba(255,255,255,.62); padding:14px; border-radius:14px; color:#273225; font-size:12px; line-height:1.55; }
+#agent-warning { display:flex; align-items:center; justify-content:space-between; gap:12px; }
+#agent-warning.hidden { display:none; }
+#room-error { margin:12px 0; }
+#view-diag > .glass-panel { margin-top:16px; }
+#room-code { font-size:clamp(23px,4vw,36px); letter-spacing:.12em; font-weight:700; text-align:center; }
+@media(max-width:850px){.topbar{gap:8px;}.topnav{order:3;flex:1 0 100%;justify-content:flex-start;overflow-x:auto;flex-wrap:nowrap;}.create-room-grid{grid-template-columns:1fr;}.mode-cards{grid-template-columns:1fr;}.connection-explanation{gap:12px;}}

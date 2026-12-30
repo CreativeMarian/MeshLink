@@ -231,6 +231,172 @@ impl Drop for ForwardingLease{
     }
 }
 
+/// Same-subnet IPv4 bridge: Wintun is L3, so the room host uses a
+/// non-overlapping transit network and owns a /32 route plus proxy ARP
+/// entry for each remote guest on the actual LAN interface.
+#[derive(Clone,Copy)]
+pub struct SameLanPlan{
+    pub network:RoomNetwork,
+    pub transit:RoomNetwork,
+    index:u32,
+    start:Ipv4Addr,
+    end:Ipv4Addr,
+}
+impl SameLanPlan{
+    pub fn prepare(config:&mesh_ipc::proto::SameLanOptions,mock:bool)->Result<Self,String>{
+        let (subnet,prefix)=config.cidr.trim().split_once('/').ok_or("请输入规范 LAN 网段，如 192.168.10.0/24")?;
+        let subnet:Ipv4Addr=subnet.parse().map_err(|_|"无效 LAN IPv4 网段")?;
+        let prefix:u8=prefix.parse().map_err(|_|"无效 LAN 前缀")?;
+        if !(16..=30).contains(&prefix)||u32::from(subnet)&wire::mask(prefix)!=u32::from(subnet){return Err("LAN 网段必须是规范的 /16–/30 网段地址".into());}
+        let interfaces=if mock{
+            vec![(config.host_lan_ip.ok_or("Mock 需要宿主 LAN IP")?,prefix,1)]
+        }else{mesh_vnic::local_ipv4_interfaces().map_err(|e|e.to_string())?};
+        let candidates:Vec<_>=interfaces.iter().copied().filter(|(ip,p,_)|*p==prefix&&wire::same_net(*ip,subnet,prefix)&&config.host_lan_ip.is_none_or(|x|x==*ip)).collect();
+        let [(host,_,index)]=candidates.as_slice()else{return Err("没有唯一匹配的宿主 LAN 网卡：请填写实际网段与宿主网卡 IP（不是虚拟机服务端 IP）".into());};
+        let network=RoomNetwork::from_cidr(&config.cidr,*host,None)?;
+        let last=u32::from(network.broadcast())-1;
+        let first=u32::from(network.subnet)+1;
+        let (start,end)=match(config.pool_start,config.pool_end){
+            (None,None)=>(Ipv4Addr::from(last.saturating_sub(31).max(first)),Ipv4Addr::from(last)),
+            (Some(s),Some(e)) if network.usable(s)&&network.usable(e)&&s<=e&&u32::from(e)-u32::from(s)<256=>(s,e),
+            _=>return Err("地址池须在实际 LAN 内，起止地址有效，最多 256 个地址".into()),
+        };
+        if start==end && start==*host{return Err("地址池不能只包含房主地址".into());}
+        let seed=wire::random::<1>()?[0];
+        let transit=(0..=255u8).find_map(|i|{
+            let third=seed.wrapping_add(i);
+            let n=Ipv4Addr::new(10,253,third,0);
+            if wire::same_net(subnet,n,prefix.min(24))||interfaces.iter().any(|(ip,p,_)|wire::same_net(*ip,n,(*p).min(24))){return None;}
+            Some(RoomNetwork{subnet:n,prefix:24,host:Ipv4Addr::new(10,253,third,1),vm_alias:None})
+        }).ok_or("无法找到不冲突的内部转发网段")?;
+        Ok(Self{network,transit,index:*index,start,end})
+    }
+}
+#[derive(Debug,Clone,Serialize)]
+pub struct SameLanStatus{
+    pub cidr:String,
+    pub host_lan_ip:Ipv4Addr,
+    pub pool_start:Ipv4Addr,
+    pub pool_end:Ipv4Addr,
+    pub proxy_count:usize,
+}
+/// These Windows IP Helper APIs take IPv4 values in network byte order.
+/// Only successful creations own an entry; never delete existing entries.
+#[cfg(windows)]
+#[link(name="iphlpapi")]
+unsafe extern "system"{
+    fn SendARP(dest:u32,src:u32,mac:*mut u32,len:*mut u32)->u32;
+    fn CreateProxyArpEntry(address:u32,mask:u32,index:u32)->u32;
+    fn DeleteProxyArpEntry(address:u32,mask:u32,index:u32)->u32;
+}
+struct ProxyArpLease{ip:Ipv4Addr,index:u32,mock:bool}
+impl ProxyArpLease{
+    fn create(ip:Ipv4Addr,index:u32,mock:bool)->Result<Self,String>{
+        if !mock{
+            #[cfg(windows)] {
+                let code=unsafe{CreateProxyArpEntry(u32::from_ne_bytes(ip.octets()),u32::MAX,index)};
+                if code!=0{return Err(format!("Windows 代理 ARP 创建失败 ({code})，请确认实际 LAN 网卡支持代理 ARP；可改用真实 LAN 路由模式"));}
+            }
+            #[cfg(not(windows))] return Err("同网段桥接需要 Windows".into());
+        }
+        Ok(Self{ip,index,mock})
+    }
+}
+impl Drop for ProxyArpLease{
+    fn drop(&mut self){
+        if !self.mock{
+            #[cfg(windows)]{
+                let code=unsafe{DeleteProxyArpEntry(u32::from_ne_bytes(self.ip.octets()),u32::MAX,self.index)};
+                if code!=0{tracing::warn!(ip=%self.ip,code,"proxy ARP cleanup failed");}
+            }
+        }
+    }
+}
+fn arp_free(ip:Ipv4Addr,host:Ipv4Addr,mock:bool)->Result<bool,String>{
+    if mock{return Ok(true);}
+    if mesh_vnic::local_ipv4_interfaces().map_err(|e|e.to_string())?.iter().any(|(a,_,_)|*a==ip){return Ok(false);}
+    #[cfg(windows)]{
+        let mut mac=[0u32;2];let mut len=6;
+        let code=unsafe{SendARP(u32::from_ne_bytes(ip.octets()),u32::from_ne_bytes(host.octets()),mac.as_mut_ptr(),&mut len)};
+        // ERROR_BAD_NET_NAME: no ARP response on Windows Vista and later.
+        // On any other error, do not assume the address is free.
+        return match code{0=>Ok(false),67=>Ok(true),_=>Err(format!("无法检测 LAN IP {ip} 是否重复（ARP 错误 {code}）"))};
+    }
+    #[cfg(not(windows))] Err("ARP 检测仅支持 Windows".into())
+}
+struct WeakHostLease{index:u32,ip:Ipv4Addr,receive:bool,send:bool}
+impl WeakHostLease{
+    fn enable(index:u32,ip:Ipv4Addr)->Result<Self,String>{
+        let old=powershell(&format!("$i=Get-NetIPInterface -InterfaceIndex {index} -AddressFamily IPv4 -PolicyStore ActiveStore; Write-Output (\"$($i.WeakHostReceive)|$($i.WeakHostSend)\")"))?;
+        let (receive,send)=match old.trim(){"Enabled|Enabled"=>(false,false),"Disabled|Enabled"=>(true,false),"Enabled|Disabled"=>(false,true),"Disabled|Disabled"=>(true,true),_=>return Err("无法读取 Windows 弱主机模式".into())};
+        let lease=Self{index,ip,receive,send};
+        if receive||send{powershell(&format!("Set-NetIPInterface -InterfaceIndex {index} -AddressFamily IPv4 -PolicyStore ActiveStore -WeakHostReceive Enabled -WeakHostSend Enabled"))?;}
+        Ok(lease)
+    }
+}
+impl Drop for WeakHostLease{
+    fn drop(&mut self){
+        let index=self.index;let ip=self.ip;
+        for (changed,prop) in [(self.receive,"WeakHostReceive"),(self.send,"WeakHostSend")]{
+            if changed{let _=powershell(&format!("if(Get-NetIPAddress -InterfaceIndex {index} -IPAddress '{ip}' -AddressFamily IPv4 -ErrorAction SilentlyContinue){{Set-NetIPInterface -InterfaceIndex {index} -AddressFamily IPv4 -PolicyStore ActiveStore -{prop} Disabled}}"));}
+        }
+    }
+}
+pub struct SameLanRuntime{
+    plan:SameLanPlan,
+    mock:bool,
+    proxies:std::collections::HashMap<Ipv4Addr,ProxyArpLease>,
+    _weak:Option<WeakHostLease>,
+    _forwarding:Option<ForwardingLease>,
+}
+impl SameLanRuntime{
+    pub fn activate(plan:SameLanPlan,mock:bool)->Result<Self,String>{
+        let (weak,forwarding)=if mock{(None,None)}else{
+            let interfaces=mesh_vnic::local_ipv4_interfaces().map_err(|e|e.to_string())?;
+            let indexes:Vec<_>=interfaces.iter().filter(|(ip,p,_)|*ip==plan.transit.host&&*p==plan.transit.prefix).map(|(_,_,i)|*i).collect();
+            let [index]=indexes.as_slice()else{return Err("未找到内部转发网卡".into());};
+            if *index==plan.index{return Err("房主 LAN 与内部转发网卡不可相同".into());}
+            let connection=powershell(&format!("(Get-NetIPInterface -InterfaceIndex {} -AddressFamily IPv4 -PolicyStore ActiveStore).ConnectionState",plan.index))?;
+            if connection.trim()!="Connected"{return Err("房主实际 LAN 网卡未连接".into());}
+            let mut forwarding=ForwardingLease{changes:vec![]};
+            forwarding.enable(*index,plan.transit.host)?;
+            forwarding.enable(plan.index,plan.network.host)?;
+            let weak=WeakHostLease::enable(*index,plan.transit.host)?;
+            (Some(weak),Some(forwarding))
+        };
+        Ok(Self{plan,mock,proxies:Default::default(),_weak:weak,_forwarding:forwarding})
+    }
+    pub fn choose(&self,preferred:Option<Ipv4Addr>,used:impl Fn(Ipv4Addr)->bool)->Result<Ipv4Addr,String>{
+        let available=|ip|self.plan.network.member(ip)&&ip!=self.plan.network.host&&!used(ip)&&!self.proxies.contains_key(&ip);
+        if let Some(ip)=preferred{
+            if !available(ip)||!arp_free(ip,self.plan.network.host,self.mock)?{return Err(format!("指定 IP {ip} 已占用、不可用或不在房间网段"));}
+            return Ok(ip);
+        }
+        // Bound synchronous ARP probes to keep the room responsive.
+        for ip in (u32::from(self.plan.end).saturating_sub(255).max(u32::from(self.plan.start))..=u32::from(self.plan.end)).rev().map(Ipv4Addr::from).filter(|ip|available(*ip)).take(6){
+            if arp_free(ip,self.plan.network.host,self.mock)?{return Ok(ip);}
+        }
+        Err("未找到空闲自动分配 IP，请调整地址池或手动指定未占用 IP".into())
+    }
+    pub fn install(&mut self,overlay:&super::Overlay,ip:Ipv4Addr)->Result<(),String>{
+        if self.proxies.contains_key(&ip){return Ok(());}
+        if !arp_free(ip,self.plan.network.host,self.mock)?{return Err(format!("IP {ip} 在加入期间已被 LAN 设备占用"));}
+        overlay.lock().unwrap().add_lan_route(ip,32).map_err(|e|e.to_string())?;
+        match ProxyArpLease::create(ip,self.plan.index,self.mock){
+            Ok(lease)=>{self.proxies.insert(ip,lease);Ok(())}
+            Err(e)=>{let _=overlay.lock().unwrap().remove_lan_route(ip,32);Err(e)}
+        }
+    }
+    pub fn release(&mut self,overlay:&super::Overlay,ip:Ipv4Addr){
+        if self.proxies.remove(&ip).is_some(){
+            if let Err(e)=overlay.lock().unwrap().remove_lan_route(ip,32){tracing::warn!(error=%e,ip=%ip,"same-LAN route cleanup failed");}
+        }
+    }
+    pub fn status(&self)->SameLanStatus{
+        SameLanStatus{cidr:self.plan.network.cidr(),host_lan_ip:self.plan.network.host,pool_start:self.plan.start,pool_end:self.plan.end,proxy_count:self.proxies.len()}
+    }
+}
+
 /// RFC1624 one's-complement adjustment for changing a 32-bit IP address in a
 /// TCP/UDP pseudo header. Handles fragments (only the first contains L4).
 fn adjust(sum:u16,old:Ipv4Addr,new:Ipv4Addr)->u16{
@@ -439,6 +605,45 @@ mod tests{
         assert!(captured,"real Windows UDP must use the installed original-IP host route");
         guest_nic.stop().unwrap();
         println!("Actual LAN packet forwarding and Windows original-IP host route PASS");
+    }
+
+    #[test]
+    #[ignore]
+    fn windows_same_lan_transit_forwarding_smoke(){
+        use mesh_vnic::{MeshVnic,VnicConfig};
+        let ip=|s:&str|s.parse::<Ipv4Addr>().unwrap();
+        let physical=ip("10.218.179.1");let guest=ip("10.218.179.201");let server=ip("10.218.179.155");
+        let config=|name:&str,net:RoomNetwork|VnicConfig{
+            adapter_name:name.into(),tunnel_type:"MeshLink".into(),ring_capacity:0x400000,virtual_ip:net.host,
+            prefix_len:net.prefix,overlay_net:net.subnet,overlay_prefix:net.prefix,tx_queue_len:1024,
+            shutdown_timeout:Duration::from_secs(5),requested_guid:None,
+        };
+        let dll=std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../third_party/wintun/bin/amd64/wintun.dll");
+        let net=RoomNetwork::from_cidr("10.218.179.0/24",physical,None).unwrap();
+        let mut lan=MeshVnic::create_room_with_dll(&dll,config("MeshLinkSameLanSide",net)).unwrap();
+        let plan=SameLanPlan::prepare(&mesh_ipc::proto::SameLanOptions{cidr:net.cidr(),host_lan_ip:Some(physical),pool_start:None,pool_end:None},false).unwrap();
+        let mut room=MeshVnic::create_room_with_dll(&dll,config("MeshLinkSameLanTransit",plan.transit)).unwrap();
+        let runtime=SameLanRuntime::activate(plan,false).expect("enable Windows same-prefix routing");
+        // Wintun has no Ethernet ARP. This test exercises the actual Windows
+        // /32 routing and forwarding, not physical proxy ARP response.
+        room.add_room_lan_route(guest,32).unwrap();
+        let observe=|nic:&MeshVnic,src,dst|{
+            let deadline=Instant::now()+Duration::from_secs(10);
+            while Instant::now()<deadline{
+                if let Some(p)=nic.recv_timeout(Duration::from_millis(200)).unwrap(){
+                    if wire::ipv4(&p)==Some((src,dst))&&p.get(9)==Some(&17){return p;}
+                }
+            }
+            panic!("Windows failed same-LAN forwarding {src} -> {dst}");
+        };
+        room.send(packet(guest,server,17)).unwrap();
+        assert_eq!(pseudo_sum(&observe(&lan,guest,server)),0);
+        lan.send(packet(server,guest,17)).unwrap();
+        assert_eq!(pseudo_sum(&observe(&room,server,guest)),0);
+        room.remove_room_lan_route(guest,32).unwrap();
+        assert!(!room.routes_via_self().unwrap().contains(&(guest,32)));
+        drop(runtime);room.stop().unwrap();lan.stop().unwrap();
+        println!("Same-subnet Windows forwarding without address rewrite PASS (ARP requires physical LAN test)");
     }
 
     // Optional real WinNAT test: only the ephemeral runner, never remove an

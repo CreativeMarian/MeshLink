@@ -66,7 +66,7 @@ impl UdpPair {
         }else if let Ok(ifaces)=local_ip_address::list_afinet_netifas(){
             for (name,ip) in ifaces{
                 let name=name.to_lowercase();
-                if name.contains("meshlink")||name.contains("wintun")||name.contains("loopback")||ip.is_loopback(){continue;}
+                if name.contains("meshlink")||name.contains("wintun")||name.contains("loopback")||["v2ray","sing-box","mihomo","clash"].iter().any(|s|name.contains(s))||ip.is_loopback(){continue;}
                 // Do not feed the room's own overlay subnet back into its UDP transport.
                 if matches!(ip,IpAddr::V4(v) if v.octets()[..2]==[10,89]||self.room_network.is_some_and(|(net,prefix)|super::wire::same_net(v,net,prefix))){continue;}
                 if let Some(port)=if ip.is_ipv6(){p6}else{p4}{

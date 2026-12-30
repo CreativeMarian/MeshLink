@@ -30,10 +30,18 @@ pub struct LanRouteOptions {
 }
 fn default_true()->bool{true}
 #[derive(Debug,Clone,PartialEq,Serialize,Deserialize)]
+pub struct SameLanOptions {
+    pub cidr:String,
+    #[serde(default)] pub host_lan_ip:Option<Ipv4Addr>,
+    #[serde(default)] pub pool_start:Option<Ipv4Addr>,
+    #[serde(default)] pub pool_end:Option<Ipv4Addr>,
+}
+#[derive(Debug,Clone,PartialEq,Serialize,Deserialize)]
 pub struct RoomCreateOptions {
-    pub short_code:String,
+    #[serde(default)] pub short_code:String,
     #[serde(default)] pub network:Option<RoomNetworkOptions>,
     #[serde(default)] pub lan:Option<LanRouteOptions>,
+    #[serde(default)] pub same_lan:Option<SameLanOptions>,
 }
 
 /// UI → Agent 命令（M1-1：好友/设备/直连/Controller 配置）。

@@ -247,7 +247,7 @@ fn do_agent_connect(app: &AppHandle, state: &IpcState) -> Result<IpcReply, Strin
     // 仅开发模式（--local-controller）且模式为 local/lan 才拉起本机 controller。
     // 正式版本（默认）任何模式都不拉起本机 controller.exe。
     let mode = controller_mode();
-    let manage_controller = local_controller_enabled() && (mode == "local" || mode == "lan");
+    let manage_controller = false;
     if manage_controller && !controller_healthy(&controller_url) {
         spawn_controller(state, &mode)?;
     }
@@ -645,6 +645,9 @@ pub fn ipc_request(
     cmd: String,
     payload: Option<serde_json::Value>,
 ) -> Result<IpcReply, String> {
+    if !matches!(cmd.as_str(),"GetRoomStatus"|"GetStatus"|"GetSignalServices"|"GetDiagnostics"|"CreateRoomAdvanced"|"JoinRoom"|"JoinRoomConfigured"|"LeaveRoom"){
+        return Ok(IpcReply::err("ROOM_ONLY","桌面版仅支持多人房间"));
+    }
     let tx = state.job_tx.lock().unwrap().clone();
     let Some(tx) = tx else {
         return Ok(IpcReply::err("AGENT_STOPPED", "后台服务未连接"));
@@ -1133,7 +1136,8 @@ fn spawn_agent_process(pipe: &str, runtime: &RuntimeDir, controller_url: &str) -
     append_log("app.log", &format!("[MeshLink] 启动 mesh-agent：controller={controller_url} pipe={pipe}"));
 
     let mut cmd = StdCommand::new(&agent);
-    cmd.env("MESHLINK_CONTROLLER_URL", controller)
+    cmd.env("MESHLINK_ROOM_ONLY","1")
+        .env("MESHLINK_CONTROLLER_URL", controller)
         .env("MESHLINK_OVERLAY", overlay)
         .env("MESHLINK_DATA_DIR", data_dir)
         .env("MESHLINK_RUNTIME_DIR", runtime_dir)

@@ -536,6 +536,13 @@ impl MeshVnic {
         crate::ip_config::set_room_lan_route(luid,subnet,prefix)?;
         routes.push((subnet,prefix));Ok(())
     }
+    /// Remove only a LAN route previously installed by this room.
+    pub fn remove_room_lan_route(&self,subnet:Ipv4Addr,prefix:u8)->Result<(),VnicError>{
+        let mut routes=self.lan_routes.lock().expect("lan_routes");
+        if !routes.contains(&(subnet,prefix)){return Ok(());}
+        if let Some(luid)=self.luid{crate::ip_config::remove_room_lan_route(NetLuid(luid),subnet,prefix)?;}
+        routes.retain(|r|*r!=(subnet,prefix));Ok(())
+    }
     pub fn installed_room_lan_routes(&self)->Vec<(Ipv4Addr,u8)>{self.lan_routes.lock().expect("lan_routes").clone()}
     fn remove_all_lan_routes(&mut self){
         let routes=std::mem::take(&mut *self.lan_routes.lock().expect("lan_routes"));
