@@ -31,9 +31,6 @@ jobs:
             node $_.FullName
             if ($LASTEXITCODE -ne 0) { throw "UI tests failed: $($_.Name)" }
           }
-      - name: Actual Windows Edge layout checks
-        shell: pwsh
-        run: ./scripts/check-ui-render.ps1
       - name: Rust compile and test
         shell: pwsh
         run: |
@@ -49,6 +46,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test --locked -p mesh-agent --lib room:: -- --test-threads=1
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked -p mesh-agent --test room_ipc_integration -- --test-threads=1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test --locked -p transport-n2n --test n2n_e2e -- --test-threads=1
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Build local Windows x64 package (no upload)
@@ -62,7 +61,12 @@ jobs:
             Write-Warning 'NSIS missing on this runner; portable build only.'
           }
           Get-ChildItem dist/ci-check -File | Select-Object Name,Length
+      - name: Actual Windows Edge layout checks
+        if: always()
+        shell: pwsh
+        run: ./scripts/check-ui-render.ps1
       - name: Real Wintun driver smoke (ephemeral Windows runner)
+        if: always()
         shell: pwsh
         run: |
           Expand-Archive third_party/wintun/wintun-0.14.1.zip -DestinationPath "$env:RUNNER_TEMP/meshlink-wintun" -Force

@@ -16,6 +16,7 @@ const MAX_SERVICES: usize = 8;
 pub const MAX_ROOM_BROKERS: usize = 3;
 const MAX_PACKET: usize = 65536;
 pub const REFRESH_INTERVAL: Duration = Duration::from_secs(3600);
+const RETRY_INTERVAL: Duration = Duration::from_secs(60);
 
 fn invalid(msg: &str) -> io::Error { io::Error::new(io::ErrorKind::InvalidData, msg) }
 
@@ -46,6 +47,7 @@ impl SignalPool {
         Self { dir, enabled, refresh_lock: Mutex::new(()), ranked: Mutex::new(Vec::new()), known: Mutex::new(known) }
     }
     pub fn enabled(&self) -> bool { self.enabled }
+    pub fn next_refresh_delay(&self)->Duration{if self.ranked.lock().unwrap().is_empty(){RETRY_INTERVAL}else{REFRESH_INTERVAL}}
     pub fn ranked(&self) -> Vec<BrokerRank> { self.ranked.lock().unwrap().clone() }
     /// 所有成功 broker 按 MQTT 发布回环 RTT 排序；失败时保留配置端点供重连，
     /// 但绝不将未响应端点伪造为排名成功。

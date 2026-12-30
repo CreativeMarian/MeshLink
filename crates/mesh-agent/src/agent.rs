@@ -1364,7 +1364,7 @@ impl MeshAgent {
                 loop {
                     let p = pool.clone();
                     let _ = tokio::task::spawn_blocking(move || p.refresh()).await;
-                    tokio::time::sleep(crate::room::signal::REFRESH_INTERVAL).await;
+                    tokio::time::sleep(pool.next_refresh_delay()).await;
                 }
             });
         }

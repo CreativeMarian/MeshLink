@@ -16,16 +16,26 @@ try{
     $url=([Uri]::new($html)).AbsoluteUri
     foreach($size in @('1160,780','640,780')){
         $profile=Join-Path $tmp ('profile-'+$size.Replace(',','-'))
-        $out=Join-Path $tmp ('dom-'+$size.Replace(',','-')+'.html')
-        $err=$out+'.err'
-        $params=@('--headless=new','--disable-gpu','--no-first-run','--disable-background-networking','--virtual-time-budget=3000',"--window-size=$size",'--dump-dom',("--user-data-dir="+ '"' + $profile + '"'),('"'+$url+'"'))
-        $proc=Start-Process -FilePath $edge -ArgumentList $params -RedirectStandardOutput $out -RedirectStandardError $err -PassThru
-        if(-not $proc.WaitForExit(30000)){Stop-Process -Id $proc.Id -Force;throw "Edge render timeout: $size"}
-        $dom=[IO.File]::ReadAllText($out)
+        $start=[Diagnostics.ProcessStartInfo]::new()
+        $start.FileName=$edge
+        $start.UseShellExecute=$false
+        $start.RedirectStandardOutput=$true
+        $start.RedirectStandardError=$true
+        foreach($argument in @('--headless=new','--disable-gpu','--no-first-run','--disable-background-networking','--virtual-time-budget=3000',"--window-size=$size",'--dump-dom',"--user-data-dir=$profile",$url)){
+            $start.ArgumentList.Add($argument)
+        }
+        $proc=[Diagnostics.Process]::Start($start)
+        $stdout=$proc.StandardOutput.ReadToEndAsync()
+        $stderr=$proc.StandardError.ReadToEndAsync()
+        if(-not $proc.WaitForExit(30000)){ $proc.Kill($true);throw "Edge render timeout: $size" }
+        if(-not $stdout.Wait(10000) -or -not $stderr.Wait(10000)){throw "Edge browser output timeout: $size"}
+        $dom=$stdout.Result
         if($proc.ExitCode -ne 0 -or $dom -notmatch 'data-meshlink-render-check="PASS"'){
             $state=[regex]::Match($dom,'data-meshlink-render-check="[^"]*"').Value
-            throw "UI render failed at $size ($state)."
+            $detail=($stderr.Result -split "`n" | Select-Object -Last 4) -join ' '
+            throw "UI render failed at $size ($state). $detail"
         }
+        $proc.Dispose()
         Write-Host "UI render layout PASS at $size"
     }
 }finally{Remove-Item $tmp -Recurse -Force -ErrorAction SilentlyContinue}

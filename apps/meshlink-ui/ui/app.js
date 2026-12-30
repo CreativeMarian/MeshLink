@@ -1579,7 +1579,7 @@ function roomServiceRow(service, online = []) {
   const row = document.createElement("div"); row.className = "signal-service-row";
   const address = document.createElement("span"); address.textContent = service.address || "--";
   if (online.includes(service.address)) { address.className="signal-connected"; address.title="本房间已连接"; }
-  const rtt = document.createElement("strong"); const ms = Number(service.rtt_ms); rtt.textContent = Number.isFinite(ms) ? ms.toFixed(0) + " ms" : "--";
+  const rtt = document.createElement("strong"); const ms = service.rtt_ms; rtt.textContent = typeof ms==="number"&&Number.isFinite(ms) ? ms.toFixed(0) + " ms" : "未测延迟";
   row.appendChild(address); row.appendChild(rtt); return row;
 }
 function renderRoom(v) {
@@ -1588,7 +1588,8 @@ function renderRoom(v) {
   const active = !!v.active;
   const members = Array.isArray(v.members) ? v.members : [];
   const online = Array.isArray(v.signals) ? v.signals : [];
-  const services = Array.isArray(v.signal_pool) ? [...v.signal_pool].sort((a,b) => Number(a.rtt_ms)-Number(b.rtt_ms)) : [];
+  const services = Array.isArray(v.signal_pool) ? [...v.signal_pool].filter(x=>typeof x.rtt_ms==="number"&&Number.isFinite(x.rtt_ms)).sort((a,b)=>a.rtt_ms-b.rtt_ms) : [];
+  const activeServices=[...services,...online.filter(a=>!services.some(x=>x.address===a)).map(address=>({address,rtt_ms:null}))];
   roomVisible("room-live", active); roomVisible("room-idle", !active); roomVisible("room-idle-services", !active);
   roomVisible("room-code-panel", active && v.role === "host" && !!v.code);
   roomEl("room-title", active ? (v.role === "host" ? "我的房间" : "已加入的房间") : "你的虚拟局域网");
@@ -1610,7 +1611,7 @@ function renderRoom(v) {
   roomEl("home-room-summary", active ? (ROOM_STATES[v.state] || v.state) : "暂无活动房间");
   const code = $("room-code"); if (code && code.value !== (v.code || "")) code.value = v.code || "";
   roomList("room-members", members, roomMemberRow, "等待其他成员加入...");
-  roomList("room-service-list", services, service=>roomServiceRow(service,online), "尚无实测可用服务");
+  roomList("room-service-list", activeServices, service=>roomServiceRow(service,online), "尚无实测可用服务");
   roomList("room-idle-service-list", services, roomServiceRow, "尚无实测可用服务");
   if (!active && S.pendingRoomInvite) { $("room-join-code").value=S.pendingRoomInvite;S.pendingRoomInvite=null; }
   roomVisible("room-invite-notice",active&&!!S.pendingRoomInvite);
