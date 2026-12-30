@@ -371,7 +371,9 @@ pub fn spawn_server(
 fn wait_for_connection(pipe: HANDLE, stopped: &AtomicBool) -> bool {
     while !stopped.load(Ordering::Acquire) {
         let connected = unsafe { ConnectNamedPipe(pipe, std::ptr::null_mut()) };
-        if connected != 0 { return true; }
+        // PIPE_NOWAIT 的非零返回可仅代表实例可供连接，并非已有客户端。
+        // 仅 ERROR_PIPE_CONNECTED 确认对端已真正接入。
+        if connected != 0 { std::thread::sleep(POLL_INTERVAL); continue; }
         match unsafe { GetLastError() } {
             ERROR_PIPE_CONNECTED => return true,
             ERROR_PIPE_LISTENING => std::thread::sleep(POLL_INTERVAL),
@@ -784,6 +786,22 @@ mod tests {
         drop(c);
         unsafe { DisconnectNamedPipe(pipe); CloseHandle(pipe); }
         assert!(accepted, "已抢先接入的客户端被错误拒绝");
+    }
+
+    #[test]
+    fn client_waits_for_agent_startup() {
+        let name = unique_pipe("delayed");
+        let later = name.clone();
+        let launch = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(150));
+            let (tx, rx) = mpsc::channel::<Event>();
+            let server = spawn_server(&later, echo_handler(), rx).expect("spawn delayed server");
+            (server, tx)
+        });
+        let mut client = PipeClient::connect(&name, Duration::from_secs(3)).expect("wait for server startup");
+        assert!(client.request(&Request{id:1,command:Command::GetStatus}).unwrap().ok);
+        let (server, _tx) = launch.join().unwrap();
+        server.stop();
     }
 
     #[test]

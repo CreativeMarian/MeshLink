@@ -6,7 +6,7 @@
 - Room 数据面独立认证的 IPv6/IPv4 路径探测、稳定回切、网络接口刷新、自动重连不改变虚拟 IP。
 - 动态公共 MQTT 池保留旧邀请码锚点，活跃房间加入新的排名服务，更新分享码。
 - Room Wintun policy 启用 IPv4 广播/组播，旧版不变；32 节点真实环回 UDP 自动化、房满拒绝和故障注入通过（Windows Actions run 52775509576）。
-- 邀请 URL 单实例转交、仪表盘路径状态和本地 Windows ZIP / NSIS 打包、真实 Edge 布局及 Wintun 驱动烟测门禁。跨公网联机仍待用户设备验证，无二进制上传或正式发布。
+- 邀请 URL 单实例转交、仪表盘路径状态和本地 Windows ZIP / NSIS 打包、真实 Edge 布局及 Wintun 驱动烟测门禁。修复管道 ERROR_PIPE_CONNECTED=535、accept 取消与启动时不存在管道的有界重试；真实 Windows 验证 Edge 两尺寸、Wintun、公共 MQTT TLS 回环（run 52780649065）。跨公网联机仍待用户设备验证，无二进制上传或正式发布。
 
 
 ## 公共 STUN 自动发现与双端 CGNAT 直连准备（2026-12-30，Rust 待验证）

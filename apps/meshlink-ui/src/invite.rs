@@ -30,7 +30,7 @@ mod native{
     use std::ffi::c_void;
     #[link(name="kernel32")]
     extern "system"{
-        fn CreateMutexW(attributes:*mut c_void,owner:i32,name:*const u16)->*mut c_void;
+        fn CreateMutexExW(attributes:*mut c_void,name:*const u16,flags:u32,desired_access:u32)->*mut c_void;
         fn GetLastError()->u32;
         fn CloseHandle(handle:*mut c_void)->i32;
     }
@@ -38,7 +38,10 @@ mod native{
     impl Drop for Guard{fn drop(&mut self){unsafe{CloseHandle(self.0);}}}
     pub fn acquire(name:&str)->std::io::Result<(Guard,bool)>{
         let wide:Vec<_>=name.encode_utf16().chain(std::iter::once(0)).collect();
-        let handle=unsafe{CreateMutexW(std::ptr::null_mut(),0,wide.as_ptr())};
+        // Keep a handle only (no ownership). SYNCHRONIZE is sufficient and permits
+        // a same-user non-elevated URL launch to detect the elevated UI mutex.
+        const SYNCHRONIZE:u32=0x0010_0000;
+        let handle=unsafe{CreateMutexExW(std::ptr::null_mut(),wide.as_ptr(),0,SYNCHRONIZE)};
         let err=unsafe{GetLastError()};
         if handle.is_null(){return Err(std::io::Error::from_raw_os_error(err as i32));}
         Ok((Guard(handle),err!=183))
@@ -109,6 +112,14 @@ mod tests{
         assert_eq!(parse_args(&["MeshLink.exe".into(),"meshlink://room/ML2-test_123".into()]).as_deref(),Some("meshlink://room/ML2-test_123"));
         assert!(parse_args(&["MeshLink.exe".into(),"meshlink://room/ML2-bad?x".into()]).is_none());
         assert_eq!(parse_args(&["MeshLink.exe".into(),"--invite".into(),"friend-token".into()]).as_deref(),Some("friend-token"));
+    }
+    #[cfg(windows)]
+    #[test]fn second_instance_sees_existing_ui_mutex(){
+        let name=format!("Local\\MeshLinkUITest-{}",std::process::id());
+        let (_first,primary)=native::acquire(&name).unwrap();
+        assert!(primary);
+        let (_second,primary)=native::acquire(&name).unwrap();
+        assert!(!primary);
     }
     #[test]fn secondary_launch_inbox_is_consumed_once(){
         let dir=std::env::temp_dir().join(format!("meshlink-inbox-test-{}",std::process::id()));let _=std::fs::remove_dir_all(&dir);

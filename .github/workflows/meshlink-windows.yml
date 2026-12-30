@@ -42,15 +42,22 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test --locked -p mesh-vnic --lib
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Rust UI and room tests
+        shell: pwsh
+        run: |
           cargo test --locked -p meshlink-ui --bin MeshLink
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test --locked -p mesh-agent --lib room:: -- --test-threads=1
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Agent IPC and transport integration
+        shell: pwsh
+        run: |
           cargo test --locked -p mesh-agent --test room_ipc_integration -- --test-threads=1
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test --locked -p transport-n2n --test n2n_e2e -- --test-threads=1
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Build local Windows x64 package (no upload)
+        if: always()
         shell: pwsh
         run: |
           $nsis = Get-Command makensis.exe -ErrorAction SilentlyContinue

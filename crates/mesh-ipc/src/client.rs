@@ -21,6 +21,7 @@ const GENERIC_READ: u32 = 0x8000_0000;
 const GENERIC_WRITE: u32 = 0x4000_0000;
 const OPEN_EXISTING: u32 = 3;
 const ERROR_PIPE_BUSY: u32 = 231;
+const ERROR_FILE_NOT_FOUND: u32 = 2;
 const INVALID_HANDLE_VALUE: isize = -1;
 
 extern "system" {
@@ -65,7 +66,7 @@ pub struct PipeClient {
 }
 
 impl PipeClient {
-    /// 连接管道（`\\.\pipe\...`）。忙时（ERROR_PIPE_BUSY）等待重试直到超时。
+    /// 连接管道（`\\.\pipe\...`）。启动阶段尚未创建管道、或所有实例忙时，等待重试直到超时。
     pub fn connect(name: &str, timeout: Duration) -> Result<Self, MeshError> {
         if !name.starts_with(r"\\.\pipe\") {
             return Err(MeshError::new(ErrorCode::Internal, format!("管道名非法: {name}")));
@@ -88,17 +89,24 @@ impl PipeClient {
                 return Ok(Self { pipe, line_buf: Vec::new(), pending: Default::default(), closed: false });
             }
             let err = unsafe { GetLastError() };
-            if err != ERROR_PIPE_BUSY {
+            if err != ERROR_PIPE_BUSY && err != ERROR_FILE_NOT_FOUND {
                 return Err(MeshError::new(
                     ErrorCode::Internal,
                     format!("连接管道失败（WinError {err}）: {name}"),
                 ));
             }
-            if Instant::now() >= deadline {
-                return Err(MeshError::new(ErrorCode::Internal, format!("管道忙超时: {name}")));
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(MeshError::new(ErrorCode::Internal, format!("连接管道超时（WinError {err}）: {name}")));
             }
-            let wide = to_wide(name);
-            unsafe { WaitNamedPipeW(wide.as_ptr(), 100) };
+            // Agent 启动与 UI 首次连接可能并发；WaitNamedPipeW 只等待已经
+            // 存在的管道，因此尚未创建/刚关闭重建时使用有界睡眠。
+            let delay = remaining.min(Duration::from_millis(50));
+            if err == ERROR_PIPE_BUSY {
+                let ready = unsafe { WaitNamedPipeW(wide.as_ptr(), delay.as_millis().max(1) as u32) };
+                if ready != 0 { continue; }
+            }
+            std::thread::sleep(delay.min(deadline.saturating_duration_since(Instant::now())));
         }
     }
 
