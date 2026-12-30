@@ -240,4 +240,49 @@ mod tests{
         let new=translate(&echo,false,alias,actual).unwrap();assert_eq!(wire::ipv4(&new),Some((guest,actual)));
         assert_eq!(mesh_vnic::icmp_checksum(&new[20..]),0);
     }
+    // Actual Windows IPv4 router + two independent Wintun interfaces.
+    // The second Wintun emulates the physical VM-facing NIC; the test does
+    // not mock Windows forwarding or demand an external hypervisor.
+    #[test]
+    #[ignore]
+    fn windows_vm_forwarding_smoke(){
+        use mesh_vnic::{MeshVnic,VnicConfig};
+        let addr=|s:&str|s.parse::<Ipv4Addr>().unwrap();
+        let host=addr("10.219.178.1");let guest=addr("10.219.178.2");
+        let alias=addr("10.219.178.10");let gateway=addr("10.219.179.1");let target=addr("10.219.179.2");
+        let network=RoomNetwork::from_cidr("10.219.178.0/24",host,Some(alias)).unwrap();
+        let config=|name:&str,ip,subnet|VnicConfig{
+            adapter_name:name.into(),tunnel_type:"MeshLink".into(),ring_capacity:0x400000,
+            virtual_ip:ip,prefix_len:24,overlay_net:subnet,overlay_prefix:24,tx_queue_len:1024,
+            shutdown_timeout:Duration::from_secs(5),requested_guid:None,
+        };
+        let dll=std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../third_party/wintun/bin/amd64/wintun.dll");
+        let mut room=MeshVnic::create_room_with_dll(&dll,config("MeshLinkBridgeRoomSmoke",host,network.subnet)).expect("create room adapter");
+        let mut lan=MeshVnic::create_room_with_dll(&dll,config("MeshLinkBridgeLanSmoke",gateway,addr("10.219.179.0"))).expect("create VM-side adapter");
+        let vm=BridgeRuntime::activate(network,VmBridgeOptions{virtual_ip:alias,target_ip:target,gateway_ip:Some(gateway)},false).expect("enable Windows IPv4 forwarding");
+        room.add_peer_route(guest).unwrap();
+        let request=packet(guest,alias,17);
+        let outgoing=translate(&request,false,alias,target).unwrap();
+        room.send(outgoing.clone()).unwrap();
+        let observe=|nic:&MeshVnic,src,dst|{
+            let deadline=Instant::now()+Duration::from_secs(10);
+            while Instant::now()<deadline{
+                if let Some(p)=nic.recv_timeout(Duration::from_millis(200)).unwrap(){
+                    if wire::ipv4(&p)==Some((src,dst))&&p.get(9)==Some(&17){return p;}
+                }
+            }
+            panic!("Windows failed to forward {src} -> {dst}");
+        };
+        let received=observe(&lan,guest,target);
+        assert_eq!(pseudo_sum(&received),0);
+        let reply=packet(target,guest,17);
+        lan.send(reply).unwrap();
+        let returned=observe(&room,target,guest);
+        let translated=translate(&returned,true,target,alias).unwrap();
+        assert_eq!(wire::ipv4(&translated),Some((alias,guest)));
+        assert_eq!(pseudo_sum(&translated),0);
+        drop(vm);lan.stop().unwrap();room.stop().unwrap();
+        println!("Actual Windows IPv4 forwarding and VM alias round trip PASS");
+    }
+
 }

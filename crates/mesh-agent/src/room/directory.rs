@@ -75,14 +75,17 @@ impl Host{
     }
 }
 pub fn lookup(code:&str,pool:&SignalPool,stop:&Arc<AtomicBool>)->Result<Invite,String>{
+    lookup_inner(code,pool,stop,true)
+}
+fn lookup_inner(code:&str,pool:&SignalPool,stop:&Arc<AtomicBool>,use_lan:bool)->Result<Invite,String>{
     if !valid(code){return Err("请输入完整的 8 位数字连接码".into());}
     let request=wire::random::<16>()?;
     let query=seal(code,&Message::Query{request}).ok_or("无法构建房间查询")?;
     let mut bus=SignalBus::directory(&pool.directory_brokers(),topic(code),stop.clone());
-    let lan=socket(0);
+    let lan=if use_lan{socket(0)}else{None};
     let start=Instant::now();let mut last=None;let mut found:Option<(Instant,Invite)>=None;
     let mut buf=[0u8;LIMIT+32];
-    let mut receive=|data:&[u8],found:&mut Option<(Instant,Invite)>|->Result<(),String>{
+    let receive=|data:&[u8],found:&mut Option<(Instant,Invite)>|->Result<(),String>{
         if let Some(Message::Offer{request:r,invite})=open(code,data){
             if r==request{
                 if let Ok(invite)=Invite::parse(&invite){
@@ -124,4 +127,26 @@ mod tests{
         assert!(open("00001235",&q).is_none());
         assert!(matches!(open("00001234",&q),Some(Message::Query{request}) if request==[7;16]));
     }
+    #[test]
+    #[ignore]
+    fn live_public_directory_roundtrip(){
+        let pool=Arc::new(SignalPool::new(std::env::temp_dir().join("meshlink-directory-ci"),true));
+        pool.refresh();
+        assert!(!pool.ranked().is_empty(),"No public MQTT brokers reachable");
+        let stop=Arc::new(AtomicBool::new(false));
+        let code=new_code().unwrap();
+        let invite=Invite{secret:[19;32],host_id:"directory-ci-host".into(),host_key:[29;32],brokers:pool.room_brokers(),candidates:vec!["127.0.0.1:12345".parse().unwrap()],custom:None};
+        let expected=invite.room_id();
+        let mut host=Host::new(code.clone(),&pool,stop.clone());
+        host.lan=None;
+        let (p,s)=(pool.clone(),stop.clone());
+        let thread=std::thread::spawn(move||{
+            while !s.load(Ordering::Acquire){host.poll(&invite,&p);std::thread::sleep(Duration::from_millis(20));}
+        });
+        let result=lookup_inner(&code,&pool,&stop,false);
+        stop.store(true,Ordering::Release);thread.join().unwrap();
+        assert_eq!(result.expect("Public MQTT 8-digit lookup").room_id(),expected);
+        println!("Public MQTT eight-digit code roundtrip PASS without LAN");
+    }
+
 }

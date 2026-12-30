@@ -114,12 +114,16 @@ jobs:
           $env:MESH_VNIC_E2E = '1'
           cargo test --locked -p mesh-vnic --test real_machine room_group_driver_smoke -- --ignored --test-threads=1 --nocapture
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked -p mesh-agent --lib room::bridge::tests::windows_vm_forwarding_smoke -- --ignored --test-threads=1 --nocapture
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Live public MQTT pool probe (best effort)
         if: always()
         continue-on-error: true
         shell: pwsh
         run: |
           cargo test --locked -p mesh-agent --lib room::signal::tests::public_pool_broker_probe -- --ignored --nocapture
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked -p mesh-agent --lib room::directory::tests::live_public_directory_roundtrip -- --ignored --test-threads=1 --nocapture
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Verify the release installer and collect public assets
         if: success() && steps.release_gate.outputs.publish == 'true'
