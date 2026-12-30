@@ -3,6 +3,20 @@
 use serde::{Deserialize, Serialize};
 
 use crate::MAX_LINE_LEN;
+use std::net::Ipv4Addr;
+
+#[derive(Debug,Clone,PartialEq,Serialize,Deserialize)]
+pub struct VmBridgeOptions {
+    pub virtual_ip:Ipv4Addr,
+    pub target_ip:Ipv4Addr,
+    #[serde(default)] pub gateway_ip:Option<Ipv4Addr>,
+}
+#[derive(Debug,Clone,PartialEq,Serialize,Deserialize)]
+pub struct RoomNetworkOptions {
+    pub cidr:String,
+    pub host_ip:Ipv4Addr,
+    #[serde(default)] pub vm_bridge:Option<VmBridgeOptions>,
+}
 
 /// UI → Agent 命令（M1-1：好友/设备/直连/Controller 配置）。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -16,7 +30,9 @@ pub enum Command {
     JoinQuickSession { code: String },
     /// Room v2：房主创建多人房间，公共信令不承载业务数据。
     CreateRoom,
+    CreateRoomConfigured { network:RoomNetworkOptions },
     JoinRoom { code: String },
+    JoinRoomConfigured { code:String, local_ip:Ipv4Addr },
     GetRoomStatus,
     LeaveRoom,
     GetSignalServices,
@@ -281,7 +297,9 @@ mod tests {
             Command::CreateQuickSession,
             Command::JoinQuickSession { code: "000000".into() },
             Command::CreateRoom,
+            Command::CreateRoomConfigured { network:RoomNetworkOptions{cidr:"10.77.0.0/24".into(),host_ip:"10.77.0.9".parse().unwrap(),vm_bridge:Some(VmBridgeOptions{virtual_ip:"10.77.0.200".parse().unwrap(),target_ip:"192.168.56.100".parse().unwrap(),gateway_ip:None})} },
             Command::JoinRoom { code: "ML2-test".into() },
+            Command::JoinRoomConfigured { code:"ML2-test".into(),local_ip:"10.77.0.13".parse().unwrap() },
             Command::GetRoomStatus,
             Command::LeaveRoom,
             Command::GetSignalServices,

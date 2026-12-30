@@ -505,3 +505,19 @@ h2 {font-size:20px;font-weight:650;}
 .room-invite-notice{margin:14px 0 0;padding:13px 15px;border-radius:17px;background:#eef2d8;border:1px solid #d5dfbf;color:#50642e;font-size:13px;}
 .room-members{max-height:480px;overflow:auto;overscroll-behavior:contain;}
 @media(max-width:650px){.invite-actions{justify-content:flex-start;}}
+
+/* Configured virtual room + bridge alias controls */
+.room-settings {display:flex;flex-direction:column;gap:10px;min-width:0;margin:10px 0;}
+.room-settings label,.join-panel label {display:flex;flex-direction:column;gap:5px;font-weight:550;font-size:12px;line-height:1.45;}
+.room-settings .room-check {flex-direction:row;align-items:center;gap:8px;cursor:pointer;font-size:13px;}
+.room-check input {accent-color:#537229;width:17px;height:17px;flex:none;}
+.room-input {width:100%;min-width:0;border:1px solid #485d3233;background:#ffffffb8;border-radius:12px;color:#1f281a;padding:10px 11px;font-size:13px;font-family:Consolas,"Segoe UI",monospace;outline:none;}
+.room-input:focus {border-color:#809c41;box-shadow:0 0 0 3px #a6c75433;}
+.room-settings p {font-size:12px;line-height:1.5;}
+.room-code.short-code {font-size:clamp(25px,4vw,43px);font-weight:680;letter-spacing:.13em;line-height:1.3;text-align:center;min-height:64px;white-space:nowrap;overflow:hidden;}
+.room-directory-status {margin:-5px 0 10px;font-size:12px;line-height:1.4;}
+.room-network-row {display:flex;align-items:center;flex-wrap:wrap;gap:8px;padding:8px 0;border-bottom:1px solid #8691721f;font-size:13px;}
+.room-network-row>span {flex:1;min-width:90px;color:var(--text-2);}
+.room-network-row strong {font-variant-numeric:tabular-nums;overflow-wrap:anywhere;}
+.room-network-row button {flex:none;}
+.room-settings.hidden,.room-network-row.hidden {display:none!important;}

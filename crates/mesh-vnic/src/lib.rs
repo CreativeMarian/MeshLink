@@ -23,3 +23,5 @@ pub use packet::{
     PacketRejectReason,
 };
 pub use vnic::{MeshVnic, VnicConfig, VnicStats};
+
+pub use ip_config::local_ipv4_interfaces;

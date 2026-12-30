@@ -114,7 +114,9 @@ pub(crate) enum CommandKind {
     CreateQuickSession,
     JoinQuickSession { code: String },
     CreateRoom,
+    CreateRoomConfigured { network:mesh_ipc::proto::RoomNetworkOptions },
     JoinRoom { code: String },
+    JoinRoomConfigured { code:String, local_ip:Ipv4Addr },
     LeaveRoom,
     CancelSession,
     DisconnectPeer { peer: String },
@@ -587,13 +589,13 @@ impl AgentCore {
         let AgentCommand { id, kind, reply } = cmd;
         let ok = |data: serde_json::Value| Response { id, ok: true, data: Some(data), error: None };
         // 房间与旧双端会话共享同一虚拟网卡，串行化所有启动/退出入口。
-        let _start_guard = if matches!(&kind, CommandKind::CreateRoom | CommandKind::JoinRoom { .. } | CommandKind::LeaveRoom
+        let _start_guard = if matches!(&kind, CommandKind::CreateRoom | CommandKind::CreateRoomConfigured { .. } | CommandKind::JoinRoom { .. } | CommandKind::JoinRoomConfigured { .. } | CommandKind::LeaveRoom
                 | CommandKind::CreateQuickSession | CommandKind::JoinQuickSession { .. } | CommandKind::ConnectFriend { .. }
                 | CommandKind::AcceptConnectionRequest { .. } | CommandKind::CancelSession | CommandKind::Shutdown) {
             Some(self.room_gate.lock().await)
         } else { None };
         match kind {
-            room_cmd @ (CommandKind::CreateRoom | CommandKind::JoinRoom { .. }) => {
+            room_cmd @ (CommandKind::CreateRoom | CommandKind::CreateRoomConfigured { .. } | CommandKind::JoinRoom { .. } | CommandKind::JoinRoomConfigured { .. }) => {
                 // 房间 v2 不依赖 Controller READY。旧双端会话尚在创建/连接时不抢占网卡。
                 let legacy_session = self.session.lock().unwrap().is_some();
                 let legacy_state = self.snapshot().state;
@@ -611,6 +613,8 @@ impl AgentCore {
                 let overlay = self.new_overlay();
                 let result = match room_cmd {
                     CommandKind::CreateRoom => self.room.create(self.identity.clone(), overlay, self.cfg.adapter_name.clone(), stun, public, loopback),
+                    CommandKind::CreateRoomConfigured{network}=>self.room.create_configured(network,self.identity.clone(),overlay,self.cfg.adapter_name.clone(),stun,public,loopback),
+                    CommandKind::JoinRoomConfigured{code,local_ip}=>self.room.join_configured(&code,Some(local_ip),self.identity.clone(),overlay,self.cfg.adapter_name.clone(),stun,public,loopback),
                     CommandKind::JoinRoom { code } => self.room.join(&code, self.identity.clone(), overlay, self.cfg.adapter_name.clone(), stun, public, loopback),
                     _ => unreachable!(),
                 };
@@ -1437,6 +1441,8 @@ impl AgentHandle {
             Command::GetRoomStatus => Response { id, ok: true, data: Some(serde_json::to_value(self.core.room.status()).unwrap_or_default()), error: None },
             Command::GetSignalServices => Response { id, ok: true, data: Some(serde_json::json!({"services":self.core.room.pool.ranked()})), error: None },
             Command::CreateRoom => self.dispatch(id, CommandKind::CreateRoom),
+            Command::CreateRoomConfigured { network } => self.dispatch(id,CommandKind::CreateRoomConfigured{network}),
+            Command::JoinRoomConfigured {code,local_ip}=>self.dispatch(id,CommandKind::JoinRoomConfigured{code,local_ip}),
             Command::JoinRoom { code } => self.dispatch(id, CommandKind::JoinRoom { code }),
             Command::LeaveRoom => self.dispatch(id, CommandKind::LeaveRoom),
             Command::JoinQuickSession { code } => {
@@ -1557,6 +1563,7 @@ impl AgentHandle {
         };
         let mut room_status = core.room.status();
         room_status.code = None;
+        room_status.short_code = None;
         serde_json::json!({
             "state": snap.state,
             "state_user_facing": snap.user_facing,

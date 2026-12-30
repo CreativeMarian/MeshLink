@@ -289,6 +289,17 @@ pub fn local_ipv4_addresses() -> Result<Vec<(Ipv4Addr, u8, u64)>, VnicError> {
     Ok(out)
 }
 
+/// Enumerate IPv4 addresses with stable OS interface indexes for explicit room VM routing.
+pub fn local_ipv4_interfaces() -> Result<Vec<(Ipv4Addr,u8,u32)>,VnicError> {
+    let mut result=Vec::new();
+    for (ip,prefix,luid) in local_ipv4_addresses()? {
+        let mut index=0u32;
+        let rc=unsafe{ConvertInterfaceLuidToIndex(&NetLuid(luid),&mut index)};
+        if rc==0&&index!=0{result.push((ip,prefix,index));}
+    }
+    Ok(result)
+}
+
 fn mask(prefix: u8) -> u32 {
     let p = prefix.min(32) as u32;
     if p == 0 { 0 } else { u32::MAX << (32 - p) }

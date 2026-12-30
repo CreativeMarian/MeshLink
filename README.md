@@ -9,7 +9,7 @@ MeshLink 是一个面向个人和小团队使用的安全 P2P Mesh 网络工具�
 
 ## Room v2（v0.2.0）
 
-房主创建房间并分配虚拟 IP，最多 32 人通过邀请码/链接加入。公共 MQTT/STUN 仅供信令和地址发现；IPv6/IPv4 实际路径探测，选路、重连和房间内 IP 转发由用户设备完成。不同运营商 CGNAT 下直连并非必然成功。
+房主创建房间并分配虚拟 IP，最多 32 人通过邀请码/链接加入。开发分支新增 8 位数字房间码、自定义私有网段、客户端指定 IP、桥接虚拟机游戏服务器映射；详见下方使用文档（未发布至 v0.2.0）。公共 MQTT/STUN 仅供信令和地址发现；IPv6/IPv4 实际路径探测，选路、重连和房间内 IP 转发由用户设备完成。不同运营商 CGNAT 下直连并非必然成功。
 
 Windows x64 正式版本：[GitHub Releases](https://github.com/CreativeMarian/MeshLink/releases)。解压便携包后运行 `MeshLink.exe`，或者使用安装包，首次使用网卡可能需要管理员权限。
 

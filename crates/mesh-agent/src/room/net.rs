@@ -11,6 +11,7 @@ pub struct UdpPair {
     v6: Option<UdpSocket>,
     hosts: Vec<SocketAddr>,
     loopback:bool,
+    room_network:Option<(Ipv4Addr,u8)>,
     #[cfg(test)] faults:Option<std::sync::Arc<std::sync::atomic::AtomicU8>>,
     servers: Vec<SocketAddrV4>,
     pending: HashMap<[u8;12],SocketAddrV4>,
@@ -34,7 +35,7 @@ impl UdpPair {
             }
         }
         servers.truncate(4);
-        let mut this=Self{v4,v6,hosts:vec![],loopback,#[cfg(test)] faults:None,servers,pending:HashMap::new(),pending_since:Instant::now(),mapped:HashMap::new()};
+        let mut this=Self{v4,v6,hosts:vec![],loopback,room_network:None,#[cfg(test)] faults:None,servers,pending:HashMap::new(),pending_since:Instant::now(),mapped:HashMap::new()};
         this.refresh_interfaces();this.refresh_stun();
         // 初次 gathering 在房间工作线程运行，不阻塞 GUI。
         let deadline=Instant::now()+Duration::from_millis(1200);
@@ -51,6 +52,10 @@ impl UdpPair {
         let f=self.faults.as_ref().map(|x|x.load(std::sync::atomic::Ordering::Acquire)).unwrap_or(0);
         (f & (if v6{2}else{1}))!=0
     }
+    pub fn exclude_room_network(&mut self,subnet:Ipv4Addr,prefix:u8){
+        self.room_network=Some((subnet,prefix));
+        self.refresh_interfaces();
+    }
     pub fn refresh_interfaces(&mut self){
         let p4=self.v4.as_ref().and_then(|s|s.local_addr().ok()).map(|a|a.port());
         let p6=self.v6.as_ref().and_then(|s|s.local_addr().ok()).map(|a|a.port());
@@ -63,7 +68,7 @@ impl UdpPair {
                 let name=name.to_lowercase();
                 if name.contains("meshlink")||name.contains("wintun")||name.contains("loopback")||ip.is_loopback(){continue;}
                 // Do not feed the room's own overlay subnet back into its UDP transport.
-                if matches!(ip,IpAddr::V4(v) if v.octets()[..2]==[10,89]){continue;}
+                if matches!(ip,IpAddr::V4(v) if v.octets()[..2]==[10,89]||self.room_network.is_some_and(|(net,prefix)|super::wire::same_net(v,net,prefix))){continue;}
                 if let Some(port)=if ip.is_ipv6(){p6}else{p4}{
                     let a=SocketAddr::new(ip,port);
                     if valid_endpoint(&a)&&!hosts.contains(&a){hosts.push(a);}

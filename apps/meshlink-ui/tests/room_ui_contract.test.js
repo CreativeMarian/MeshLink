@@ -23,15 +23,15 @@ const elements = Object.create(null), get = id=>elements[id] ||= el(id);
 const calls = [];
 let holdStatus=false,finishStatus=null;
 let room = {active:false,state:"IDLE",max_members:32,signal_pool:[{address:"slow.example:8883",rtt_ms:60},{address:"fast.example:8883",rtt_ms:18}]};
-const host = {active:true,state:"CONNECTED",role:"host",code:"ML2-example",local_ip:"10.89.3.1",max_members:32,
+const host = {active:true,state:"CONNECTED",role:"host",code:"ML2-example",short_code:"00123456",local_ip:"10.89.3.1",max_members:32,
   ipv6_available:true,path:"房主直连",members:[{id:"h",ip:"10.89.3.1",path:"房主"},{id:"g",ip:"10.89.3.2",path:"IPv6"}],
   signal_pool:room.signal_pool,signals:["fast.example:8883"]};
 const sandbox={console,setTimeout:()=>1,clearTimeout(){},setInterval:()=>1,clearInterval(){},navigator:{clipboard:undefined},confirm:()=>true,
   window:{__MESHLINK_TEST__:{},__TAURI__:{core:{invoke:async(name,args)=>{
     if(name==="ipc_request"){calls.push([args.cmd,args.payload]);switch(args.cmd){
       case "GetRoomStatus":if(holdStatus){holdStatus=false;const snapshot=room;return new Promise(resolve=>{finishStatus=()=>resolve({ok:true,data:snapshot});});}return {ok:true,data:room};
-      case "CreateRoom":room=host;return {ok:true,data:room};
-      case "JoinRoom":room={...host,role:"client",code:null,local_ip:"10.89.3.2"};return {ok:true,data:room};
+      case "CreateRoomConfigured": case "CreateRoom":room=host;return {ok:true,data:room};
+      case "JoinRoomConfigured": case "JoinRoom":room={...host,role:"client",code:null,local_ip:"10.89.3.2"};return {ok:true,data:room};
       case "LeaveRoom":room={active:false,state:"IDLE"};return {ok:true,data:room};
     }}
     return {ok:true,data:[]};
@@ -44,7 +44,7 @@ sandbox.window.document=sandbox.document;sandbox.globalThis=sandbox;vm.createCon
   assert.equal(get("room-idle-service-list").children[0].children[0].textContent,"fast.example:8883");
   await sandbox.startRoom("host");
   assert(calls.some(([cmd])=>cmd==="CreateRoom"));
-  assert.equal(get("room-code").value,"ML2-example");
+  assert.equal(get("room-code").value,"00123456");
   assert.equal(get("room-member-count").textContent,"2");
   assert.equal(get("room-signal-count").textContent,"1");
   assert.equal(get("room-role").textContent,"房主 · 服务端");
@@ -77,6 +77,20 @@ sandbox.window.document=sandbox.document;sandbox.globalThis=sandbox;vm.createCon
   assert.equal(sandbox.roomLinkCode("meshlink://room/ML2-bad?x"),null);
   await sandbox.startRoom("join");
   assert(calls.some(([cmd,p])=>cmd==="JoinRoom"&&p.code==="ML2-another"));
+  await sandbox.leaveRoom();
+  get("room-custom-toggle").checked=true;
+  get("room-cidr").value="10.77.0.0/24";
+  get("room-host-ip").value="10.77.0.1";
+  get("room-vm-toggle").checked=true;
+  get("room-vm-alias-input").value="10.77.0.10";
+  get("room-vm-target").value="192.168.1.50";
+  await sandbox.startRoom("host");
+  assert(calls.some(([c,p])=>c==="CreateRoomConfigured"&&p.network.vm_bridge.virtual_ip==="10.77.0.10"));
+  await sandbox.leaveRoom();
+  get("room-join-code").value="00123456";
+  get("room-preferred-ip").value="10.77.0.20";
+  await sandbox.startRoom("join");
+  assert(calls.some(([c,p])=>c==="JoinRoomConfigured"&&p.code==="00123456"&&p.local_ip==="10.77.0.20"));
   room={...room,active:false,state:"FAILED",error:"直连超时"};
   await sandbox.refreshRoom();
   assert.equal(get("room-error").textContent,"直连超时");

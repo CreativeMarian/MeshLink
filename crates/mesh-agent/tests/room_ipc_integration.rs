@@ -33,14 +33,14 @@ fn three_agents_room_via_gui_ipc_works_without_controller(){
     let (a,sa)=spawn_service(config(0),&names[0]).unwrap();let (b,sb)=spawn_service(config(1),&names[1]).unwrap();let (c,sc)=spawn_service(config(2),&names[2]).unwrap();
     let mut uis:Vec<_>=names.iter().map(|n|PipeClient::connect(n,Duration::from_secs(8)).unwrap()).collect();
     let id=AtomicU64::new(1);
-    ok(&mut uis[0],&id,"CreateRoom",None);
-    let mut code=String::new();
-    until(||{let v=ok(&mut uis[0],&id,"GetRoomStatus",None);if let Some(value)=v["code"].as_str(){code=value.to_owned();true}else{false}});
-    assert!(code.starts_with("ML2-"));
+    ok(&mut uis[0],&id,"CreateRoomConfigured",Some(json!({"network":{"cidr":"10.77.8.0/23","host_ip":"10.77.8.9"}})));
+    let mut code=String::new();let mut short=String::new();
+    until(||{let v=ok(&mut uis[0],&id,"GetRoomStatus",None);if let (Some(value),Some(s))=(v["code"].as_str(),v["short_code"].as_str()){code=value.to_owned();short=s.to_owned();true}else{false}});
+    assert!(code.starts_with("ML2-"));assert_eq!(short.len(),8);assert!(short.bytes().all(|b|b.is_ascii_digit()));
     let diag=ok(&mut uis[0],&id,"GetDiagnostics",None);
-    assert!(diag["room"]["code"].is_null(),"diagnostics must not expose invite");
+    assert!(diag["room"]["code"].is_null()&&diag["room"]["short_code"].is_null(),"diagnostics must not expose invite");
     ok(&mut uis[1],&id,"JoinRoom",Some(json!({"code":format!("meshlink://room/{code}")})));
-    ok(&mut uis[2],&id,"JoinRoom",Some(json!({"code":code})));
+    ok(&mut uis[2],&id,"JoinRoomConfigured",Some(json!({"code":short,"local_ip":"10.77.9.201"})));
     until(||uis.iter_mut().all(|ui|{
         let v=ok(ui,&id,"GetRoomStatus",None);v["state"]=="CONNECTED"&&v["members"].as_array().is_some_and(|x|x.len()==3)
     }));
@@ -49,6 +49,7 @@ fn three_agents_room_via_gui_ipc_works_without_controller(){
     assert_eq!(old.error.unwrap().code,"AGENT_BUSY");
     let ip1:Ipv4Addr=ok(&mut uis[1],&id,"GetRoomStatus",None)["local_ip"].as_str().unwrap().parse().unwrap();
     let ip2:Ipv4Addr=ok(&mut uis[2],&id,"GetRoomStatus",None)["local_ip"].as_str().unwrap().parse().unwrap();
+    assert_eq!(ip2,"10.77.9.201".parse::<Ipv4Addr>().unwrap());
     let packet=mesh_agent::icmp::echo_request(ip1,ip2);
     b.mock_overlay().unwrap().inject_outgoing(packet.clone());let overlay=c.mock_overlay().unwrap();
     until(||overlay.take_injected().contains(&packet));

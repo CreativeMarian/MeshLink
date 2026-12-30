@@ -60,6 +60,16 @@ impl SignalPool {
         }
         selected
     }
+    /// Directory subscriptions must overlap even if two users rank brokers differently.
+    pub fn directory_brokers(&self)->Vec<String>{
+        if !self.enabled{return vec![];}
+        let mut out:Vec<String>=self.ranked().into_iter().map(|r|r.address).collect();
+        let fallback=if std::env::var_os("MESHLINK_SIGNAL_BROKERS").is_none(){seeds()}else{vec![]};
+        for a in self.known.lock().unwrap().iter().cloned().chain(fallback){
+            if !out.contains(&a){out.push(a);}
+        }
+        out.truncate(MAX_SERVICES+SEEDS.len());out
+    }
     pub fn refresh(&self) {
         if !self.enabled { return; }
         let _guard = self.refresh_lock.lock().unwrap();
@@ -262,12 +272,19 @@ pub struct SignalBus {
     stop:Arc<AtomicBool>,
     online:Arc<Mutex<HashSet<String>>>,
     topic:String,
+    directory:bool,
 }
 impl SignalBus {
     pub fn start(brokers:&[String],topic:String,stop:Arc<AtomicBool>)->Self{
+        Self::start_inner(brokers,topic,stop,false)
+    }
+    pub fn directory(brokers:&[String],topic:String,stop:Arc<AtomicBool>)->Self{
+        Self::start_inner(brokers,topic,stop,true)
+    }
+    fn start_inner(brokers:&[String],topic:String,stop:Arc<AtomicBool>,directory:bool)->Self{
         let (incoming,rx)=mpsc::sync_channel(128);
-        let anchors=broker_targets(brokers,&[]);
-        let mut bus=Self{anchors,workers:HashMap::new(),incoming,rx,stop,online:Arc::new(Mutex::new(HashSet::new())),topic};
+        let anchors=if directory{directory_targets(brokers,&[])}else{broker_targets(brokers,&[])};
+        let mut bus=Self{anchors,workers:HashMap::new(),incoming,rx,stop,online:Arc::new(Mutex::new(HashSet::new())),topic,directory};
         bus.reconcile(&[]);
         bus
     }
@@ -275,7 +292,7 @@ impl SignalBus {
     /// connect up to three additional currently selected brokers and retire obsolete non-anchors.
     /// Both peers use their independently refreshed catalog as a common discovery fallback.
     pub fn reconcile(&mut self,preferred:&[String]){
-        let desired=broker_targets(&self.anchors,preferred);
+        let desired=if self.directory{directory_targets(&self.anchors,preferred)}else{broker_targets(&self.anchors,preferred)};
         self.workers.retain(|address,worker|{
             let keep=desired.contains(address)&&!worker.thread.is_finished();
             if !keep{worker.stop.store(true,Ordering::Release);}
@@ -318,6 +335,13 @@ impl Drop for SignalBus{
     fn drop(&mut self){
         for w in self.workers.values(){w.stop.store(true,Ordering::Release);}
     }
+}
+fn directory_targets(anchors:&[String],preferred:&[String])->Vec<String>{
+    let mut result=Vec::new();
+    for a in anchors.iter().chain(preferred){
+        if valid_broker(a)&&!result.contains(a){result.push(a.clone());}
+    }
+    result.truncate(2*(MAX_SERVICES+SEEDS.len()));result
 }
 fn broker_targets(anchors:&[String],preferred:&[String])->Vec<String>{
     let mut result=Vec::new();

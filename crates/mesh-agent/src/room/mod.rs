@@ -2,6 +2,8 @@
 //! 信令辅助双方发现和打洞；虚拟网卡业务包只经各自 Noise UDP 通道，房主负责房间内转发。
 pub mod signal;
 mod net;
+mod bridge;
+mod directory;
 mod paths;
 mod wire;
 
@@ -27,6 +29,8 @@ pub struct RoomStatus {
     pub role:String,
     pub room_id:String,
     pub code:Option<String>,
+    pub short_code:Option<String>,
+    pub directory_signals:Vec<String>,
     pub local_ip:Option<Ipv4Addr>,
     pub members:Vec<Member>,
     pub signals:Vec<String>,
@@ -37,9 +41,13 @@ pub struct RoomStatus {
     pub rtt_ms:Option<f64>,
     pub path_switches:u32,
     pub max_members:usize,
+    pub network_cidr:Option<String>,
+    pub host_ip:Option<Ipv4Addr>,
+    pub vm_alias:Option<Ipv4Addr>,
+    pub vm_bridge:Option<bridge::BridgeStatus>,
 }
 impl Default for RoomStatus {
-    fn default()->Self{Self{active:false,state:"IDLE".into(),role:String::new(),room_id:String::new(),code:None,local_ip:None,members:vec![],signals:vec![],signal_pool:vec![],ipv6_available:false,path:String::new(),error:None,rtt_ms:None,path_switches:0,max_members:MAX_MEMBERS}}
+    fn default()->Self{Self{active:false,state:"IDLE".into(),role:String::new(),room_id:String::new(),code:None,short_code:None,directory_signals:vec![],local_ip:None,members:vec![],signals:vec![],signal_pool:vec![],ipv6_available:false,path:String::new(),error:None,rtt_ms:None,path_switches:0,max_members:MAX_MEMBERS,network_cidr:None,host_ip:None,vm_alias:None,vm_bridge:None}}
 }
 struct RunningRoom {
     stop:Arc<AtomicBool>,
@@ -57,36 +65,57 @@ impl RoomService {
         v.signal_pool=self.pool.ranked();v
     }
     pub fn create(&self,identity:Arc<StaticIdentity>,overlay:Overlay,adapter:String,stun:Vec<SocketAddrV4>,public:bool,loopback:bool)->Result<RoomStatus,String>{
-        self.launch(None,identity,overlay,adapter,stun,public,loopback)
+        self.launch(None,None,None,None,None,identity,overlay,adapter,stun,public,loopback)
+    }
+    pub fn create_configured(&self,options:mesh_ipc::proto::RoomNetworkOptions,identity:Arc<StaticIdentity>,overlay:Overlay,adapter:String,stun:Vec<SocketAddrV4>,public:bool,loopback:bool)->Result<RoomStatus,String>{
+        let config=options.vm_bridge;
+        let network=wire::RoomNetwork::from_cidr(&options.cidr,options.host_ip,config.as_ref().map(|b|b.virtual_ip))?;
+        if let Some(b)=&config{bridge::validate(&network,b)?;}
+        self.launch(None,None,Some(network),config,None,identity,overlay,adapter,stun,public,loopback)
     }
     pub fn join(&self,code:&str,identity:Arc<StaticIdentity>,overlay:Overlay,adapter:String,stun:Vec<SocketAddrV4>,public:bool,loopback:bool)->Result<RoomStatus,String>{
-        let invite=Invite::parse(code)?;
-        if invite.host_id==identity.device_id(){return Err("不能加入自己创建的房间".into());}
-        self.launch(Some(invite),identity,overlay,adapter,stun,public,loopback)
+        self.join_configured(code,None,identity,overlay,adapter,stun,public,loopback)
     }
-    fn launch(&self,invite:Option<Invite>,identity:Arc<StaticIdentity>,overlay:Overlay,adapter:String,stun:Vec<SocketAddrV4>,public:bool,loopback:bool)->Result<RoomStatus,String>{
+    pub fn join_configured(&self,code:&str,preferred:Option<Ipv4Addr>,identity:Arc<StaticIdentity>,overlay:Overlay,adapter:String,stun:Vec<SocketAddrV4>,public:bool,loopback:bool)->Result<RoomStatus,String>{
+        let code=code.trim().strip_prefix("meshlink://room/").unwrap_or(code.trim());
+        if directory::valid(code){
+            return self.launch(None,Some(code.into()),None,None,preferred,identity,overlay,adapter,stun,public,loopback);
+        }
+        let invite=Invite::parse(code)?;
+        validate_guest(&invite,&identity,preferred)?;
+        self.launch(Some(invite),None,None,None,preferred,identity,overlay,adapter,stun,public,loopback)
+    }
+    fn launch(&self,invite:Option<Invite>,lookup_code:Option<String>,custom:Option<wire::RoomNetwork>,vm_config:Option<mesh_ipc::proto::VmBridgeOptions>,preferred:Option<Ipv4Addr>,identity:Arc<StaticIdentity>,overlay:Overlay,adapter:String,stun:Vec<SocketAddrV4>,public:bool,loopback:bool)->Result<RoomStatus,String>{
         let mut running=self.active.lock().unwrap();
         if running.as_ref().is_some_and(|r|!r.thread.is_finished()){return Err("已有活动房间，请先退出".into());}
         if let Some(old)=running.take(){let _=old.thread.join();}
         let stop=Arc::new(AtomicBool::new(false));
-        let view=Arc::new(Mutex::new(RoomStatus{active:true,state:"STARTING".into(),role:(if invite.is_some(){"client"}else{"host"}).into(),..Default::default()}));
+        let view=Arc::new(Mutex::new(RoomStatus{active:true,state:"STARTING".into(),role:(if invite.is_some()||lookup_code.is_some(){"client"}else{"host"}).into(),short_code:lookup_code.clone(),..Default::default()}));
         let (s,v,pool)=(stop.clone(),view.clone(),self.pool.clone());
         #[cfg(test)] let faults=self.faults.clone();
         let thread=std::thread::Builder::new().name("meshlink-room".into()).spawn(move||{
             let result=(||->Result<(),String>{
+                let invite=if let Some(code)=lookup_code{
+                    v.lock().unwrap().state="RESOLVING".into();
+                    match directory::lookup(&code,&pool,&s){
+                        Ok(i)=>{validate_guest(&i,&identity,preferred)?;Some(i)}
+                        Err(_) if s.load(Ordering::Acquire)=>return Ok(()),
+                        Err(e)=>return Err(e),
+                    }
+                }else{invite};
                 let net=UdpPair::bind(stun,public,loopback).map_err(|e|e.to_string())?;
                 #[cfg(test)] let net={let mut n=net;n.set_faults(faults);n};
                 if s.load(Ordering::Acquire){return Ok(());}
                 if let Some(invite)=invite {
-                    run_guest(net,invite,identity,&overlay,&adapter,&s,&v,&pool)
+                    run_guest(net,invite,preferred,identity,&overlay,&adapter,&s,&v,&pool)
                 }else{
-                    let invite=Invite{secret:wire::random()?,host_id:identity.device_id().into(),host_key:*identity.public(),brokers:pool.room_brokers(),candidates:net.candidates()};
-                    run_host(net,invite,identity,&overlay,&adapter,&s,&v,&pool)
+                    let invite=Invite{secret:wire::random()?,host_id:identity.device_id().into(),host_key:*identity.public(),brokers:pool.room_brokers(),candidates:net.candidates(),custom};
+                    run_host(net,invite,vm_config,loopback,identity,&overlay,&adapter,&s,&v,&pool)
                 }
             })();
             s.store(true,Ordering::Release);
             let _=overlay.lock().unwrap().teardown();
-            let mut status=v.lock().unwrap();status.active=false;
+            let mut status=v.lock().unwrap();status.active=false;status.short_code=None;status.directory_signals.clear();
             match result{
                 Ok(())=>{status.state="CLOSED".into();status.code=None;}
                 Err(e)=>{status.state="FAILED".into();status.error=Some(e);status.code=None;}
@@ -104,9 +133,16 @@ impl RoomService {
 }
 impl Drop for RoomService{fn drop(&mut self){self.leave();}}
 
+fn validate_guest(invite:&Invite,identity:&StaticIdentity,preferred:Option<Ipv4Addr>)->Result<(),String>{
+    if invite.host_id==identity.device_id(){return Err("不能加入自己创建的房间".into());}
+    if preferred.is_some_and(|ip|!invite.member_ip(ip)||ip==invite.host_ip()){
+        return Err(format!("自定义客户端 IP 必须位于 {} 且不能占用房主或游戏服务器地址",invite.network().cidr()));
+    }
+    Ok(())
+}
 fn path(addr:SocketAddr)->String {(if addr.is_ipv6(){"IPv6"}else{"IPv4"}).into()}
-fn bring_up(overlay:&Overlay,adapter:&str,local:Ipv4Addr,subnet:Ipv4Addr)->Result<(),String>{
-    overlay.lock().unwrap().bring_up_room(OverlayConfig{adapter_name:adapter.into(),tunnel_type:"MeshLink".into(),local_ip:local,subnet,prefix:24}).map_err(|e|e.to_string())
+fn bring_up(overlay:&Overlay,adapter:&str,local:Ipv4Addr,network:wire::RoomNetwork)->Result<(),String>{
+    overlay.lock().unwrap().bring_up_room(OverlayConfig{adapter_name:adapter.into(),tunnel_type:"MeshLink".into(),local_ip:local,subnet:network.subnet,prefix:network.prefix}).map_err(|e|e.to_string())
 }
 fn route(overlay:&Overlay,ip:Ipv4Addr)->Result<(),String>{overlay.lock().unwrap().add_peer_route(ip).map_err(|e|e.to_string())}
 fn inject(overlay:&Overlay,bytes:&[u8]){let _=overlay.lock().unwrap().send_packet(bytes);}
@@ -150,18 +186,25 @@ fn members(host_id:&str,host_ip:Ipv4Addr,peers:&HashMap<String,HostPeer>)->Vec<M
     out.sort_by_key(|m|m.ip);out
 }
 fn host_signal(net:&UdpPair,bus:&SignalBus,invite:&Invite,peers:&mut HashMap<String,HostPeer>,message:Signal,from:Option<SocketAddr>){
-    let Signal::Join{guest,request,key,candidates}=message else{return;};
+    let Signal::Join{guest,request,key,candidates,preferred_ip}=message else{return;};
     if guest==invite.host_id||!wire::valid_id(&guest)||!wire::valid_id(&request)||candidates.len()>wire::MAX_CANDIDATES{return;}
     if !peers.contains_key(&guest){
-        let subnet=invite.subnet();
-        let free=(2..=MAX_MEMBERS as u8).map(|slot|wire::address(subnet,slot)).find(|ip|!peers.values().any(|p|p.ip==*ip));
-        let Some(ip)=free else {
+        if peers.len()+1>=invite.capacity(){
             signal(net,bus,invite,&Signal::Full{guest,request},&wire::endpoints(candidates));return;
+        }
+        let Some(ip)=invite.choose_ip(preferred_ip,|ip|peers.values().any(|p|p.ip==ip))else{
+            if preferred_ip.is_some(){
+                signal(net,bus,invite,&Signal::Reject{guest,request,reason:"指定的虚拟 IP 不可用或已被其他成员占用".into()},&wire::endpoints(candidates));
+            }else{
+                signal(net,bus,invite,&Signal::Full{guest,request},&wire::endpoints(candidates));
+            }
+            return;
         };
         peers.insert(guest.clone(),HostPeer{key,request:request.clone(),ip,candidates:vec![],channel:None,paths:DirectPaths::default(),connected:false,seen:Instant::now(),last_offer:None});
     }
     let p=peers.get_mut(&guest).unwrap();
     if p.key!=key{return;}
+    if preferred_ip.is_some_and(|ip|ip!=p.ip){signal(net,bus,invite,&Signal::Reject{guest,request,reason:"已有此设备的 IP 保留记录，请退出旧连接或使用原 IP".into()},&wire::endpoints(candidates));return;}
     if p.request!=request {
         if p.seen.elapsed()<RECONNECT_AFTER{return;}
         p.request=request.clone();
@@ -178,19 +221,41 @@ fn host_send_members(net:&UdpPair,host_id:&str,host_ip:Ipv4Addr,peers:&mut HashM
         for p in peers.values_mut().filter(|p|p.connected){p.send(net,MEMBERS,&bytes);}
     }
 }
-fn host_forward(net:&UdpPair,overlay:&Overlay,subnet:Ipv4Addr,host_ip:Ipv4Addr,peers:&mut HashMap<String,HostPeer>,source:Option<&str>,bytes:&[u8]){
+fn host_forward(net:&UdpPair,overlay:&Overlay,invite:&Invite,vm:Option<&bridge::BridgeRuntime>,peers:&mut HashMap<String,HostPeer>,source:Option<&str>,bytes:&[u8]){
     let Some((src,dst))=wire::ipv4(bytes) else{return;};
-    let source_ip=if let Some(id)=source{match peers.get(id){Some(p) if p.connected=>p.ip,_=>return}}else{host_ip};
-    if src!=source_ip{return;}
+    let host_ip=invite.host_ip();
+    if let Some(id)=source{
+        if !peers.get(id).is_some_and(|p|p.connected&&p.ip==src){return;}
+        if let Some(vm)=vm{
+            if dst==vm.info.virtual_ip{
+                // Only this reserved virtual server address is forwarded to the VM
+                // network. The VM keeps the original client IP and replies via
+                // its explicit return route. All other physical LAN IPs are excluded.
+                if let Some(p)=bridge::translate(bytes,false,vm.info.virtual_ip,vm.info.target_ip){inject(overlay,&p);}
+                return;
+            }
+        }
+    }else if src!=host_ip{
+        // Windows delivers traffic routed back from the single selected VM
+        // through Wintun. Present its stable room address to the client.
+        if let Some(vm)=vm{
+            if src==vm.info.target_ip{
+                if let Some((_,p))=peers.iter_mut().find(|(_,p)|p.connected&&p.ip==dst){
+                    if let Some(data)=bridge::translate(bytes,true,vm.info.target_ip,vm.info.virtual_ip){p.send(net,DATA,&data);}
+                }
+            }
+        }
+        return;
+    }
     if dst==host_ip {if source.is_some(){inject(overlay,bytes);}return;}
-    if wire::group(subnet,dst){
+    if invite.group(dst){
         if source.is_some(){inject(overlay,bytes);}
         for (id,p) in peers.iter_mut(){if p.connected&&source!=Some(id.as_str()){p.send(net,DATA,bytes);}}
-    }else if wire::inside(subnet,dst){
+    }else if invite.member_ip(dst){
         if let Some((_,p))=peers.iter_mut().find(|(id,p)|p.connected&&p.ip==dst&&source!=Some(id.as_str())){p.send(net,DATA,bytes);}
     }
 }
-fn host_packet(net:&UdpPair,overlay:&Overlay,invite:&Invite,identity:&StaticIdentity,peers:&mut HashMap<String,HostPeer>,from:SocketAddr,bytes:&[u8]){
+fn host_packet(net:&UdpPair,overlay:&Overlay,invite:&Invite,vm:Option<&bridge::BridgeRuntime>,identity:&StaticIdentity,peers:&mut HashMap<String,HostPeer>,from:SocketAddr,bytes:&[u8]){
     let Ok(f)=crypto::decode_frame(bytes) else{return;};
     let room=invite.room_id();
     if f.is_handshake(){
@@ -221,12 +286,12 @@ fn host_packet(net:&UdpPair,overlay:&Overlay,invite:&Invite,identity:&StaticIden
     };
     let Some((&kind,data))=payload.split_first() else{return;};
     let net_addr=invite.subnet();
-    let host_ip=wire::address(net_addr,1);
+    let host_ip=invite.host_ip();
     match kind{
         READY=>{
             let p=peers.get(&id).unwrap();
             if data==[0]{
-                let welcome=Welcome{guest:p.ip,host:host_ip,subnet:net_addr,members:members(&invite.host_id,host_ip,peers)};
+                let welcome=Welcome{guest:p.ip,host:host_ip,subnet:net_addr,prefix:invite.network().prefix,members:members(&invite.host_id,host_ip,peers)};
                 if let Ok(data)=serde_json::to_vec(&welcome){if let Some(c)=peers.get_mut(&id).unwrap().channel.as_mut(){send_noise(net,c,from,WELCOME,&data);}}
             }else if data==[1] {
                 let ip=p.ip;
@@ -241,22 +306,31 @@ fn host_packet(net:&UdpPair,overlay:&Overlay,invite:&Invite,identity:&StaticIden
         PATH_PROBE=>{if data.len()==8{if let Some(c)=peers.get_mut(&id).unwrap().channel.as_mut(){send_noise(net,c,from,PATH_ACK,data);}}},
         PATH_ACK=>{let p=peers.get_mut(&id).unwrap();p.paths.ack(from,data,Instant::now());p.paths.choose(Instant::now());},
         KEEPALIVE=>{},
-        DATA=>host_forward(net,overlay,net_addr,host_ip,peers,Some(&id),data),
+        DATA=>host_forward(net,overlay,invite,vm,peers,Some(&id),data),
         LEAVE=>{peers.remove(&id);host_send_members(net,&invite.host_id,host_ip,peers);}
         _=>{},
     }
 }
-fn run_host(mut net:UdpPair,invite:Invite,identity:Arc<StaticIdentity>,overlay:&Overlay,adapter:&str,stop:&Arc<AtomicBool>,view:&Arc<Mutex<RoomStatus>>,pool:&SignalPool)->Result<(),String>{
-    let subnet=invite.subnet();let host_ip=wire::address(subnet,1);
-    bring_up(overlay,adapter,host_ip,subnet)?;
+fn run_host(mut net:UdpPair,invite:Invite,vm_config:Option<mesh_ipc::proto::VmBridgeOptions>,mock:bool,identity:Arc<StaticIdentity>,overlay:&Overlay,adapter:&str,stop:&Arc<AtomicBool>,view:&Arc<Mutex<RoomStatus>>,pool:&SignalPool)->Result<(),String>{
+    let network=invite.network();let host_ip=network.host;
+    bring_up(overlay,adapter,host_ip,network)?;
+    net.exclude_room_network(network.subnet,network.prefix);
+    // Acquire forwarding lease before offering a working invitation. Drop restores
+    // interface settings before the room worker tears down Wintun.
+    let vm=match vm_config {Some(config)=>Some(bridge::BridgeRuntime::activate(network,config,mock)?),None=>None};
     let mut bus=SignalBus::start(&invite.brokers,invite.topic(),stop.clone());
+    let short_code=directory::new_code()?;
+    let mut directory=directory::Host::new(short_code.clone(),pool,stop.clone());
+    let mut current=invite.clone();
     {
         let mut v=view.lock().unwrap();
-        v.room_id=invite.room_id();v.code=Some(invite.code()?);v.local_ip=Some(host_ip);v.state="WAITING".into();v.ipv6_available=net.has_v6();
+        v.room_id=invite.room_id();v.code=Some(invite.code()?);v.short_code=Some(short_code);v.local_ip=Some(host_ip);v.state="WAITING".into();v.ipv6_available=net.has_v6();
+        v.network_cidr=Some(network.cidr());v.host_ip=Some(host_ip);v.max_members=invite.capacity();v.vm_alias=network.vm_alias;v.vm_bridge=vm.as_ref().map(|b|b.info.clone());
     }
     let mut peers=HashMap::<String,HostPeer>::new();
     let mut tick=Instant::now();let mut stun=Instant::now();let mut status=Instant::now();let mut broker_tick=Instant::now();
     while !stop.load(Ordering::Acquire){
+        directory.poll(&current,pool);
         for _ in 0..64{
             let Ok(bl)=bus.rx.try_recv()else{break;};
             if let Some(s)=invite.open(&bl){host_signal(&net,&bus,&invite,&mut peers,s,None);}
@@ -264,9 +338,9 @@ fn run_host(mut net:UdpPair,invite:Invite,identity:Arc<StaticIdentity>,overlay:&
         for (from,bytes) in net.receive(64){
             if net.handle_stun(from,&bytes){continue;}
             if let Some(s)=invite.open(&bytes){host_signal(&net,&bus,&invite,&mut peers,s,Some(from));}
-            else {host_packet(&net,overlay,&invite,&identity,&mut peers,from,&bytes);}
+            else {host_packet(&net,overlay,&invite,vm.as_ref(),&identity,&mut peers,from,&bytes);}
         }
-        for _ in 0..64{let Some(data)=outgoing(overlay)else{break;};host_forward(&net,overlay,subnet,host_ip,&mut peers,None,&data);}
+        for _ in 0..64{let Some(data)=outgoing(overlay)else{break;};host_forward(&net,overlay,&invite,vm.as_ref(),&mut peers,None,&data);}
         net.expire_stun();
         if stun.elapsed()>=Duration::from_secs(12){net.refresh_interfaces();net.refresh_stun();stun=Instant::now();}
         if tick.elapsed()>=Duration::from_secs(2){
@@ -279,7 +353,7 @@ fn run_host(mut net:UdpPair,invite:Invite,identity:Arc<StaticIdentity>,overlay:&
         }
         if broker_tick.elapsed()>=Duration::from_secs(10){
             let preferred=pool.room_brokers();bus.reconcile(&preferred);
-            let mut current=invite.clone();current.candidates=net.candidates();
+            current.candidates=net.candidates();
             if !preferred.is_empty(){current.brokers=preferred;}
             // Existing copies remain valid: the secret/room ID/IPv4 network do not change.
             if let Ok(code)=current.code(){view.lock().unwrap().code=Some(code);}
@@ -287,7 +361,7 @@ fn run_host(mut net:UdpPair,invite:Invite,identity:Arc<StaticIdentity>,overlay:&
         }
         if status.elapsed()>=Duration::from_millis(200){
             let mut v=view.lock().unwrap();v.members=members(&invite.host_id,host_ip,&peers);
-            v.state=(if v.members.len()>1{"CONNECTED"}else{"WAITING"}).into();v.path="房主直连".into();v.signals=bus.online();v.ipv6_available=net.has_v6();
+            v.state=(if v.members.len()>1{"CONNECTED"}else{"WAITING"}).into();v.path="房主直连".into();v.signals=bus.online();v.directory_signals=directory.online();v.ipv6_available=net.has_v6();
             v.path_switches=peers.values().map(|p|p.paths.switches()).fold(0u32,u32::saturating_add);status=Instant::now();
         }
         std::thread::sleep(Duration::from_millis(2));
@@ -297,7 +371,7 @@ fn run_host(mut net:UdpPair,invite:Invite,identity:Arc<StaticIdentity>,overlay:&
 }
 
 struct Guest {
-    candidates:Vec<SocketAddr>,request:String,handshake:Option<InitiatorHandshake>,
+    candidates:Vec<SocketAddr>,request:String,preferred:Option<Ipv4Addr>,handshake:Option<InitiatorHandshake>,
     channel:Option<NoiseChannel>,paths:DirectPaths,local:Option<Ipv4Addr>,members:Vec<Member>,
     ready:bool,seen:Instant,
 }
@@ -318,6 +392,9 @@ impl Guest {
             }
             Signal::Full{guest,request} if guest==identity.device_id()&&request==self.request&&self.channel.is_none()=>{
                 return Err("房间已满".into());
+            }
+            Signal::Reject{guest,request,reason} if guest==identity.device_id()&&request==self.request&&self.channel.is_none()=>{
+                return Err(reason);
             }
             _=>{}
         }
@@ -344,14 +421,20 @@ fn guest_packet(net:&UdpPair,overlay:&Overlay,adapter:&str,invite:&Invite,identi
     match kind{
         WELCOME=>{
             let Ok(w)=serde_json::from_slice::<Welcome>(data)else{return Ok(());};
-            if w.subnet!=invite.subnet()||w.host!=wire::address(w.subnet,1)||w.guest==w.host||!wire::inside(w.subnet,w.guest){return Err("房主分配的虚拟 IP 无效".into());}
+            if w.subnet!=invite.subnet()||w.prefix!=invite.network().prefix||w.host!=invite.host_ip()||w.guest==w.host||!invite.member_ip(w.guest){return Err("房主分配的虚拟 IP 无效".into());}
+            if g.preferred.is_some_and(|ip|ip!=w.guest){return Err("房主未按指定 IP 分配，请确认双方版本和房间设置".into());}
             if let Some(ip)=g.local{if ip!=w.guest{return Err("房间 IP 在会话期间改变".into());}}
-            else{bring_up(overlay,adapter,w.guest,w.subnet)?;route(overlay,w.host)?;g.local=Some(w.guest);}
+            else{
+                bring_up(overlay,adapter,w.guest,invite.network())?;
+                route(overlay,w.host)?;
+                if let Some(alias)=invite.network().vm_alias{route(overlay,alias)?;}
+                g.local=Some(w.guest);
+            }
             g.members=w.members;g.send(net,READY,&[1]);
         }
         MEMBERS=>{
             let Ok(m)=serde_json::from_slice::<Vec<Member>>(data)else{return Ok(());};
-            if m.len()>MAX_MEMBERS||m.iter().any(|x|!wire::inside(invite.subnet(),x.ip)){return Ok(());}
+            if m.len()>invite.capacity()||m.iter().any(|x|!invite.member_ip(x.ip)){return Ok(());}
             if let Some(local)=g.local{
                 for peer in &m{if peer.ip!=local{let _=route(overlay,peer.ip);}}
                 g.ready=m.iter().any(|x|x.id==identity.device_id()&&x.ip==local);
@@ -361,7 +444,7 @@ fn guest_packet(net:&UdpPair,overlay:&Overlay,adapter:&str,invite:&Invite,identi
         DATA=>{
             if let Some(local)=g.local{
                 if let Some((src,dst))=wire::ipv4(data){
-                    if wire::inside(invite.subnet(),src)&&(dst==local||wire::group(invite.subnet(),dst)){inject(overlay,data);}
+                    if invite.target_ip(src)&&(dst==local||invite.group(dst)){inject(overlay,data);}
                 }
             }
         }
@@ -373,12 +456,14 @@ fn guest_packet(net:&UdpPair,overlay:&Overlay,adapter:&str,invite:&Invite,identi
     }
     Ok(())
 }
-fn run_guest(mut net:UdpPair,invite:Invite,identity:Arc<StaticIdentity>,overlay:&Overlay,adapter:&str,stop:&Arc<AtomicBool>,view:&Arc<Mutex<RoomStatus>>,pool:&SignalPool)->Result<(),String>{
+fn run_guest(mut net:UdpPair,invite:Invite,preferred:Option<Ipv4Addr>,identity:Arc<StaticIdentity>,overlay:&Overlay,adapter:&str,stop:&Arc<AtomicBool>,view:&Arc<Mutex<RoomStatus>>,pool:&SignalPool)->Result<(),String>{
+    net.exclude_room_network(invite.subnet(),invite.network().prefix);
     let mut bus=SignalBus::start(&invite.brokers,invite.topic(),stop.clone());
     let start=Instant::now();let request=directlink::crypto::keys::hex::encode_lower(&wire::random::<16>()?);
-    let mut g=Guest{candidates:invite.candidates.clone(),request,handshake:None,channel:None,paths:DirectPaths::default(),local:None,members:vec![],ready:false,seen:Instant::now()};
+    let mut g=Guest{candidates:invite.candidates.clone(),request,preferred,handshake:None,channel:None,paths:DirectPaths::default(),local:None,members:vec![],ready:false,seen:Instant::now()};
     {
         let mut v=view.lock().unwrap();v.room_id=invite.room_id();v.state="JOINING".into();v.ipv6_available=net.has_v6();
+        v.network_cidr=Some(invite.network().cidr());v.host_ip=Some(invite.host_ip());v.max_members=invite.capacity();v.vm_alias=invite.network().vm_alias;
     }
     let mut next_join=start;let mut next_handshake=start;let mut first_handshake=None;let mut next_ping=start;
     let mut stun=start;let mut status=start;let mut broker_tick=start;let mut retry_handshake=start;
@@ -401,7 +486,7 @@ fn run_guest(mut net:UdpPair,invite:Invite,identity:Arc<StaticIdentity>,overlay:
         }
         let now=Instant::now();
         if now>=next_join{
-            let join=Signal::Join{guest:identity.device_id().into(),request:g.request.clone(),key:*identity.public(),candidates:net.candidates()};
+            let join=Signal::Join{guest:identity.device_id().into(),request:g.request.clone(),key:*identity.public(),candidates:net.candidates(),preferred_ip:g.local.or(g.preferred)};
             signal(&net,&bus,&invite,&join,&g.candidates);next_join=now+Duration::from_secs(if g.ready&&g.seen.elapsed()<RECONNECT_AFTER{5}else{1});
         }
         if g.channel.is_none()&&now>=next_handshake&&!g.candidates.is_empty(){
@@ -429,7 +514,7 @@ fn run_guest(mut net:UdpPair,invite:Invite,identity:Arc<StaticIdentity>,overlay:
                 for _ in 0..64{
                     let Some(bytes)=outgoing(overlay)else{break;};
                     if let Some((src,dst))=wire::ipv4(&bytes){
-                        if src==local&&(wire::inside(invite.subnet(),dst)||wire::group(invite.subnet(),dst)){g.send(&net,DATA,&bytes);}
+                        if src==local&&(invite.target_ip(dst)||invite.group(dst)){g.send(&net,DATA,&bytes);}
                     }
                 }
             }
@@ -529,6 +614,38 @@ mod tests {
         let packet=crate::icmp::echo_request(from.0.status().local_ip.unwrap(),to.0.status().local_ip.unwrap());from.1.inject_outgoing(packet.clone());until(||to.1.take_injected().contains(&packet));
         host.leave();until(||guests.iter().all(|(g,_)|!g.status().active));
         assert!(guests.iter().all(|(_,m)|!m.is_up()));
+    }
+
+    #[test]
+    fn short_code_custom_ip_and_vm_mapping_bidirectional(){
+        use mesh_ipc::proto::{RoomNetworkOptions,VmBridgeOptions};
+        let pool=Arc::new(SignalPool::new(PathBuf::new(),false));
+        let host=RoomService::new(pool.clone());let a=RoomService::new(pool.clone());let b=RoomService::new(pool);
+        let (mh,ma,mb)=(MockOverlay::default(),MockOverlay::default(),MockOverlay::default());
+        let addr=|s:&str|s.parse::<Ipv4Addr>().unwrap();
+        let alias=addr("10.77.9.200");let target=addr("192.168.78.20");let guest=addr("10.77.9.201");
+        let options=RoomNetworkOptions{cidr:"10.77.8.0/23".into(),host_ip:addr("10.77.8.9"),vm_bridge:Some(VmBridgeOptions{virtual_ip:alias,target_ip:target,gateway_ip:Some(addr("192.168.78.10"))})};
+        host.create_configured(options,identity("host"),overlay(&mh),"Mock".into(),vec![],false,true).unwrap();
+        until(||host.status().short_code.is_some());
+        let code=host.status().short_code.unwrap();assert!(directory::valid(&code));
+        a.join_configured(&code,Some(guest),identity("a"),overlay(&ma),"Mock".into(),vec![],false,true).unwrap();
+        until(||a.status().state=="CONNECTED"||a.status().state=="FAILED");
+        assert_eq!(a.status().state,"CONNECTED","{:?}",a.status().error);
+        assert_eq!(a.status().local_ip,Some(guest));assert_eq!(a.status().vm_alias,Some(alias));
+        assert_eq!(a.status().network_cidr.as_deref(),Some("10.77.8.0/23"));
+        b.join_configured(&code,Some(guest),identity("b"),overlay(&mb),"Mock".into(),vec![],false,true).unwrap();
+        until(||b.status().state=="FAILED");assert!(b.status().error.unwrap().contains("占用"));
+        b.leave();
+        b.join(&code,identity("b"),overlay(&mb),"Mock".into(),vec![],false,true).unwrap();
+        until(||b.status().state=="CONNECTED");
+        assert_ne!(b.status().local_ip,Some(alias));assert_ne!(b.status().local_ip,Some(guest));
+        let outgoing=udp_group_packet(guest,alias);
+        let expected=bridge::translate(&outgoing,false,alias,target).unwrap();
+        ma.inject_outgoing(outgoing);until(||mh.take_injected().contains(&expected));
+        let reply=udp_group_packet(target,guest);
+        let expected=bridge::translate(&reply,true,target,alias).unwrap();
+        mh.inject_outgoing(reply);until(||ma.take_injected().contains(&expected));
+        host.leave();a.leave();b.leave();
     }
 
 }
