@@ -8,6 +8,8 @@ M1-3b：把 PathManager 接入 mesh-agent（M1-3a 核心已交付，commit 3756b
 
 ## 当前焦点（M1-3b PathManager 接入 agent）
 
+- 2026-12-30 前置修复：先验证 overlay-router 新增 4 项回归测试（共 14 项预期），通过后进入 agent 集成。注意上行选路与下行多路径接收必须一起设计；只有完成握手及真实连通性探测的路径才可候选。运行中切换时保持 Overlay IP/路由不变；避免重复 connect/重复消费单一接收通道。
+
 - M1-3a 已完成（commit 3756b69，已 push）：overlay-router 从占位符升级为可用
   PathManager——多 Provider 注册 / attach_peer（subscribe_events+connect_peer）/
   evaluate() 同步可测选路决策（健康采样+本地快照，锁纪律防死锁）/ 强制路径与自动

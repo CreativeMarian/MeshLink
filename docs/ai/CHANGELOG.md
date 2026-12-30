@@ -1,5 +1,12 @@
 # MeshLink Changelog
 
+## M1-3b 前置修复（2026-12-30，待验证）
+
+- PathManager 复用同一个可注入单调时钟，使用配置中的熔断冷却参数；切换记录 at_ms 表示单调时钟毫秒数。
+- 强制路径不可用时允许自动选择备用路径；忽略非法槽位；达到 healthy_threshold 才累计回切稳定时长。
+- 增加 4 项回归用例，未删除已有测试。当前环境缺少 Rust / Windows 工具链，尚未编译运行。
+- 本次仅调整 overlay-router，尚未接入 mesh-agent 或修改主分支。
+
 
 ## M1-3a Path Manager 核心：多路径选路/熔断/防抖/强制路径（2026-09-02，commit 3756b69）
 

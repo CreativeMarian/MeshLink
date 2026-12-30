@@ -11,6 +11,7 @@
 //! 本模块是纯逻辑核心：`evaluate()` 为同步可测的决策入口，`run()` 只是
 //! 定时驱动 wrapper。M1-3b 由 mesh-agent 接入（pump 转发 + UI 上抛）。
 
+use circuit_breaker::clock::{Clock, MonotonicClock};
 use circuit_breaker::{
     BreakerScope, BreakerState, CircuitBreakerManager,
 };
@@ -94,6 +95,7 @@ pub struct PathSwitchRecord {
     pub to: String,
     pub reason: String,
     pub score: Option<u8>,
+    /// 自 PathManager 单调时钟起点经过的毫秒数（不是墙上时间）。
     pub at_ms: u64,
 }
 
@@ -136,6 +138,7 @@ pub struct PathManager {
     active: Mutex<Option<(usize, Instant)>>,
     healths: Mutex<Vec<HealthEntry>>,
     breaker: Mutex<CircuitBreakerManager>,
+    clock: Arc<dyn Clock>,
     /// 各 slot 的 TransportEvent 接收端（attach_peer 时建立）。
     event_rxs: Mutex<Vec<tokio::sync::mpsc::Receiver<TransportEvent>>>,
     /// 对外切换事件出口（agent/UI 订阅）。
@@ -144,6 +147,12 @@ pub struct PathManager {
 
 impl PathManager {
     pub fn new(cfg: PathManagerConfig) -> Self {
+        Self::with_clock(cfg, Arc::new(MonotonicClock::new()))
+    }
+
+    /// 注入单调时钟，生产和测试共用同一熔断时间基准。
+    pub fn with_clock(cfg: PathManagerConfig, clock: Arc<dyn Clock>) -> Self {
+        let breaker = CircuitBreakerManager::new(cfg.runtime.clone());
         Self {
             cfg,
             slots: Vec::new(),
@@ -152,7 +161,8 @@ impl PathManager {
             peer: Mutex::new(None),
             active: Mutex::new(None),
             healths: Mutex::new(Vec::new()),
-            breaker: Mutex::new(CircuitBreakerManager::new(RuntimeParams::default())),
+            breaker: Mutex::new(breaker),
+            clock,
             event_rxs: Mutex::new(Vec::new()),
             event_tx: Mutex::new(None),
         }
@@ -179,6 +189,10 @@ impl PathManager {
 
     /// 强制路径：Some(槽位) = 锁定该路径；None = 回到自动（按 policy + 健康）。
     pub fn force_path(&self, slot: Option<usize>) {
+        if slot.is_some_and(|i| i >= self.slots.len()) {
+            tracing::warn!(target: "path_manager", ?slot, "忽略未注册的强制路径槽位");
+            return;
+        }
         *self.forced.lock().unwrap() = slot;
     }
 
@@ -217,7 +231,6 @@ impl PathManager {
         let Some(scope) = self.slots.get(slot).map(|s| s.breaker_scope.clone()) else {
             return;
         };
-        let clock = circuit_breaker::clock::MonotonicClock::default();
         match ev {
             TransportEvent::Fatal(code) | TransportEvent::PeerUnreachable(_, _, code) => {
                 // Hard Failure：立即熔断该路径，evaluate 时切换。
@@ -225,7 +238,7 @@ impl PathManager {
                     .breaker
                     .lock()
                     .unwrap()
-                    .record_fatal(&scope, &clock, format!("{:?}", code));
+                    .record_fatal(&scope, self.clock.as_ref(), format!("{:?}", code));
                 tracing::warn!(target: "path_manager", slot, scope = ?scope, code = ?code, "路径 Hard Failure，熔断");
             }
             TransportEvent::HealthChanged(_, h) => {
@@ -265,15 +278,15 @@ impl PathManager {
                     e.score = h.score;
                     e.rtt_ms = h.rtt_ms;
                     if h.score < self.cfg.degrade_floor {
-                        if e.since_degraded.is_none() {
-                            e.since_degraded = Some(now);
-                            e.healthy_since = None;
-                        }
+                        e.since_degraded.get_or_insert(now);
                     } else {
                         e.since_degraded = None;
-                        if e.healthy_since.is_none() {
-                            e.healthy_since = Some(now);
-                        }
+                    }
+                    // Warning 区间也必须打断连续健康窗口，不能累积回切时长。
+                    if h.score >= self.cfg.healthy_threshold {
+                        e.healthy_since.get_or_insert(now);
+                    } else {
+                        e.healthy_since = None;
                     }
                 }
             }
@@ -294,7 +307,6 @@ impl PathManager {
         if n == 0 {
             return;
         }
-        let clock = circuit_breaker::clock::MonotonicClock::default();
 
         // 1. 本地快照（唯一一次持锁段）。
         struct View {
@@ -312,7 +324,7 @@ impl PathManager {
                 let breaker_open = {
                     let scope = &self.slots[i].breaker_scope;
                     let mut b = self.breaker.lock().unwrap();
-                    b.state(scope, &clock) == BreakerState::Open
+                    b.state(scope, self.clock.as_ref()) == BreakerState::Open
                 };
                 out.push(View {
                     score: h.score,
@@ -341,15 +353,20 @@ impl PathManager {
             let target_ok = !views[target].breaker_open
                 && views[target].score >= self.cfg.degrade_floor;
             let cur = active.map(|(i, _)| i);
-            if target_ok && cur != Some(target) {
-                self.switch_to(target, "forced", now, views[target].score);
-            } else if !target_ok && cur == Some(target) {
-                // 强制路径坏了 → 立即让出给最佳候选。
-                if let Some(&best) = candidates.iter().find(|&&i| i != target) {
+            if target_ok {
+                if cur != Some(target) {
+                    self.switch_to(target, "forced", now, views[target].score);
+                }
+                return;
+            }
+            // 目标不可用时保留用户偏好，但允许初始选路和后续故障切换。
+            if cur.is_none() || cur == Some(target) {
+                if let Some(&best) = candidates.first() {
                     self.switch_to(best, "forced_path_failed", now, views[best].score);
+                    return;
                 }
             }
-            return;
+            // 已在备用路径时继续执行自动故障处理。目标恢复后仍优先强制路径。
         }
 
         // 4. 自动：
@@ -405,7 +422,7 @@ impl PathManager {
                 to,
                 reason: reason.to_string(),
                 score: Some(score),
-                at_ms: now.elapsed().as_millis() as u64,
+                at_ms: self.clock.now_ms(),
             });
         }
     }
@@ -424,7 +441,6 @@ impl PathManager {
 
     /// 对外快照（诊断页）。
     pub fn snapshot(&self) -> PathManagerSnapshot {
-        let clock = circuit_breaker::clock::MonotonicClock::default();
         let policy = *self.policy.lock().unwrap();
         let forced = self.forced.lock().unwrap().map(|i| self.slots[i].name.clone());
         let active = self.active_path();
@@ -434,7 +450,7 @@ impl PathManager {
             .iter()
             .enumerate()
             .map(|(i, s)| {
-                let st = self.breaker.lock().unwrap().state(&s.breaker_scope, &clock);
+                let st = self.breaker.lock().unwrap().state(&s.breaker_scope, self.clock.as_ref());
                 PathHealthInfo {
                     name: s.name.clone(),
                     kind: s.kind.clone(),

@@ -1,6 +1,7 @@
 //! Path Manager 单元测试（M1-3a）：用可编程 Mock Provider 验证选路/熔断/防抖/强制。
 
 use async_trait::async_trait;
+use circuit_breaker::clock::FakeClock;
 use circuit_breaker::BreakerScope;
 use mesh_common::{ErrorCode, MeshError};
 use overlay_router::{
@@ -271,4 +272,86 @@ async fn event_sink_emits_switch_record() {
     assert_eq!(r1.to, "n2n");
     assert_eq!(r1.reason, "degraded");
     assert!(rx.try_recv().is_err(), "不应有多余切换事件");
+}
+
+// M1-3b 前置回归：强制目标一开始不可用时仍能建立备用路径，恢复后尊重用户偏好。
+#[tokio::test]
+async fn unavailable_forced_path_selects_backup_initially() {
+    let (pm, dl, _) = build(0, 100);
+    attach(&pm).await;
+    pm.force_path(Some(0));
+    let t0 = base();
+    pm.evaluate(t0);
+    assert_eq!(pm.active_path().unwrap().name, "n2n");
+    assert_eq!(pm.snapshot().forced.as_deref(), Some("directlink"));
+
+    dl.set_score(100);
+    pm.evaluate(t0 + Duration::from_secs(1));
+    assert_eq!(pm.active_path().unwrap().name, "directlink");
+}
+
+// 未注册槽位不应引发 evaluate/snapshot 越界，也不改变已有偏好。
+#[tokio::test]
+async fn invalid_forced_slot_keeps_previous_preference() {
+    let (pm, _, _) = build(100, 100);
+    attach(&pm).await;
+    pm.force_path(Some(1));
+    pm.force_path(Some(999));
+    pm.evaluate(base());
+    assert_eq!(pm.active_path().unwrap().name, "n2n");
+    assert_eq!(pm.snapshot().forced.as_deref(), Some("n2n"));
+}
+
+// 40~69 分不属于连续健康期；回切必须从达到 70 分重新计满。
+#[tokio::test]
+async fn warning_score_does_not_count_toward_switchback() {
+    let (pm, dl, _) = build(0, 100);
+    attach(&pm).await;
+    let t0 = base();
+    pm.evaluate(t0);
+    assert_eq!(pm.active_path().unwrap().name, "n2n");
+
+    dl.set_score(50);
+    pm.evaluate(t0 + Duration::from_secs(1));
+    pm.evaluate(t0 + Duration::from_secs(12));
+    dl.set_score(100);
+    let recovered = t0 + Duration::from_secs(13);
+    pm.evaluate(recovered);
+    assert_eq!(pm.active_path().unwrap().name, "n2n");
+    pm.evaluate(recovered + Duration::from_secs(9));
+    assert_eq!(pm.active_path().unwrap().name, "n2n");
+    pm.evaluate(recovered + Duration::from_secs(10));
+    assert_eq!(pm.active_path().unwrap().name, "directlink");
+}
+
+// 熔断冷却和切换事件使用同一个可注入单调时钟；无需 sleep。
+#[tokio::test]
+async fn breaker_uses_configured_cooldown_and_shared_clock() {
+    let mut cfg = PathManagerConfig::default();
+    cfg.runtime.circuit_open_cooldown_secs = 2;
+    let clock = Arc::new(FakeClock::new(1000));
+    let mut pm = PathManager::with_clock(cfg, clock.clone());
+    let dl = MockProvider::new("directlink", 100);
+    let n2n = MockProvider::new("n2n", 100);
+    pm.register("directlink", dl.clone(), PathKind::DirectLink,
+        BreakerScope::DirectLinkPeer { peer_id: "dev_a".into() });
+    pm.register("n2n", n2n, PathKind::N2nRelay(transport_api::SupernodeId("sn-1".into())),
+        BreakerScope::N2NProvider);
+    attach(&pm).await;
+    let (tx, rx) = std::sync::mpsc::channel::<PathSwitchRecord>();
+    pm.set_event_sink(tx);
+    let t0 = base();
+    pm.evaluate(t0);
+    assert_eq!(rx.try_recv().unwrap().at_ms, 1000);
+
+    clock.set_ms(1500);
+    dl.push_event(TransportEvent::Fatal(ErrorCode::TransportStartFailed));
+    pm.drain_events();
+    pm.evaluate(t0 + Duration::from_millis(500));
+    assert_eq!(pm.active_path().unwrap().name, "n2n");
+    assert_eq!(rx.try_recv().unwrap().at_ms, 1500);
+    clock.set_ms(3499);
+    assert_eq!(pm.snapshot().paths[0].breaker, "open");
+    clock.set_ms(3500);
+    assert_eq!(pm.snapshot().paths[0].breaker, "half_open");
 }
