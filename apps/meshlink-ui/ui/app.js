@@ -157,7 +157,7 @@ async function runRouteProbe(){
   try{
     const r=await invoke("probe_game_route",{address});
     const v=S.roomStatus||{},asGuest=v.active&&v.role==="client";
-    const hint=r.suspected_proxy_route?"疑似 TUN/代理网卡正在接管目标路由：可暂时关闭 v2rayN TUN 做对照；需要同时保留两个软件时，请将目标服务器 IP 或房间 CIDR 加入 TUN 路由排除，并重新检测。":
+    const hint=r.suspected_proxy_route?"疑似 TUN/代理网卡正在接管目标路由：请先退出房间，关闭 v2rayN TUN 后再建房或加入。为保护网卡，当前版本暂不允许与其他活动 TUN 网卡同时组网；普通系统代理可保留。":
       asGuest&&!r.meshlink_route?"警告：远程客户端的目标流量没有选择 MeshLink 网卡。请核对房间网段、地址冲突和 TUN 路由。":
       r.meshlink_route?"Windows 已选择 MeshLink 网卡；仍需要 TCP 端口检测验证往返通信。":"Windows 已选择非 MeshLink 网卡；房主访问自己的实体 LAN 时通常正常。";
     roomEl("route-probe-result",["实际网卡："+(r.interface_alias||"--")+"（"+(r.description||"--")+"）","匹配路由："+(r.destination_prefix||"--")+" · 下一跳 "+(r.next_hop||"--"),"源 IP："+(r.source_ip||"--"),"疑似活动 TUN："+(r.tun_adapters?.join("；")||"未发现"),"代理相关进程："+(r.proxy_processes?.join("、")||"未发现"),hint].join("\n"));

@@ -1,7 +1,7 @@
 const fs=require("fs"),path=require("path"),vm=require("vm"),assert=require("assert");
 const html=fs.readFileSync(path.join(__dirname,"../ui/index.html"),"utf8");
 const app=fs.readFileSync(path.join(__dirname,"../ui/app.js"),"utf8");
-assert(!html.includes('id="room-host-code"'));assert(!html.includes("兼容旧版双人连接"));assert(!html.includes('id="mode-local"'));assert(!app.includes("CreateQuickSession"));
+assert(!html.includes('id="room-host-code"'));assert(!/<input[^>]*id="room-lan-nat"[^>]*checked/.test(html));assert(!html.includes("兼容旧版双人连接"));assert(!html.includes('id="mode-local"'));assert(!app.includes("CreateQuickSession"));
 assert(html.indexOf('id="room-create"')<html.indexOf('id="view-join"'));assert(html.indexOf('id="room-join"')>html.indexOf('id="view-join"'));
 const elements=new Map();
 class Elem{constructor(id){this.id=id;this.value="";this.checked=false;this.textContent="";this.dataset={};this.children=[];this.handlers={};const set=new Set();this.classList={toggle:(c,v)=>v===undefined?(set.has(c)?(set.delete(c),false):(set.add(c),true)):(v?set.add(c):set.delete(c)),contains:c=>set.has(c)};this.style={};}

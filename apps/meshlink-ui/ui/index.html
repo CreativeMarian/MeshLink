@@ -78,8 +78,8 @@
         <label class="room-check"><input id="room-lan-whole" type="checkbox"> 路由整个真实 LAN 网段</label>
         <label id="room-lan-cidr-field" class="hidden">真实 LAN 网段（留空自动识别）<input id="room-lan-cidr" class="room-input" placeholder="192.168.1.0/24"></label>
         <label>宿主机 LAN IP（留空自动识别）<input id="room-lan-gateway" class="room-input" placeholder="192.168.1.100"></label>
-        <label class="room-check"><input id="room-lan-nat" type="checkbox" checked> 尝试自动回程 NAT</label>
-        <p>若自动回程不支持，请按建房后显示的命令配置虚拟机回程。</p>
+        <label class="room-check"><input id="room-lan-nat" type="checkbox"> 尝试自动回程 NAT（可选）</label>
+        <p>默认不创建 Windows NAT，请按建房后显示的命令配置虚拟机回程；确认需要时再选择自动 NAT。</p>
       </div>
       <button id="room-create" class="launch-button" type="button">创建并生成连接码 ↗</button>
     </article>
@@ -255,7 +255,7 @@
         <li>确认宿主能直接访问实际 LAN 上的游戏服务器。创建房间选择真实 LAN 路由。</li>
         <li>填写不与真实 LAN 重叠的房间网段、房主虚拟 IP、服务端实际 IP；填写宿主 LAN IP 或留空自动识别。</li>
         <li>通常保持「路由整个真实 LAN 网段」未勾选，只路由一个服务器 IP（/32）。若需访问多个实际 LAN 设备且两地网段不冲突，再勾选并确认真实 LAN 网段。</li>
-        <li>可先勾选「尝试自动回程 NAT」。建房后查看「我的房间 → 真实局域网」回程状态。若 NAT 不支持或通信不通，按下面的回程步骤操作。</li>
+        <li>默认使用手动回程路由；确认有需要且网络环境允许时，可勾选「尝试自动回程 NAT」。建房后查看「我的房间 → 真实局域网」回程状态。若 NAT 不支持或通信不通，按下面的回程步骤操作。</li>
       </ol></section>
       <section><h3>配置示例（按实际地址修改）</h3><dl class="guide-fields">
         <dt>房间网段 / 房主虚拟 IP</dt><dd><code>10.77.0.0/24 / 10.77.0.1</code></dd>
@@ -283,10 +283,10 @@
         <li>IPv6 优先，IPv4 作为备用，连接路径由系统自动尝试与切换。IPv6 是外部传输通道，房间业务地址仍是 IPv4。</li>
         <li>双方都处于 CGNAT 时，公网 IPv6、NAT 类型及网络规则会影响直连。无法建立直连时不自动使用第三方游戏数据中继，故不能保证所有网络都连接成功。</li>
       </ul></section>
-      <section><h3>v2rayN / TUN 并行使用</h3><ol>
+      <section><h3>v2rayN / TUN 网络保护</h3><ol>
         <li>加入房间后，打开「诊断」，填写实际游戏连接 IP，点击「检查路由 / TUN」。</li>
         <li>远程成员访问房间服务器时，应看到 MeshLink 网卡与正确的房间源 IP。房主访问自家实际 LAN 时使用物理网卡通常正常。</li>
-        <li>若 Windows 选择 v2rayN/sing-box 等代理网卡，先暂时关闭 TUN 做对照；需要同时使用时，在支持的代理配置中排除实际目标 IP、房间网段或需访问的 LAN 路由，再重新检查。仅设置 DIRECT 不一定绕过 TUN。</li>
+        <li>若 Windows 选择 v2rayN/sing-box 等代理网卡，请关闭 TUN 后再建房或加入。为保护现有网卡，当前版本遇到其他活动 TUN/VPN 网卡会阻止组网；普通系统代理可以保留。</li>
         <li>MeshLink 不自动修改你的代理设置。网卡、进程名称识别可能不完整，实际选路结果更重要。</li>
       </ol></section>
     </div>

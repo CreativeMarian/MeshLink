@@ -2,6 +2,7 @@
 //! 信令辅助双方发现和打洞；虚拟网卡业务包只经各自 Noise UDP 通道，房主负责房间内转发。
 pub mod signal;
 mod net;
+mod network_guard;
 mod bridge;
 mod directory;
 mod paths;
@@ -155,7 +156,12 @@ impl RoomService {
                 }
             })();
             s.store(true,Ordering::Release);
-            let _=overlay.lock().unwrap().teardown();
+            let cleanup=overlay.lock().unwrap().teardown().map_err(|e|format!("虚拟网卡清理失败，请完全退出 MeshLink 并重启电脑：{e}"));
+            let result=match (result,cleanup){
+                (Ok(()),r)=>r,
+                (Err(e),Ok(()))=>Err(e),
+                (Err(e),Err(c))=>Err(format!("{e}；{c}")),
+            };
             let mut status=v.lock().unwrap();status.active=false;status.short_code=None;status.directory_signals.clear();
             match result{
                 Ok(())=>{status.state="CLOSED".into();status.code=None;}
@@ -384,14 +390,24 @@ fn host_packet(net:&UdpPair,overlay:&Overlay,invite:&Invite,vm:Option<&bridge::B
 fn run_host(mut net:UdpPair,invite:Invite,vm_config:Option<mesh_ipc::proto::VmBridgeOptions>,lan_plan:Option<bridge::LanPlan>,same_plan:Option<bridge::SameLanPlan>,short_code:String,mock:bool,identity:Arc<StaticIdentity>,overlay:&Overlay,adapter:&str,stop:&Arc<AtomicBool>,view:&Arc<Mutex<RoomStatus>>,pool:&SignalPool)->Result<(),String>{
     let network=invite.network();let host_ip=network.host;
     let transit=same_plan.map(|p|p.transit).unwrap_or(network);
+    let guard=if overlay.lock().unwrap().kind()=="wintun"{Some(network_guard::NetworkGuard::begin(adapter)?)}else{None};
+    if let Some(g)=&guard{
+        if let Some(p)=&same_plan{g.check_lan(p.interface_index())?;}
+        if let Some(p)=&lan_plan{g.check_lan(p.interface_index())?;}
+    }
     bring_up(overlay,adapter,transit.host,transit)?;
+    if let Some(g)=&guard{g.verify()?;}
     net.exclude_room_network(transit.subnet,transit.prefix);
     let mut same=same_plan.map(|p|bridge::SameLanRuntime::activate(p,mock)).transpose()?;
-    // Acquire forwarding lease before offering a working invitation. Drop restores
-    // interface settings before the room worker tears down Wintun.
+    if let Some(r)=same.as_mut(){r.set_guard(guard.clone());}
+    // Same-LAN physical forwarding is acquired only for a verified member.
+    // Explicit LAN/legacy VM mode keeps its existing return route contract;
+    // all leases are dropped before the room worker tears down Wintun.
     let vm=match vm_config {Some(config)=>Some(bridge::BridgeRuntime::activate(network,config,mock)?),None=>None};
     let mut bus=SignalBus::start(&invite.brokers,invite.topic(),stop.clone());
     let lan_runtime=lan_plan.map(|p|bridge::LanRuntime::activate(network,p,&invite.room_id(),mock)).transpose()?;
+    if let Some(g)=&guard{if vm.is_some()||lan_runtime.is_some(){g.verify()?;}}
+    let watch=guard.as_ref().map(|g|g.watch());
     let mut directory=directory::Host::new(short_code.clone(),pool,stop.clone());
     let mut current=invite.clone();
     current.candidates=net.candidates();
@@ -403,6 +419,7 @@ fn run_host(mut net:UdpPair,invite:Invite,vm_config:Option<mesh_ipc::proto::VmBr
     let mut peers=HashMap::<String,HostPeer>::new();
     let mut tick=Instant::now();let mut stun=Instant::now();let mut status=Instant::now();let mut broker_tick=Instant::now();
     while !stop.load(Ordering::Acquire){
+        if let Some(e)=watch.as_ref().and_then(|w|w.fault()){return Err(e);}
         directory.poll(&current,pool);
         for _ in 0..64{
             let Ok(bl)=bus.rx.try_recv()else{break;};
@@ -412,6 +429,7 @@ fn run_host(mut net:UdpPair,invite:Invite,vm_config:Option<mesh_ipc::proto::VmBr
             if net.handle_stun(from,&bytes){continue;}
             if let Some(s)=invite.open(&bytes){host_signal(&net,&bus,&invite,&mut peers,same.as_ref(),s,Some(from));}
             else {host_packet(&net,overlay,&invite,vm.as_ref(),same.as_mut(),&identity,&mut peers,from,&bytes);}
+            if let Some(e)=same.as_mut().and_then(|r|r.take_fault()){return Err(e);}
         }
         for _ in 0..64{let Some(data)=outgoing(overlay)else{break;};host_forward(&net,overlay,&invite,vm.as_ref(),&mut peers,None,&data);}
         net.expire_stun();
@@ -481,7 +499,7 @@ impl Guest {
 fn outer_conflicts(invite:&Invite,endpoint:SocketAddr)->bool{
     match endpoint{SocketAddr::V4(a)=>invite.lan.is_some_and(|l|l.contains(*a.ip()))||(invite.same_lan&&invite.network().contains(*a.ip())),_=>false}
 }
-fn guest_packet(net:&UdpPair,overlay:&Overlay,adapter:&str,invite:&Invite,identity:&StaticIdentity,g:&mut Guest,from:SocketAddr,bytes:&[u8])->Result<(),String>{
+fn guest_packet(net:&UdpPair,overlay:&Overlay,adapter:&str,invite:&Invite,identity:&StaticIdentity,g:&mut Guest,guard:Option<&network_guard::NetworkGuard>,watch:&mut Option<network_guard::NetworkWatch>,from:SocketAddr,bytes:&[u8])->Result<(),String>{
     // Never use an underlying transport endpoint covered by the advertised LAN
     // route; after route installation it would recurse into this same tunnel.
     if outer_conflicts(invite,from){return Ok(());}
@@ -508,10 +526,12 @@ fn guest_packet(net:&UdpPair,overlay:&Overlay,adapter:&str,invite:&Invite,identi
             if g.preferred.is_some_and(|ip|ip!=w.guest){return Err("房主未按指定 IP 分配，请确认双方版本和房间设置".into());}
             if let Some(ip)=g.local{if ip!=w.guest{return Err("房间 IP 在会话期间改变".into());}}
             else{
+                if let Some(g)=guard{g.verify()?;}
                 bring_up(overlay,adapter,w.guest,invite.network())?;
                 route(overlay,w.host)?;
                 if let Some(alias)=invite.network().vm_alias{route(overlay,alias)?;}
                 if let Some(lan)=invite.lan{overlay.lock().unwrap().add_lan_route(lan.subnet,lan.prefix).map_err(|e|e.to_string())?;}
+                if let Some(g)=guard{g.verify()?;*watch=Some(g.watch());}
                 g.local=Some(w.guest);
             }
             g.members=w.members;g.send(net,READY,&[1]);
@@ -542,6 +562,8 @@ fn guest_packet(net:&UdpPair,overlay:&Overlay,adapter:&str,invite:&Invite,identi
     Ok(())
 }
 fn run_guest(mut net:UdpPair,invite:Invite,preferred:Option<Ipv4Addr>,identity:Arc<StaticIdentity>,overlay:&Overlay,adapter:&str,stop:&Arc<AtomicBool>,view:&Arc<Mutex<RoomStatus>>,pool:&SignalPool)->Result<(),String>{
+    let guard=if overlay.lock().unwrap().kind()=="wintun"{Some(network_guard::NetworkGuard::begin(adapter)?)}else{None};
+    let mut watch=None;
     if invite.same_lan&&overlay.lock().unwrap().kind()=="wintun"{
         let local=mesh_vnic::local_ipv4_interfaces().map_err(|e|e.to_string())?;
         if local.iter().any(|(ip,p,_)|wire::same_net(*ip,invite.subnet(),(*p).min(invite.network().prefix))){
@@ -568,6 +590,7 @@ fn run_guest(mut net:UdpPair,invite:Invite,preferred:Option<Ipv4Addr>,identity:A
     let mut next_join=start;let mut next_handshake=start;let mut first_handshake=None;let mut next_ping=start;
     let mut stun=start;let mut status=start;let mut broker_tick=start;let mut retry_handshake=start;
     while !stop.load(Ordering::Acquire){
+        if let Some(e)=watch.as_ref().and_then(|w:&network_guard::NetworkWatch|w.fault()){return Err(e);}
         if g.local.is_none()&&!g.ready&&start.elapsed()>Duration::from_secs(45){return Err("连接超时：房主可能已离线，或双方 NAT 无法建立直连".into());}
         if g.local.is_some()&&g.seen.elapsed()>RECONNECT_TIMEOUT{return Err("自动重连超时：房主可能已退出，或双方网络无法直连".into());}
         // Continue probing the original channel first. If it cannot recover, renegotiate with
@@ -582,7 +605,7 @@ fn run_guest(mut net:UdpPair,invite:Invite,preferred:Option<Ipv4Addr>,identity:A
         for (from,bytes) in net.receive(64){
             if net.handle_stun(from,&bytes){continue;}
             if let Some(s)=invite.open(&bytes){g.on_signal(&identity,s,Some(from))?;g.candidates.retain(|a|!outer_conflicts(&invite,*a));}
-            else{guest_packet(&net,overlay,adapter,&invite,&identity,&mut g,from,&bytes)?;}
+            else{guest_packet(&net,overlay,adapter,&invite,&identity,&mut g,guard.as_ref(),&mut watch,from,&bytes)?;}
         }
         let now=Instant::now();
         if now>=next_join{

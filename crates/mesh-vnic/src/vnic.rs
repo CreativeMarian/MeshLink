@@ -367,6 +367,11 @@ impl MeshVnic {
             });
         }
 
+        // Room prefixes must not take ownership of an existing protected
+        // gateway or an equal/more-specific VPN route even when the VPN has
+        // an unrelated /32 interface address. Check before creating Wintun.
+        if allow_group{crate::ip_config::check_room_lan_routes(0,config.overlay_net,config.overlay_prefix)?;}
+
         // 2. Adapter（同名复用 = crash recovery 基础）
         //    先持 lock 再 create：事故根因「并发 CreateAdapter」已被 lock 前置拦截。
         let adapter = Arc::new(WintunAdapter::create(

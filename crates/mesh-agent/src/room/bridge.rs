@@ -93,6 +93,7 @@ pub struct LanPlan{
     gateway:Ipv4Addr,index:u32,auto_nat:bool,
 }
 impl LanPlan{
+    pub(super) fn interface_index(&self)->u32{self.index}
     pub fn prepare(net:RoomNetwork,config:&mesh_ipc::proto::LanRouteOptions,mock:bool)->Result<Self,String>{
         if !config.target_ip.is_private()||net.contains(config.target_ip){return Err("游戏服务端实际 IP 必须位于房间虚拟网段之外的私有 LAN".into());}
         let interfaces=if mock{
@@ -178,14 +179,14 @@ impl Drop for NatLease{
 /// Run a narrowly scoped local Windows network cmdlet. Only typed IPv4 and
 /// OS interface indexes enter the command, and output is drained while waiting
 /// so the host worker can time out instead of hanging during room shutdown.
-fn powershell(script:&str)->Result<String,String>{
+pub(super) fn powershell(script:&str)->Result<String,String>{
     let mut cmd=Command::new("powershell.exe");
     #[cfg(windows)] {
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(0x0800_0000);
     }
     let mut child=cmd.args(["-NoProfile","-NonInteractive","-Command"])
-        .arg(format!("$ErrorActionPreference='Stop'; {script}"))
+        .arg(format!("$ErrorActionPreference='Stop'; [Console]::OutputEncoding=[System.Text.Encoding]::UTF8; {script}"))
         .stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()
         .map_err(|e|format!("启动 Windows 网络配置失败: {e}"))?;
     let mut stdout=child.stdout.take().ok_or("无 PowerShell 输出")?;
@@ -206,15 +207,29 @@ fn powershell(script:&str)->Result<String,String>{
         Err(format!("虚拟机桥接网络配置失败（请检查管理员权限及网卡）：{}",if stderr.is_empty(){"命令失败或超时"}else{&stderr}))
     }
 }
-struct ForwardingLease{changes:Vec<(u32,Ipv4Addr)>}
+// IPs may disappear/change during a network fault. Restore by the original
+// stable adapter GUID, not by the presence of the previous IPv4 address.
+fn adapter_guid(index:u32,ip:Ipv4Addr)->Result<String,String>{
+    let guid=powershell(&format!("if(-not (Get-NetIPAddress -InterfaceIndex {index} -IPAddress '{ip}' -AddressFamily IPv4 -ErrorAction SilentlyContinue)){{throw 'Adapter address changed'}}; [string]((Get-NetAdapter -IncludeHidden -InterfaceIndex {index}).InterfaceGuid)"))?;
+    let guid=guid.trim().trim_start_matches('{').trim_end_matches('}');
+    if guid.len()!=36||!guid.bytes().enumerate().all(|(i,b)|if [8,13,18,23].contains(&i){b==b'-'}else{b.is_ascii_hexdigit()}){
+        return Err("无法读取网卡稳定标识，拒绝修改转发设置".into());
+    }
+    Ok(guid.to_owned())
+}
+fn restore_interface(guid:&str,property:&str)->Result<(),String>{
+    // property is only an internal fixed constant.
+    powershell(&format!("$a=@(Get-NetAdapter -IncludeHidden | Where-Object {{ [string]$_.InterfaceGuid -eq '{guid}' -or [string]$_.InterfaceGuid -eq '{{{guid}}}' }}); if($a.Count -ne 1){{throw 'Original adapter unavailable'}}; Set-NetIPInterface -InterfaceIndex ($a[0].InterfaceIndex) -AddressFamily IPv4 -PolicyStore ActiveStore -{property} Disabled")).map(|_|())
+}
+struct ForwardingLease{changes:Vec<String>}
 impl ForwardingLease{
     fn enable(&mut self,index:u32,ip:Ipv4Addr)->Result<(),String>{
+        let guid=adapter_guid(index,ip)?;
         let old=powershell(&format!("(Get-NetIPInterface -InterfaceIndex {index} -AddressFamily IPv4 -PolicyStore ActiveStore).Forwarding"))?;
         match old.trim(){
             "Enabled"=>Ok(()),
             "Disabled"=>{
-                // Register before writing so a partially failed operation also gets cleanup.
-                self.changes.push((index,ip));
+                self.changes.push(guid);
                 powershell(&format!("Set-NetIPInterface -InterfaceIndex {index} -AddressFamily IPv4 -PolicyStore ActiveStore -Forwarding Enabled; (Get-NetIPInterface -InterfaceIndex {index} -AddressFamily IPv4 -PolicyStore ActiveStore).Forwarding"))
                     .and_then(|v|if v.trim()=="Enabled"{Ok(())}else{Err("网卡 IPv4 转发未启用".into())})
             }
@@ -224,9 +239,8 @@ impl ForwardingLease{
 }
 impl Drop for ForwardingLease{
     fn drop(&mut self){
-        for (index,ip) in self.changes.drain(..).rev(){
-            let result=powershell(&format!("if(Get-NetIPAddress -InterfaceIndex {index} -IPAddress '{ip}' -AddressFamily IPv4 -ErrorAction SilentlyContinue){{Set-NetIPInterface -InterfaceIndex {index} -AddressFamily IPv4 -PolicyStore ActiveStore -Forwarding Disabled}}"));
-            if let Err(e)=result{tracing::warn!(error=%e,"VM bridge forwarding restore failed");}
+        for guid in self.changes.drain(..).rev(){
+            if let Err(e)=restore_interface(&guid,"Forwarding"){tracing::warn!(error=%e,"VM bridge forwarding restore failed");}
         }
     }
 }
@@ -243,6 +257,7 @@ pub struct SameLanPlan{
     end:Ipv4Addr,
 }
 impl SameLanPlan{
+    pub(super) fn interface_index(&self)->u32{self.index}
     pub fn prepare(config:&mesh_ipc::proto::SameLanOptions,mock:bool)->Result<Self,String>{
         let (subnet,prefix)=config.cidr.trim().split_once('/').ok_or("请输入规范 LAN 网段，如 192.168.10.0/24")?;
         let subnet:Ipv4Addr=subnet.parse().map_err(|_|"无效 LAN IPv4 网段")?;
@@ -324,21 +339,21 @@ fn arp_free(ip:Ipv4Addr,host:Ipv4Addr,mock:bool)->Result<bool,String>{
     }
     #[cfg(not(windows))] Err("ARP 检测仅支持 Windows".into())
 }
-struct WeakHostLease{index:u32,ip:Ipv4Addr,receive:bool,send:bool}
+struct WeakHostLease{guid:String,receive:bool,send:bool}
 impl WeakHostLease{
     fn enable(index:u32,ip:Ipv4Addr)->Result<Self,String>{
+        let guid=adapter_guid(index,ip)?;
         let old=powershell(&format!("$i=Get-NetIPInterface -InterfaceIndex {index} -AddressFamily IPv4 -PolicyStore ActiveStore; Write-Output (\"$($i.WeakHostReceive)|$($i.WeakHostSend)\")"))?;
         let (receive,send)=match old.trim(){"Enabled|Enabled"=>(false,false),"Disabled|Enabled"=>(true,false),"Enabled|Disabled"=>(false,true),"Disabled|Disabled"=>(true,true),_=>return Err("无法读取 Windows 弱主机模式".into())};
-        let lease=Self{index,ip,receive,send};
+        let lease=Self{guid,receive,send};
         if receive||send{powershell(&format!("Set-NetIPInterface -InterfaceIndex {index} -AddressFamily IPv4 -PolicyStore ActiveStore -WeakHostReceive Enabled -WeakHostSend Enabled"))?;}
         Ok(lease)
     }
 }
 impl Drop for WeakHostLease{
     fn drop(&mut self){
-        let index=self.index;let ip=self.ip;
         for (changed,prop) in [(self.receive,"WeakHostReceive"),(self.send,"WeakHostSend")]{
-            if changed{let _=powershell(&format!("if(Get-NetIPAddress -InterfaceIndex {index} -IPAddress '{ip}' -AddressFamily IPv4 -ErrorAction SilentlyContinue){{Set-NetIPInterface -InterfaceIndex {index} -AddressFamily IPv4 -PolicyStore ActiveStore -{prop} Disabled}}"));}
+            if changed{if let Err(e)=restore_interface(&self.guid,prop){tracing::warn!(error=%e,"weak host restore failed");}}
         }
     }
 }
@@ -346,25 +361,44 @@ pub struct SameLanRuntime{
     plan:SameLanPlan,
     mock:bool,
     proxies:std::collections::HashMap<Ipv4Addr,ProxyArpLease>,
-    _weak:Option<WeakHostLease>,
-    _forwarding:Option<ForwardingLease>,
+    weak:Option<WeakHostLease>,
+    forwarding:Option<ForwardingLease>,
+    guard:Option<super::network_guard::NetworkGuard>,
+    fault:Option<String>,
 }
 impl SameLanRuntime{
     pub fn activate(plan:SameLanPlan,mock:bool)->Result<Self,String>{
-        let (weak,forwarding)=if mock{(None,None)}else{
-            let interfaces=mesh_vnic::local_ipv4_interfaces().map_err(|e|e.to_string())?;
-            let indexes:Vec<_>=interfaces.iter().filter(|(ip,p,_)|*ip==plan.transit.host&&*p==plan.transit.prefix).map(|(_,_,i)|*i).collect();
-            let [index]=indexes.as_slice()else{return Err("未找到内部转发网卡".into());};
-            if *index==plan.index{return Err("房主 LAN 与内部转发网卡不可相同".into());}
-            let connection=powershell(&format!("(Get-NetIPInterface -InterfaceIndex {} -AddressFamily IPv4 -PolicyStore ActiveStore).ConnectionState",plan.index))?;
-            if connection.trim()!="Connected"{return Err("房主实际 LAN 网卡未连接".into());}
-            let mut forwarding=ForwardingLease{changes:vec![]};
-            forwarding.enable(*index,plan.transit.host)?;
-            forwarding.enable(plan.index,plan.network.host)?;
-            let weak=WeakHostLease::enable(*index,plan.transit.host)?;
-            (Some(weak),Some(forwarding))
-        };
-        Ok(Self{plan,mock,proxies:Default::default(),_weak:weak,_forwarding:forwarding})
+        // Creating an empty room never changes physical adapter forwarding.
+        Ok(Self{plan,mock,proxies:Default::default(),weak:None,forwarding:None,guard:None,fault:None})
+    }
+    pub(super) fn set_guard(&mut self,guard:Option<super::network_guard::NetworkGuard>){self.guard=guard;}
+    pub(super) fn take_fault(&mut self)->Option<String>{self.fault.take()}
+    fn verify_guard(&mut self)->Result<(),String>{
+        if let Some(guard)=&self.guard{
+            if let Err(e)=guard.verify(){self.fault=Some(e.clone());return Err(e);}
+        }
+        Ok(())
+    }
+    fn enable_forwarding(&mut self)->Result<(),String>{
+        if self.mock||self.forwarding.is_some(){return Ok(());}
+        self.verify_guard()?;
+        let plan=self.plan;
+        let interfaces=mesh_vnic::local_ipv4_interfaces().map_err(|e|e.to_string())?;
+        let indexes:Vec<_>=interfaces.iter().filter(|(ip,p,_)|*ip==plan.transit.host&&*p==plan.transit.prefix).map(|(_,_,i)|*i).collect();
+        let [index]=indexes.as_slice()else{return Err("未找到内部转发网卡".into());};
+        if *index==plan.index{return Err("房主 LAN 与内部转发网卡不可相同".into());}
+        let connection=powershell(&format!("(Get-NetIPInterface -InterfaceIndex {} -AddressFamily IPv4 -PolicyStore ActiveStore).ConnectionState",plan.index))?;
+        if connection.trim()!="Connected"{return Err("房主实际 LAN 网卡未连接".into());}
+        let mut forwarding=ForwardingLease{changes:vec![]};
+        forwarding.enable(*index,plan.transit.host)?;
+        forwarding.enable(plan.index,plan.network.host)?;
+        let weak=WeakHostLease::enable(*index,plan.transit.host)?;
+        self.verify_guard()?;
+        self.weak=Some(weak);self.forwarding=Some(forwarding);
+        Ok(())
+    }
+    fn idle_cleanup(&mut self){
+        if self.proxies.is_empty(){self.weak.take();self.forwarding.take();}
     }
     pub fn choose(&self,preferred:Option<Ipv4Addr>,used:impl Fn(Ipv4Addr)->bool)->Result<Ipv4Addr,String>{
         let available=|ip|self.plan.network.member(ip)&&ip!=self.plan.network.host&&!used(ip)&&!self.proxies.contains_key(&ip);
@@ -381,16 +415,31 @@ impl SameLanRuntime{
     pub fn install(&mut self,overlay:&super::Overlay,ip:Ipv4Addr)->Result<(),String>{
         if self.proxies.contains_key(&ip){return Ok(());}
         if !arp_free(ip,self.plan.network.host,self.mock)?{return Err(format!("IP {ip} 在加入期间已被 LAN 设备占用"));}
-        overlay.lock().unwrap().add_lan_route(ip,32).map_err(|e|e.to_string())?;
-        match ProxyArpLease::create(ip,self.plan.index,self.mock){
-            Ok(lease)=>{self.proxies.insert(ip,lease);Ok(())}
-            Err(e)=>{let _=overlay.lock().unwrap().remove_lan_route(ip,32);Err(e)}
-        }
+        if let Err(e)=self.enable_forwarding(){self.fault.get_or_insert(e.clone());self.idle_cleanup();return Err(e);}
+        let result=(||{
+            overlay.lock().unwrap().add_lan_route(ip,32).map_err(|e|e.to_string())?;
+            match ProxyArpLease::create(ip,self.plan.index,self.mock){
+                Ok(lease)=>{
+                    // If the first real forwarding activation disrupted an
+                    // uplink, remove the proxy and /32 before leaving the room.
+                    if self.proxies.is_empty(){
+                        if let Err(e)=self.verify_guard(){
+                            drop(lease);let _=overlay.lock().unwrap().remove_lan_route(ip,32);return Err(e);
+                        }
+                    }
+                    self.proxies.insert(ip,lease);Ok(())
+                }
+                Err(e)=>{let _=overlay.lock().unwrap().remove_lan_route(ip,32);Err(e)}
+            }
+        })();
+        if result.is_err(){self.idle_cleanup();}
+        result
     }
     pub fn release(&mut self,overlay:&super::Overlay,ip:Ipv4Addr){
         if self.proxies.remove(&ip).is_some(){
             if let Err(e)=overlay.lock().unwrap().remove_lan_route(ip,32){tracing::warn!(error=%e,ip=%ip,"same-LAN route cleanup failed");}
         }
+        self.idle_cleanup();
     }
     pub fn status(&self)->SameLanStatus{
         SameLanStatus{cidr:self.plan.network.cidr(),host_lan_ip:self.plan.network.host,pool_start:self.plan.start,pool_end:self.plan.end,proxy_count:self.proxies.len()}
@@ -623,7 +672,11 @@ mod tests{
         let mut lan=MeshVnic::create_room_with_dll(&dll,config("MeshLinkSameLanSide",net)).unwrap();
         let plan=SameLanPlan::prepare(&mesh_ipc::proto::SameLanOptions{cidr:net.cidr(),host_lan_ip:Some(physical),pool_start:None,pool_end:None},false).unwrap();
         let mut room=MeshVnic::create_room_with_dll(&dll,config("MeshLinkSameLanTransit",plan.transit)).unwrap();
-        let runtime=SameLanRuntime::activate(plan,false).expect("enable Windows same-prefix routing");
+        let previous=powershell(&format!("(Get-NetIPInterface -InterfaceIndex {} -AddressFamily IPv4 -PolicyStore ActiveStore).Forwarding",plan.index)).unwrap();
+        let mut runtime=SameLanRuntime::activate(plan,false).expect("prepare Windows same-prefix routing");
+        assert!(runtime.forwarding.is_none(),"empty room must not touch physical forwarding");
+        assert_eq!(powershell(&format!("(Get-NetIPInterface -InterfaceIndex {} -AddressFamily IPv4 -PolicyStore ActiveStore).Forwarding",plan.index)).unwrap(),previous);
+        runtime.enable_forwarding().expect("enable Windows same-prefix routing only when needed");
         // Wintun has no Ethernet ARP. This test exercises the actual Windows
         // /32 routing and forwarding, not physical proxy ARP response.
         room.add_room_lan_route(guest,32).unwrap();
@@ -642,7 +695,9 @@ mod tests{
         assert_eq!(pseudo_sum(&observe(&room,server,guest)),0);
         room.remove_room_lan_route(guest,32).unwrap();
         assert!(!room.routes_via_self().unwrap().contains(&(guest,32)));
-        drop(runtime);room.stop().unwrap();lan.stop().unwrap();
+        drop(runtime);
+        assert_eq!(powershell(&format!("(Get-NetIPInterface -InterfaceIndex {} -AddressFamily IPv4 -PolicyStore ActiveStore).Forwarding",plan.index)).unwrap(),previous,"restore the original physical IPv4 forwarding setting");
+        room.stop().unwrap();lan.stop().unwrap();
         println!("Same-subnet Windows forwarding without address rewrite PASS (ARP requires physical LAN test)");
     }
 

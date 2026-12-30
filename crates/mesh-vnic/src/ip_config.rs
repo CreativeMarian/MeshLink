@@ -511,8 +511,8 @@ pub fn check_room_lan_routes(luid:u64,subnet:Ipv4Addr,prefix:u8)->Result<(),Vnic
         if u16::from_le_bytes([d[0],d[1]])!=AF_INET{continue;}
         let p=d[28];let dst=Ipv4Addr::new(d[4],d[5],d[6],d[7]);
         let gateway=Ipv4Addr::new(n[4],n[5],n[6],n[7]);
-        if p==0&&!gateway.is_unspecified()&&contains(gateway){
-            conflict=Some(format!("目标 LAN 包含本机默认网关 {gateway}，不能覆盖它"));break;
+        if !gateway.is_unspecified()&&contains(gateway){
+            conflict=Some(format!("目标网段包含本机现有路由的下一跳 {gateway}，不能覆盖网关"));break;
         }
         if p>=prefix&&p<=32&&contains(dst){
             conflict=Some(format!("目标 LAN 与本机现有路由 {dst}/{p} 冲突，请选单个服务器或修改网络"));break;
