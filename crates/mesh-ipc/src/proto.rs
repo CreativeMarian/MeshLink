@@ -14,6 +14,12 @@ pub enum Command {
     CreateQuickSession,
     /// 凭 6 位码加入（joiner 侧全流程后台执行）。
     JoinQuickSession { code: String },
+    /// Room v2：房主创建多人房间，公共信令不承载业务数据。
+    CreateRoom,
+    JoinRoom { code: String },
+    GetRoomStatus,
+    LeaveRoom,
+    GetSignalServices,
     /// 取消当前会话（回到 READY）。
     CancelSession,
     /// 断开指定 peer（overlay down + 传输断开）。
@@ -274,6 +280,11 @@ mod tests {
             Command::GetStatus,
             Command::CreateQuickSession,
             Command::JoinQuickSession { code: "000000".into() },
+            Command::CreateRoom,
+            Command::JoinRoom { code: "ML2-test".into() },
+            Command::GetRoomStatus,
+            Command::LeaveRoom,
+            Command::GetSignalServices,
             Command::CancelSession,
             Command::DisconnectPeer { peer: "dev-abc".into() },
             Command::ListPeers,

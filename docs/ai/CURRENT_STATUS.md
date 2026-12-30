@@ -6,7 +6,7 @@
 - 公共 STUN：启动、空闲每小时及创建/加入前重测，按真实 UDP Binding RTT 排序；缓存和内置服务容错。
 - 现有双端房间上传 srflx 并双方主动探测；正式客户端默认禁用 N2N 数据中继。
 - 前端四套契约测试通过；Rust 编译和双 CGNAT 双机联机待验证。
-- 当前仍使用既有 Controller 信令和单对端会话数据面；通用公共信令池、房主自主控制面、IPv6 和多人虚拟局域网仍待实现。详见 [PUBLIC_STUN_DISCOVERY.md](PUBLIC_STUN_DISCOVERY.md)。
+- Room v2 新开发路径已实现：公共 MQTT 信令池启动/每小时刷新、IPv6 优先和 IPv4 UDP 探测、房主权威 IPAM 与最多 32 人星形虚拟局域网、ML2 连接码；旧 Controller 双端模式并存。五套前端测试通过，Rust/Windows 编译及真实异网测试待完成。详见 [ROOM_V2.md](ROOM_V2.md)。
 
 ## Current Version
 

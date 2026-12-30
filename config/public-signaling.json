@@ -1,0 +1,7 @@
+{
+  "brokers": [
+    "broker.emqx.io:8883",
+    "broker.hivemq.com:8883",
+    "test.mosquitto.org:8886"
+  ]
+}

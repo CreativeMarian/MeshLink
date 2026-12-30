@@ -113,6 +113,9 @@ pub(crate) struct AgentCommand {
 pub(crate) enum CommandKind {
     CreateQuickSession,
     JoinQuickSession { code: String },
+    CreateRoom,
+    JoinRoom { code: String },
+    LeaveRoom,
     CancelSession,
     DisconnectPeer { peer: String },
     CreateFriendInvite { ttl: String, max_uses: i64 },
@@ -239,6 +242,8 @@ pub(crate) struct AgentCore {
     pub controller_url: Mutex<String>,
     pub transport: Arc<DirectLinkTransport>,
     stun_catalog_gate: tokio::sync::Mutex<()>,
+    pub room: crate::room::RoomService,
+    room_gate: tokio::sync::Mutex<()>,
     /// M1-2：N2N 第二 TransportProvider（Supernode 池由 Controller Registry 下发）。
     pub n2n: Arc<N2NTransport>,
     /// M1-2：强制传输路径（Auto / DirectLink / N2N）。
@@ -566,6 +571,9 @@ impl AgentCore {
     }
 
     fn ensure_can_start_session(&self) -> Result<(), (String, String)> {
+        if self.room.is_active() || self.snapshot().state == AgentState::SessionCreating {
+            return Err(("AGENT_BUSY".into(), "已有活动房间或正在创建连接，请先退出".into()));
+        }
         if !self.ready.load(Ordering::Acquire) {
             return Err(("AGENT_NOT_READY".into(), "Agent 尚未完成启动（Controller 连接中）".into()));
         }
@@ -578,12 +586,50 @@ impl AgentCore {
     async fn handle_command(self: Arc<Self>, cmd: AgentCommand) {
         let AgentCommand { id, kind, reply } = cmd;
         let ok = |data: serde_json::Value| Response { id, ok: true, data: Some(data), error: None };
+        // 房间与旧双端会话共享同一虚拟网卡，串行化所有启动/退出入口。
+        let _start_guard = if matches!(&kind, CommandKind::CreateRoom | CommandKind::JoinRoom { .. } | CommandKind::LeaveRoom
+                | CommandKind::CreateQuickSession | CommandKind::JoinQuickSession { .. } | CommandKind::ConnectFriend { .. }
+                | CommandKind::AcceptConnectionRequest { .. } | CommandKind::CancelSession | CommandKind::Shutdown) {
+            Some(self.room_gate.lock().await)
+        } else { None };
         match kind {
+            room_cmd @ (CommandKind::CreateRoom | CommandKind::JoinRoom { .. }) => {
+                // 房间 v2 不依赖 Controller READY。旧双端会话尚在创建/连接时不抢占网卡。
+                let legacy_session = self.session.lock().unwrap().is_some();
+                let legacy_state = self.snapshot().state;
+                if legacy_session || matches!(legacy_state,
+                    AgentState::SessionCreating | AgentState::WaitingForPeer | AgentState::PeerDiscovered |
+                    AgentState::Gathering | AgentState::Punching | AgentState::NoiseHandshake |
+                    AgentState::ConfiguringOverlay | AgentState::Connected | AgentState::Reconnecting)
+                {
+                    let _ = reply.send(error_response(id, "AGENT_BUSY", "请先退出旧版连接"));
+                    return;
+                }
+                let public = self.cfg.auto_stun;
+                let loopback = self.cfg.overlay == OverlayKind::Mock;
+                let stun = self.transport.ranked_stun_servers().into_iter().map(|s| s.address).collect();
+                let overlay = self.new_overlay();
+                let result = match room_cmd {
+                    CommandKind::CreateRoom => self.room.create(self.identity.clone(), overlay, self.cfg.adapter_name.clone(), stun, public, loopback),
+                    CommandKind::JoinRoom { code } => self.room.join(&code, self.identity.clone(), overlay, self.cfg.adapter_name.clone(), stun, public, loopback),
+                    _ => unreachable!(),
+                };
+                let _ = reply.send(match result {
+                    Ok(v) => ok(serde_json::to_value(v).unwrap_or_default()),
+                    Err(e) => error_response(id, "ROOM_START_FAILED", e),
+                });
+            }
+            CommandKind::LeaveRoom => {
+                let core = self.clone();
+                let _ = tokio::task::spawn_blocking(move || core.room.leave()).await;
+                let _ = reply.send(ok(serde_json::to_value(self.room.status()).unwrap_or_default()));
+            }
             CommandKind::CreateQuickSession => {
                 if let Err((code, msg)) = self.ensure_can_start_session() {
                     let _ = reply.send(error_response(id, &code, msg));
                     return;
                 }
+                self.set_state(AgentState::SessionCreating);
                 let core = self.clone();
                 let is_n2n = core.path.lock().unwrap().clone() == PathChoice::N2N;
                 // 同步创建会话：响应本身必须携带 6 位码（用户规格三：UI 显示
@@ -594,11 +640,13 @@ impl AgentCore {
                 let view = match AgentCore::controller_call(move || client.create_session(&cred, &net)).await {
                     Ok(v) => v,
                     Err(e) => {
+                        self.set_state(AgentState::Ready);
                         let _ = reply.send(error_response(id, "SESSION_CREATE_FAILED", format!("{e}")));
                         return;
                     }
                 };
                 let Some(code) = view.code.clone().filter(|c| valid_code(c)) else {
+                    self.set_state(AgentState::Ready);
                     let _ = reply.send(error_response(
                         id,
                         "QUICK_CODE_INVALID_RESPONSE",
@@ -649,6 +697,7 @@ impl AgentCore {
                     let _ = reply.send(error_response(id, &code, msg));
                     return;
                 }
+                self.set_state(AgentState::SessionCreating);
                 let _ = reply.send(ok(serde_json::json!({ "status": "accepted" })));
                 let core = self.clone();
                 tokio::spawn(async move {
@@ -908,6 +957,7 @@ impl AgentCore {
                     let _ = reply.send(error_response(id, &code, msg));
                     return;
                 }
+                self.set_state(AgentState::SessionCreating);
                 let client = self.controller();
                 match client.friend_connect(&self.credential(), &device_id, &self.cfg.network_id) {
                     Ok(view) => {
@@ -916,6 +966,7 @@ impl AgentCore {
                         tokio::spawn(async move { creator_flow_with_view(core, view, true).await });
                     }
                     Err(e) => {
+                        self.set_state(AgentState::Ready);
                         let _ = reply.send(error_response(id, "FRIEND_CONNECT_FAILED", e.to_string()));
                     }
                 }
@@ -925,6 +976,7 @@ impl AgentCore {
                     let _ = reply.send(error_response(id, &code, msg));
                     return;
                 }
+                self.set_state(AgentState::SessionCreating);
                 let client = self.controller();
                 match client.accept_connection_request(&self.credential(), &session_id) {
                     Ok(view) => {
@@ -939,6 +991,7 @@ impl AgentCore {
                         });
                     }
                     Err(e) => {
+                        self.set_state(AgentState::Ready);
                         let _ = reply.send(error_response(id, "ACCEPT_REQUEST_FAILED", e.to_string()));
                     }
                 }
@@ -1064,6 +1117,8 @@ impl AgentCore {
                 }
             }
             CommandKind::Shutdown => {
+                let core = self.clone();
+                let _ = tokio::task::spawn_blocking(move || core.room.leave()).await;
                 self.ready.store(false, Ordering::Release);
                 self.teardown_session("shutdown");
                 let _ = self.transport.stop(Duration::from_secs(2)).await;
@@ -1262,6 +1317,10 @@ impl MeshAgent {
             controller_url: Mutex::new(cfg.controller_url.clone()),
             transport: transport.clone(),
             stun_catalog_gate: tokio::sync::Mutex::new(()),
+            room: crate::room::RoomService::new(Arc::new(crate::room::signal::SignalPool::new(
+                cfg.data_dir.clone(), cfg.overlay == OverlayKind::Wintun,
+            ))),
+            room_gate: tokio::sync::Mutex::new(()),
             n2n: n2n.clone(),
             path: Mutex::new(PathChoice::Auto),
             identity: identity.clone(),
@@ -1296,6 +1355,18 @@ impl MeshAgent {
         {
             let core = core.clone();
             runtime.spawn(async move { startup(core).await });
+        }
+
+        // 公共信令协议服务池：Agent 启动即探测，随后每小时刷新，独立于旧 Controller。
+        if core.room.pool.enabled() {
+            let pool = core.room.pool.clone();
+            runtime.spawn(async move {
+                loop {
+                    let p = pool.clone();
+                    let _ = tokio::task::spawn_blocking(move || p.refresh()).await;
+                    tokio::time::sleep(crate::room::signal::REFRESH_INTERVAL).await;
+                }
+            });
         }
 
         // 公共 STUN 目录更新独立于 Controller 轮询，避免周期刷新延迟心跳。
@@ -1363,6 +1434,11 @@ impl AgentHandle {
                 Response { id, ok: true, data: Some(serde_json::json!({ "peers": peers })), error: None }
             }
             Command::GetDiagnostics => Response { id, ok: true, data: Some(self.build_diagnostics()), error: None },
+            Command::GetRoomStatus => Response { id, ok: true, data: Some(serde_json::to_value(self.core.room.status()).unwrap_or_default()), error: None },
+            Command::GetSignalServices => Response { id, ok: true, data: Some(serde_json::json!({"services":self.core.room.pool.ranked()})), error: None },
+            Command::CreateRoom => self.dispatch(id, CommandKind::CreateRoom),
+            Command::JoinRoom { code } => self.dispatch(id, CommandKind::JoinRoom { code }),
+            Command::LeaveRoom => self.dispatch(id, CommandKind::LeaveRoom),
             Command::JoinQuickSession { code } => {
                 if !valid_code(&code) {
                     return error_response(id, "SESSION_CODE_INVALID", "连接码必须是 6 位数字");
@@ -1491,6 +1567,8 @@ impl AgentHandle {
             "stun": stun,
             "stun_auto_update": core.cfg.auto_stun,
             "stun_services": core.transport.ranked_stun_servers(),
+            "signal_services": core.room.pool.ranked(),
+            "room": { let mut status = core.room.status(); status.code = None; status },
             "data_relay_allowed": core.cfg.allow_data_relay,
             "overlay": overlay_json,
             // M1-2：当前连接实际路径（directlink | n2n | ""）与 N2N 状态。

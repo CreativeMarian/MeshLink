@@ -61,6 +61,8 @@ const S = {
   connState: "STARTING",
   connMeta: { server: "", latency: "" }, // 首页顶部：服务器 + 延迟
   reconnectTimer: null,
+  roomStatus: null,
+  roomBusy: false,
   lastAutoRetry: 0,  // 启动风暴修复：自动重试节流（5s 内只调一次 ensure_agent_running）
   retryBackoff: 0,   // 启动风暴修复：自动重试指数退避（5s→10s→30s→60s 上限，成功后归零）
 };
@@ -654,6 +656,8 @@ async function autoRetryAgent() {
 // 自动重连（经 ensure_agent_running 单例入口）。恢复（READY/CONNECTED）→ 清除断开态。
 // 同时刷新连接延迟。
 async function heartbeat() {
+  if (S.view === "room") { await refreshRoom(); return; }
+  if (S.view === "home") void refreshRoom();
   let r = null;
   try {
     r = await ipcRequest("GetStatus");
@@ -1515,6 +1519,102 @@ async function boot() {
   loadControllerStatus();
   refreshFriends();
   refreshRecent();
+  refreshRoom();
+}
+
+/* ---------------- Room v2 dashboard ---------------- */
+
+const ROOM_STATES = { IDLE:"未连接", STARTING:"正在准备", WAITING:"等待成员", JOINING:"正在建立直连", CONNECTED:"已连接", CLOSED:"已退出", FAILED:"连接失败" };
+function roomEl(id, value) {
+  const el = $(id); if (el) el.textContent = value;
+}
+function roomVisible(id, visible) {
+  const el = $(id); if (el) el.classList.toggle("hidden", !visible);
+}
+function roomList(id, items, render, empty) {
+  const el = $(id); if (!el) return;
+  el.innerHTML = "";
+  if (!items.length) {
+    const p = document.createElement("p"); p.className = id === "room-service-list" ? "signal-empty" : "muted"; p.textContent = empty; el.appendChild(p); return;
+  }
+  for (const item of items) el.appendChild(render(item));
+}
+function roomMemberRow(member) {
+  const row = document.createElement("div"); row.className = "room-member-row";
+  const icon = document.createElement("span"); icon.className = "member-avatar"; icon.textContent = member.path === "房主" ? "主" : "●";
+  const info = document.createElement("div"); const name = document.createElement("strong");
+  name.textContent = member.path === "房主" ? "房主" : String(member.id || "成员").slice(0, 12);
+  const ip = document.createElement("span"); ip.textContent = String(member.ip || "--");
+  info.appendChild(name); info.appendChild(ip);
+  const path = document.createElement("span"); path.className = "path-tag"; path.textContent = member.path || "直连";
+  row.appendChild(icon); row.appendChild(info); row.appendChild(path); return row;
+}
+function roomServiceRow(service) {
+  const row = document.createElement("div"); row.className = "signal-service-row";
+  const address = document.createElement("span"); address.textContent = service.address || "--";
+  const rtt = document.createElement("strong"); const ms = Number(service.rtt_ms); rtt.textContent = Number.isFinite(ms) ? ms.toFixed(0) + " ms" : "--";
+  row.appendChild(address); row.appendChild(rtt); return row;
+}
+function renderRoom(v) {
+  if (!v || typeof v.state !== "string") return;
+  S.roomStatus = v;
+  const active = !!v.active;
+  const members = Array.isArray(v.members) ? v.members : [];
+  const online = Array.isArray(v.signals) ? v.signals : [];
+  const services = Array.isArray(v.signal_pool) ? [...v.signal_pool].sort((a,b) => Number(a.rtt_ms)-Number(b.rtt_ms)) : [];
+  roomVisible("room-live", active); roomVisible("room-idle", !active); roomVisible("room-idle-services", !active);
+  roomVisible("room-code-panel", active && v.role === "host" && !!v.code);
+  roomEl("room-title", active ? (v.role === "host" ? "我的房间" : "已加入的房间") : "你的虚拟局域网");
+  roomEl("room-subtitle", active ? "房主控制成员与虚拟网络，游戏数据端到端直连。" : "创建房间，或输入房主的连接码。");
+  roomEl("room-status-text", ROOM_STATES[v.state] || v.state);
+  roomEl("room-member-count", String(members.length));
+  roomEl("room-capacity", "最多 " + (v.max_members || 32) + " 人");
+  roomEl("room-local-ip", v.local_ip || "--");
+  roomEl("room-role", v.role === "host" ? "房主 · 服务端" : v.role === "client" ? "成员 · 客户端" : "--");
+  roomEl("room-path", v.path || (active ? "检测中" : "--"));
+  roomEl("room-ipv6", v.ipv6_available ? "IPv6 候选可用" : "未检测到 IPv6 候选");
+  roomEl("room-signal-count", String(online.length));
+  roomEl("room-signal-status", online.length ? "信令已连接 · " + online.length + " 个服务" : active ? "尚无已连接信令 · 尝试直接连接" : "等待检测");
+  const homeCount = $("home-room-count");
+  if (homeCount) { homeCount.textContent = String(members.length); const cap = document.createElement("span"); cap.textContent = " / " + (v.max_members || 32); homeCount.appendChild(cap); }
+  roomEl("home-room-summary", active ? (ROOM_STATES[v.state] || v.state) : "暂无活动房间");
+  const code = $("room-code"); if (code && code.value !== (v.code || "")) code.value = v.code || "";
+  roomList("room-members", members, roomMemberRow, "等待其他成员加入...");
+  roomList("room-service-list", services, roomServiceRow, "尚无实测可用服务");
+  roomList("room-idle-service-list", services, roomServiceRow, "尚无实测可用服务");
+  if (v.error) { roomEl("room-error", v.error); roomVisible("room-error", true); }
+  else { roomVisible("room-error", false); }
+}
+async function refreshRoom() {
+  if (S.roomBusy) return;
+  try { renderRoom(await send("GetRoomStatus")); }
+  catch (e) { if (S.view === "room") { roomEl("room-error", "房间服务暂不可用：" + formatError(e)); roomVisible("room-error", true); } }
+}
+async function openRoom(mode) {
+  show("room"); await refreshRoom();
+  if (mode === "join" && $("room-join-code")) $("room-join-code").focus();
+}
+async function startRoom(mode) {
+  if (S.roomBusy) return;
+  const code = ($("room-join-code")?.value || "").trim();
+  if (mode === "join" && !(code.startsWith("ML2-") || code.startsWith("meshlink://room/"))) {
+    roomEl("room-error", "请粘贴完整的 ML2 房间连接码。"); roomVisible("room-error", true); return;
+  }
+  S.roomBusy = true;
+  const create = $("room-create"), join = $("room-join");
+  if (create) create.disabled = true; if (join) join.disabled = true;
+  roomVisible("room-error", false);
+  try {
+    renderRoom(await send(mode === "host" ? "CreateRoom" : "JoinRoom", mode === "join" ? {code} : undefined));
+  } catch (e) { roomEl("room-error", formatError(e)); roomVisible("room-error", true); }
+  finally { S.roomBusy = false; if (create) create.disabled = false; if (join) join.disabled = false; }
+}
+async function leaveRoom() {
+  if (S.roomBusy) return;
+  S.roomBusy = true;
+  try { renderRoom(await send("LeaveRoom")); }
+  catch (e) { roomEl("room-error", formatError(e)); roomVisible("room-error", true); }
+  finally { S.roomBusy = false; }
 }
 
 /* ---------------- 事件绑定 ---------------- */
@@ -1527,6 +1627,7 @@ document.querySelectorAll(".nav-btn").forEach((b) => {
     if (v === "devices") refreshDevices();
     if (v === "settings") { syncControllerModeUI(); loadControllerStatus(); }
     if (v === "home") refreshRecent();
+    if (v === "room") refreshRoom();
   });
 });
 
@@ -1544,6 +1645,13 @@ async function loadControllerStatus() {
   } catch { /* 忽略 */ }
 }
 
+$("btn-new-room").addEventListener("click", async () => { await openRoom("host"); if (!S.roomStatus?.active) startRoom("host"); });
+$("btn-enter-room").addEventListener("click", () => openRoom("join"));
+$("btn-open-room").addEventListener("click", () => openRoom());
+$("room-create").addEventListener("click", () => startRoom("host"));
+$("room-join").addEventListener("click", () => startRoom("join"));
+$("room-leave").addEventListener("click", leaveRoom);
+$("room-copy").addEventListener("click", async () => { if (S.roomStatus?.code) { await copyText(S.roomStatus.code); toast("房间连接码已复制"); } });
 $("btn-create").addEventListener("click", startCreate);
 $("btn-join").addEventListener("click", () => { hideError($("join-error")); $("join-code").value = ""; show("join"); });
 $("btn-invite-2").addEventListener("click", openInviteModal);

@@ -14,6 +14,7 @@ pub mod agent;
 pub mod icmp;
 pub mod overlay;
 pub mod runtime;
+pub mod room;
 pub mod state;
 mod stun_catalog;
 

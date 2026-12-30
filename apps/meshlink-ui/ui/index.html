@@ -16,6 +16,7 @@
       </div>
       <nav class="topnav">
         <button class="nav-btn active" data-view="home">首页</button>
+        <button class="nav-btn" data-view="room">房间</button>
         <button class="nav-btn" data-view="friends">好友</button>
         <button class="nav-btn" data-view="devices">设备</button>
         <button class="nav-btn" data-view="settings">设置</button>
@@ -25,7 +26,7 @@
 
     <!-- 连接服务不可达横幅（用户化：不显示技术术语） -->
     <div id="ctl-err" class="ctl-err hidden">
-      <div class="ctl-err-title">网络服务未启动</div>
+      <div class="ctl-err-title">旧版连接服务未启动</div>
       <div class="ctl-err-addr">当前地址：<span class="mono" id="ctl-err-url">--</span></div>
       <div class="ctl-err-actions">
         <button id="btn-ctl-retry" class="btn btn-primary btn-sm">重新连接</button>
@@ -35,6 +36,29 @@
 
     <!-- ============ 首页 ============ -->
     <section id="view-home" class="view active">
+      <div class="home-heading">
+        <div><h1>虚拟局域网</h1><p>创建房间成为房主，或输入连接码加入其他房间。</p></div>
+        <span class="mode-pill"><span class="mode-dot"></span> P2P 直连</span>
+      </div>
+      <div class="room-home-grid">
+        <article class="room-launch-card host-launch">
+          <div class="launch-icon" aria-hidden="true">＋</div>
+          <div><p class="launch-label">作为房主</p><h2>创建房间</h2><p>你掌控房间，分享连接码邀请其他用户。</p></div>
+          <button id="btn-new-room" class="launch-button" type="button">创建房间 <span aria-hidden="true">↗</span></button>
+        </article>
+        <article class="room-launch-card guest-launch">
+          <div class="launch-icon" aria-hidden="true">↳</div>
+          <div><p class="launch-label">作为成员</p><h2>加入房间</h2><p>粘贴房主发送的连接码，进入同一虚拟局域网。</p></div>
+          <button id="btn-enter-room" class="launch-button" type="button">输入连接码 <span aria-hidden="true">↗</span></button>
+        </article>
+        <article class="room-home-summary glass-panel">
+          <p class="panel-heading">我的房间</p>
+          <div class="big-stat" id="home-room-count">0<span> / 32</span></div>
+          <p id="home-room-summary">暂无活动房间</p>
+          <button id="btn-open-room" class="text-action" type="button">查看详情 <span aria-hidden="true">↗</span></button>
+        </article>
+      </div>
+      <div class="legacy-heading"><p>兼容旧版双人连接</p><span>原有好友与设备功能</span></div>
       <div class="status-line">
         <span id="status-pill" class="dot dot-gray"></span>
         <div class="status-main">
@@ -51,7 +75,7 @@
       </div>
       <!-- 首次启动无连接配置：明确提示选择创建/加入（用户化，不暴露技术术语） -->
       <div id="home-noconfig" class="ctl-err hidden">
-        <div class="ctl-err-title">网络服务未启动</div>
+        <div class="ctl-err-title">旧版连接服务未启动</div>
         <div class="ctl-err-addr">请选择「创建连接」发起网络，或「加入连接」进入别人的网络。</div>
         <div class="ctl-err-actions">
           <button id="btn-noconfig-settings" class="btn btn-primary btn-sm">去设置</button>
@@ -86,6 +110,55 @@
         <div id="home-recent" class="recent-list"><span class="muted">暂无最近连接</span></div>
       </div>
       <p class="home-hint">需要邀请好友时，请到「好友」页使用邀请功能。</p>
+    </section>
+
+    <!-- ============ Room v2 多人房间 ============ -->
+    <section id="view-room" class="view">
+      <div class="room-header">
+        <div><p class="eyebrow">MeshLink 房间</p><h1 id="room-title">你的虚拟局域网</h1><p id="room-subtitle">创建房间，或输入房主的连接码。</p></div>
+        <span class="mode-pill" id="room-status-pill"><span class="mode-dot"></span><span id="room-status-text">未连接</span></span>
+      </div>
+      <div id="room-idle" class="room-idle-grid">
+        <article class="room-launch-card host-launch">
+          <div class="launch-icon" aria-hidden="true">＋</div><div><h2>创建房间</h2><p>你将成为服务端，负责成员和虚拟 IP 分配。</p></div>
+          <button id="room-create" class="launch-button" type="button">立即创建 <span aria-hidden="true">↗</span></button>
+        </article>
+        <article class="glass-panel join-panel">
+          <h2>加入房间</h2>
+          <label for="room-join-code">房主的连接码</label>
+          <textarea id="room-join-code" class="room-textarea" rows="3" maxlength="8192" spellcheck="false" placeholder="粘贴 ML2- 开头的连接码"></textarea>
+          <button id="room-join" type="button" class="btn btn-primary">连接房间</button>
+        </article>
+      </div>
+      <article id="room-idle-services" class="glass-panel idle-services"><div class="panel-title-row"><div><h2>可用公共信令</h2><p>启动自动探测，按延迟从低到高排列。</p></div><span class="mode-pill"><span class="mode-dot"></span>自动更新</span></div><div id="room-idle-service-list" class="room-service-list"><p class="muted">正在探测服务...</p></div></article>
+      <div id="room-live" class="room-layout hidden">
+        <div class="room-main-col">
+          <div class="room-metrics">
+            <article class="glass-panel metric-panel"><span>房间成员</span><div class="big-stat" id="room-member-count">0</div><small id="room-capacity">最多 32 人</small></article>
+            <article class="glass-panel metric-panel"><span>本机虚拟 IP</span><div class="metric-ip" id="room-local-ip">--</div><small id="room-role">--</small></article>
+            <article class="glass-panel metric-panel"><span>连接路径</span><div class="metric-ip" id="room-path">--</div><small id="room-ipv6">正在检测</small></article>
+          </div>
+          <article id="room-code-panel" class="glass-panel invite-panel hidden">
+            <div class="panel-title-row"><div><h2>房间连接码</h2><p>复制发给成员，此房间由你管理。</p></div><button id="room-copy" class="btn btn-primary btn-sm" type="button">复制连接码</button></div>
+            <textarea id="room-code" class="room-textarea room-code" rows="3" readonly spellcheck="false" aria-label="房间连接码"></textarea>
+          </article>
+          <article class="glass-panel members-panel">
+            <div class="panel-title-row"><h2>房间成员</h2><span class="muted">实时连接状态</span></div>
+            <div id="room-members" class="room-members"><p class="muted">等待其他成员加入...</p></div>
+          </article>
+        </div>
+        <aside class="room-service-panel">
+          <div class="panel-title-row"><div><p>连接服务</p><h2>公共信令</h2></div><div class="service-icon" aria-hidden="true">↗</div></div>
+          <div class="service-big" id="room-signal-count">0</div>
+          <p id="room-signal-status">正在探测服务</p>
+          <div class="signal-divider"></div>
+          <p class="signal-label">可用服务 · 延迟排序</p>
+          <div id="room-service-list" class="room-service-list"><p class="signal-empty">等待实测结果</p></div>
+          <div class="direct-note">游戏数据仅通过 P2P 传输，其他成员间的数据由房主转发。</div>
+          <button id="room-leave" class="leave-room-button" type="button">退出房间</button>
+        </aside>
+      </div>
+      <div id="room-error" class="error-banner hidden" role="alert"></div>
     </section>
 
     <!-- ============ 创建（等待好友加入）============ -->

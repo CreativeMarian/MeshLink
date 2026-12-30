@@ -1,0 +1,68 @@
+// Room v2 UI contract: actual app.js with a mocked Tauri IPC transport.
+"use strict";
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const path = require("node:path");
+const vm = require("node:vm");
+const markup = fs.readFileSync(path.join(__dirname, "../ui/index.html"), "utf8");
+const css = fs.readFileSync(path.join(__dirname, "../ui/style.css"), "utf8");
+const source = fs.readFileSync(path.join(__dirname, "../ui/app.js"), "utf8");
+const ids = [...markup.matchAll(/\bid="([^"]+)"/g)].map(x=>x[1]);
+assert.equal(new Set(ids).size, ids.length, "HTML IDs must be unique");
+for (const id of ["room-create","room-join","room-copy","room-leave","room-members","room-service-list","room-idle-services","btn-new-room","btn-enter-room"]) assert(ids.includes(id), id);
+assert(css.includes(".room-service-panel") && css.includes("@media(max-width:650px)"), "responsive dashboard CSS");
+function el(id) {
+  const set = new Set(), node = {id, children:[], dataset:{}, style:{}, value:"", disabled:false,
+    classList:{add:c=>set.add(c),remove:c=>set.delete(c),contains:c=>set.has(c),toggle:(c,v)=>v===undefined?(set.has(c)?(set.delete(c),false):(set.add(c),true)):(v?(set.add(c),true):(set.delete(c),false))},
+    addEventListener(type,cb){this[type]=cb;}, appendChild(n){this.children.push(n);return n;}, querySelector:()=>null,querySelectorAll:()=>[],setAttribute(){},focus(){},select(){},remove(){}};
+  let txt="",html="";
+  Object.defineProperties(node,{textContent:{get(){return txt;},set(v){txt=String(v);this.children=[];}},innerHTML:{get(){return html;},set(v){html=String(v);this.children=[];}}});
+  return node;
+}
+const elements = Object.create(null), get = id=>elements[id] ||= el(id);
+const calls = [];
+let room = {active:false,state:"IDLE",max_members:32,signal_pool:[{address:"slow.example:8883",rtt_ms:60},{address:"fast.example:8883",rtt_ms:18}]};
+const host = {active:true,state:"CONNECTED",role:"host",code:"ML2-example",local_ip:"10.89.3.1",max_members:32,
+  ipv6_available:true,path:"房主直连",members:[{id:"h",ip:"10.89.3.1",path:"房主"},{id:"g",ip:"10.89.3.2",path:"IPv6"}],
+  signal_pool:room.signal_pool,signals:["fast.example:8883"]};
+const sandbox={console,setTimeout:()=>1,clearTimeout(){},setInterval:()=>1,clearInterval(){},navigator:{clipboard:undefined},confirm:()=>true,
+  window:{__MESHLINK_TEST__:{},__TAURI__:{core:{invoke:async(name,args)=>{
+    if(name==="ipc_request"){calls.push([args.cmd,args.payload]);switch(args.cmd){
+      case "GetRoomStatus":return {ok:true,data:room};
+      case "CreateRoom":room=host;return {ok:true,data:room};
+      case "JoinRoom":room={...host,role:"client",code:null,local_ip:"10.89.3.2"};return {ok:true,data:room};
+      case "LeaveRoom":room={active:false,state:"IDLE"};return {ok:true,data:room};
+    }}
+    return {ok:true,data:[]};
+  }},event:{listen:async()=>()=>{}}}},
+  document:{getElementById:get,createElement:el,querySelectorAll:()=>[],querySelector:()=>null,addEventListener(){},documentElement:{},body:{appendChild(){}},execCommand:()=>true}};
+sandbox.window.document=sandbox.document;sandbox.globalThis=sandbox;vm.createContext(sandbox);vm.runInContext(source,sandbox);
+(async()=>{
+  await new Promise(r=>setImmediate(r));
+  await sandbox.openRoom("host");
+  assert.equal(get("room-idle-service-list").children[0].children[0].textContent,"fast.example:8883");
+  await sandbox.startRoom("host");
+  assert(calls.some(([cmd])=>cmd==="CreateRoom"));
+  assert.equal(get("room-code").value,"ML2-example");
+  assert.equal(get("room-member-count").textContent,"2");
+  assert.equal(get("room-signal-count").textContent,"1");
+  assert.equal(get("room-role").textContent,"房主 · 服务端");
+  assert.equal(get("room-service-list").children[0].children[1].textContent,"18 ms");
+  assert(!get("room-live").classList.contains("hidden"));
+  assert(get("room-idle-services").classList.contains("hidden"));
+  await sandbox.leaveRoom();
+  assert(get("room-live").classList.contains("hidden"));
+  get("room-join-code").value="invalid";
+  await sandbox.startRoom("join");
+  assert(!calls.some(([cmd])=>cmd==="JoinRoom"));
+  assert(!get("room-error").classList.contains("hidden"));
+  get("room-join-code").value="ML2-example";
+  await sandbox.startRoom("join");
+  assert(calls.some(([cmd,p])=>cmd==="JoinRoom"&&p.code==="ML2-example"));
+  assert(get("room-code-panel").classList.contains("hidden"));
+  assert.equal(get("room-role").textContent,"成员 · 客户端");
+  room={...room,active:false,state:"FAILED",error:"直连超时"};
+  await sandbox.refreshRoom();
+  assert.equal(get("room-error").textContent,"直连超时");
+  console.log("ROOM UI CONTRACT TESTS PASS");
+})().catch(e=>{console.error(e);process.exitCode=1;});
