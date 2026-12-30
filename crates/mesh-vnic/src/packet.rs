@@ -18,6 +18,8 @@ use mesh_common::ErrorCode;
 pub enum PacketDisposition {
     /// AcceptIpv4Unicast：合法 IPv4 单播，进入上层路由/队列。附带 header 摘要。
     AcceptIpv4Unicast(PacketInfo),
+    /// Valid IPv4 limited-broadcast or multicast, enabled only for the room data plane.
+    AcceptIpv4Group(PacketInfo),
     /// UnsupportedIpv6：IPv6 包（version==6）。v1 只跑 IPv4 overlay，不视为错误。
     UnsupportedIpv6,
     /// UnsupportedMulticast：IPv4/IPv6 组播 / 广播（224.0.0.0/4、255.255.255.255、
@@ -66,7 +68,7 @@ impl PacketDisposition {
     /// Accept 变体返回 None（不应计入 rx drop 计数器）。
     pub fn rx_drop_key(&self) -> Option<&'static str> {
         Some(match self {
-            Self::AcceptIpv4Unicast(_) => return None,
+            Self::AcceptIpv4Unicast(_) | Self::AcceptIpv4Group(_) => return None,
             Self::UnsupportedIpv6 => "unsupported_ipv6",
             Self::UnsupportedMulticast => "unsupported_multicast",
             Self::MalformedIpv4(_) => "malformed_ipv4",
@@ -125,7 +127,10 @@ pub struct PacketInfo {
 /// - dst == 255.255.255.255 → 同上
 /// - IPv6（version==6）→ UnsupportedIpv6
 /// - version 非 4/6 → Malformed(UnsupportedVersion)
-pub fn classify(buf: &[u8]) -> PacketDisposition {
+pub fn classify(buf: &[u8]) -> PacketDisposition { classify_with_group(buf,false) }
+
+/// Room mode explicitly enables IPv4 group packets; legacy callers retain the old policy.
+pub(crate) fn classify_with_group(buf:&[u8],allow_group:bool)->PacketDisposition {
     use PacketDisposition::*;
     use MalformedKind::*;
     if buf.len() < 1 {
@@ -161,24 +166,27 @@ pub fn classify(buf: &[u8]) -> PacketDisposition {
     // 组播/广播：D 类地址范围 224.0.0.0/4（高 4 位 = 1110 = 0xE）
     let is_mcast = (dst[0] & 0xF0) == 0xE0;
     let is_bcast = dst == [255, 255, 255, 255];
-    if is_mcast || is_bcast {
-        return UnsupportedMulticast;
-    }
-    AcceptIpv4Unicast(PacketInfo {
+    if (is_mcast || is_bcast) && !allow_group { return UnsupportedMulticast; }
+    let info=PacketInfo {
         header_len,
         total_len,
         protocol: buf[9],
         src: [buf[12], buf[13], buf[14], buf[15]],
         dst,
-    })
+    };
+    if is_mcast||is_bcast{AcceptIpv4Group(info)}else{AcceptIpv4Unicast(info)}
 }
 
 /// 兼容旧接口（旧 VnicError::PacketInvalid.reason + 测试使用）：
 /// 把新 Disposition 的 Malformed/Unsupported 分支映射回旧 Result<PacketInfo,PacketRejectReason>。
 #[allow(deprecated)]
 pub fn validate_ipv4(buf: &[u8]) -> Result<PacketInfo, PacketRejectReason> {
-    match classify(buf) {
-        PacketDisposition::AcceptIpv4Unicast(i) => Ok(i),
+    validate_ipv4_with_group(buf,false)
+}
+#[allow(deprecated)]
+pub(crate) fn validate_ipv4_with_group(buf:&[u8],allow_group:bool)->Result<PacketInfo,PacketRejectReason>{
+    match classify_with_group(buf,allow_group) {
+        PacketDisposition::AcceptIpv4Unicast(i) | PacketDisposition::AcceptIpv4Group(i) => Ok(i),
         PacketDisposition::UnsupportedIpv6
         | PacketDisposition::UnsupportedMulticast
         | PacketDisposition::PolicyDrop => Err(PacketRejectReason::UnsupportedIpVersion),
@@ -451,5 +459,23 @@ mod tests {
         let mut tcp = build_v4(6, 8, 5);
         tcp[20] = 0x50;
         assert!(icmp_echo_reply(&tcp).is_none(), "TCP 包不得误构造 reply");
+    }
+}
+
+#[cfg(test)]
+mod room_group_tests {
+    use super::*;
+    #[test]
+    fn room_allows_group_packets_without_changing_legacy_policy(){
+        let mut p=vec![0u8;28];p[0]=0x45;p[2..4].copy_from_slice(&28u16.to_be_bytes());p[9]=17;p[12..16].copy_from_slice(&[10,89,1,2]);
+        for dst in [[255,255,255,255],[239,255,255,250]]{
+            p[16..20].copy_from_slice(&dst);
+            assert_eq!(classify(&p),PacketDisposition::UnsupportedMulticast);
+            assert!(matches!(classify_with_group(&p,true),PacketDisposition::AcceptIpv4Group(_)));
+            assert!(validate_ipv4_with_group(&p,true).is_ok());
+            assert!(validate_ipv4(&p).is_err());
+        }
+        p[2..4].copy_from_slice(&100u16.to_be_bytes());
+        assert!(validate_ipv4_with_group(&p,true).is_err());
     }
 }

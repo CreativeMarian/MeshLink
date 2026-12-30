@@ -1555,6 +1555,8 @@ impl AgentHandle {
                 ),
             }
         };
+        let mut room_status = core.room.status();
+        room_status.code = None;
         serde_json::json!({
             "state": snap.state,
             "state_user_facing": snap.user_facing,
@@ -1568,7 +1570,7 @@ impl AgentHandle {
             "stun_auto_update": core.cfg.auto_stun,
             "stun_services": core.transport.ranked_stun_servers(),
             "signal_services": core.room.pool.ranked(),
-            "room": { let mut status = core.room.status(); status.code = None; status },
+            "room": room_status,
             "data_relay_allowed": core.cfg.allow_data_relay,
             "overlay": overlay_json,
             // M1-2：当前连接实际路径（directlink | n2n | ""）与 N2N 状态。

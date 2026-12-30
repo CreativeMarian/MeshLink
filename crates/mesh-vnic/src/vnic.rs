@@ -30,7 +30,7 @@ use crate::api::{
 };
 use crate::error::VnicError;
 use crate::packet::{
-    classify, icmp_checksum, validate_ipv4, PacketBuffer, PacketDisposition, PacketRejectReason,
+    classify_with_group, icmp_checksum, validate_ipv4_with_group, PacketBuffer, PacketDisposition, PacketRejectReason,
 };
 use crate::session::WintunSession;
 use config_manager::VnicParams;
@@ -200,7 +200,7 @@ impl Counters {
     pub(crate) fn record_rx_drop(&self, d: &PacketDisposition) {
         use PacketDisposition::*;
         match d {
-            AcceptIpv4Unicast(_) => {} // 不计数
+            AcceptIpv4Unicast(_) | AcceptIpv4Group(_) => {} // 不计数
             UnsupportedIpv6 => {
                 self.rx_dropped_unsupported_ipv6.fetch_add(1, Ordering::Relaxed);
             }
@@ -311,6 +311,7 @@ pub struct MeshVnic {
     workers: Option<Workers>, // 最先 join
     counters: Arc<Counters>,
     config: VnicConfig,
+    allow_group:bool,
     /// 接口 LUID（with_library 成功后填充）
     luid: Option<u64>,
     /// 本会话经 `add_peer_route` 安装的对端 Overlay IP /32 路由
@@ -324,16 +325,22 @@ impl MeshVnic {
     /// 加载默认路径 DLL 并启动 VNIC（生产入口）。
     pub fn create(config: VnicConfig) -> Result<Self, VnicError> {
         let library = Arc::new(WintunLibrary::load_default()?);
-        Self::with_library(library, config)
+        Self::with_library(library, config,false)
+    }
+
+    /// Room v2 explicitly opts into IPv4 group frames; no default/multicast route is installed.
+    pub fn create_room(config:VnicConfig)->Result<Self,VnicError>{
+        let library=Arc::new(WintunLibrary::load_default()?);
+        Self::with_library(library,config,true)
     }
 
     /// 显式注入 DLL 路径（测试/开发）。
     pub fn create_with_dll(dll: &std::path::Path, config: VnicConfig) -> Result<Self, VnicError> {
         let library = Arc::new(WintunLibrary::load(dll)?);
-        Self::with_library(library, config)
+        Self::with_library(library, config,false)
     }
 
-    fn with_library(library: Arc<WintunLibrary>, config: VnicConfig) -> Result<Self, VnicError> {
+    fn with_library(library: Arc<WintunLibrary>, config: VnicConfig,allow_group:bool) -> Result<Self, VnicError> {
         // 0. M0-3.1-1 系统级单 Owner 互斥（V-04 事故前置防御）：
         //    在 **任何** WintunCreateAdapter 调用前先持锁。失败：立即返回 AdapterLockedByOtherProcess，
         //    绝不调用 Wintun DLL（防并发同名 Create → stale handle 段错误 → 内核全局损坏）。
@@ -391,6 +398,7 @@ impl MeshVnic {
             Arc::clone(&shutdown_flag),
             rx_send,
             Arc::clone(&counters),
+            allow_group,
         );
         let tx_worker = spawn_tx_worker(Arc::clone(&session), tx_recv, Arc::clone(&counters));
 
@@ -412,6 +420,7 @@ impl MeshVnic {
             workers: Some(Workers { rx: Some(rx_worker), tx: Some(tx_worker) }),
             counters,
             config,
+            allow_group,
             luid: Some(luid.0),
             peer_routes: Mutex::new(Vec::new()),
             lock_recovered_from_abandoned,
@@ -537,7 +546,7 @@ impl MeshVnic {
             self.counters.tx_dropped_invalid.fetch_add(1, Ordering::Relaxed);
             return Err(VnicError::PacketInvalid { reason: PacketRejectReason::TooLong });
         }
-        if let Err(reason) = validate_ipv4(&packet) {
+        if let Err(reason) = validate_ipv4_with_group(&packet,self.allow_group) {
             self.counters.tx_dropped_invalid.fetch_add(1, Ordering::Relaxed);
             tracing::debug!(target: "vnic", "TX 非法包丢弃: {reason:?} len={}", packet.len());
             return Err(VnicError::PacketInvalid { reason });
@@ -670,6 +679,7 @@ fn spawn_rx_worker(
     shutdown_flag: Arc<AtomicBool>,
     rx_send: mpsc::SyncSender<PacketBuffer>,
     counters: Arc<Counters>,
+    allow_group:bool,
 ) -> std::thread::JoinHandle<()> {
     std::thread::Builder::new()
         .name("vnic-rx".into())
@@ -704,8 +714,8 @@ fn spawn_rx_worker(
                                    // 之后 buf 是我们的内存，与 Wintun ring 完全无关。
 
                         // --- classify 按 M0-3.1-3 四分类落 counter ---
-                        match classify(&buf) {
-                            PacketDisposition::AcceptIpv4Unicast(_) => {
+                        match classify_with_group(&buf,allow_group) {
+                            PacketDisposition::AcceptIpv4Unicast(_) | PacketDisposition::AcceptIpv4Group(_) => {
                                 counters.rx_packets.fetch_add(1, Ordering::Relaxed);
                                 counters.rx_bytes.fetch_add(len, Ordering::Relaxed);
                                 // RX 背压：try_send + 短轮询；每 10ms 检查 shutdown

@@ -93,7 +93,7 @@ pub enum Signal {
     Full { guest:String, request:String },
 }
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub struct Member { pub id:String, pub ip:Ipv4Addr, pub path:String }
+pub struct Member { pub id:String, pub ip:Ipv4Addr, pub path:String, #[serde(default)] pub rtt_ms:Option<f64> }
 
 pub const READY:u8=1;
 pub const WELCOME:u8=2;
@@ -101,6 +101,8 @@ pub const KEEPALIVE:u8=3;
 pub const DATA:u8=4;
 pub const MEMBERS:u8=5;
 pub const LEAVE:u8=6;
+pub const PATH_PROBE:u8=7;
+pub const PATH_ACK:u8=8;
 #[derive(Serialize, Deserialize)]
 pub struct Welcome { pub guest:Ipv4Addr, pub host:Ipv4Addr, pub subnet:Ipv4Addr, pub members:Vec<Member> }
 pub fn address(subnet:Ipv4Addr,slot:u8)->Ipv4Addr {let [a,b,c,_]=subnet.octets();Ipv4Addr::new(a,b,c,slot)}

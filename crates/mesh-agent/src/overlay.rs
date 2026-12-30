@@ -34,6 +34,8 @@ pub struct OverlayConfig {
 pub trait OverlayBackend: Send {
     /// 创建/配置 Overlay 接口 + 本机 IP（幂等：已 up 时返回 Ok）。
     fn bring_up(&mut self, cfg: OverlayConfig) -> Result<(), MeshError>;
+    /// Room-specific group traffic policy. Mock and custom backends can keep their existing behavior.
+    fn bring_up_room(&mut self,cfg:OverlayConfig)->Result<(),MeshError>{self.bring_up(cfg)}
     /// 注入一个 L3 包到本机协议栈（下行：Noise 解密后）。
     fn send_packet(&self, pkt: &[u8]) -> Result<(), MeshError>;
     /// 取走本机协议栈要发出的一个 L3 包（上行：加密发送前）；`Ok(None)` = 暂无。
@@ -77,8 +79,8 @@ impl WintunOverlay {
     }
 }
 
-impl OverlayBackend for WintunOverlay {
-    fn bring_up(&mut self, cfg: OverlayConfig) -> Result<(), MeshError> {
+impl WintunOverlay {
+    fn bring_up_with_group(&mut self, cfg: OverlayConfig, allow_group:bool) -> Result<(), MeshError> {
         if self.vnic.as_ref().is_some_and(|v| v.is_running()) {
             return Ok(()); // 幂等
         }
@@ -95,13 +97,17 @@ impl OverlayBackend for WintunOverlay {
             shutdown_timeout: Duration::from_secs(5),
             requested_guid: None, // M0 模式 A（同名复用即 crash recovery）
         };
-        let vnic = mesh_vnic::MeshVnic::create(vnic_cfg)
+        let vnic = if allow_group { mesh_vnic::MeshVnic::create_room(vnic_cfg) }else{mesh_vnic::MeshVnic::create(vnic_cfg)}
             .map_err(|e| overlay_err("Wintun Overlay 启动失败", e))?;
         self.ip = Some(cfg.local_ip);
         self.vnic = Some(vnic);
         Ok(())
     }
 
+}
+impl OverlayBackend for WintunOverlay {
+    fn bring_up(&mut self,cfg:OverlayConfig)->Result<(),MeshError>{self.bring_up_with_group(cfg,false)}
+    fn bring_up_room(&mut self,cfg:OverlayConfig)->Result<(),MeshError>{self.bring_up_with_group(cfg,true)}
     fn send_packet(&self, pkt: &[u8]) -> Result<(), MeshError> {
         let v = self.vnic.as_ref().ok_or_else(|| {
             MeshError::new(ErrorCode::VnicOverlaySetupFailed, "Overlay 未启动（Wintun）")

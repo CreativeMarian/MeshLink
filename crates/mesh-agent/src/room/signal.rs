@@ -2,7 +2,7 @@
 //! 各 broker 数据独立；同一房间同时订阅邀请中列出的服务，重复信令由房主幂等处理。
 use controller_client::Client;
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{HashSet,HashMap};
 use std::io::{self, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::path::PathBuf;
@@ -242,46 +242,84 @@ fn probe(address: &str) -> io::Result<f64> {
     Err(invalid("信令发布回环超时"))
 }
 
+const MAX_ACTIVE_BROKERS:usize=MAX_ROOM_BROKERS*2;
+struct BrokerWorker{
+    sender:mpsc::SyncSender<Vec<u8>>,
+    stop:Arc<AtomicBool>,
+    thread:std::thread::JoinHandle<()>,
+}
 pub struct SignalBus {
-    tx: Vec<mpsc::SyncSender<Vec<u8>>>,
-    pub rx: mpsc::Receiver<Vec<u8>>,
-    stop: Arc<AtomicBool>,
-    online: Arc<Mutex<HashSet<String>>>,
+    anchors:Vec<String>,
+    workers:HashMap<String,BrokerWorker>,
+    incoming:mpsc::SyncSender<Vec<u8>>,
+    pub rx:mpsc::Receiver<Vec<u8>>,
+    stop:Arc<AtomicBool>,
+    online:Arc<Mutex<HashSet<String>>>,
+    topic:String,
 }
 impl SignalBus {
-    pub fn start(brokers: &[String], topic: String, stop: Arc<AtomicBool>) -> Self {
-        let (incoming,rx) = mpsc::sync_channel(128);
-        let online = Arc::new(Mutex::new(HashSet::new()));
-        let mut senders = Vec::new();
-        for addr in brokers.iter().filter(|s| valid_broker(s)).take(MAX_ROOM_BROKERS) {
-            let (tx,outgoing) = mpsc::sync_channel(32);
-            let (addr,topic,incoming,worker_stop,status) = (addr.clone(),topic.clone(),incoming.clone(),stop.clone(),online.clone());
-            let _ = std::thread::Builder::new().name("room-signal".into()).spawn(move || {
+    pub fn start(brokers:&[String],topic:String,stop:Arc<AtomicBool>)->Self{
+        let (incoming,rx)=mpsc::sync_channel(128);
+        let anchors=broker_targets(brokers,&[]);
+        let mut bus=Self{anchors,workers:HashMap::new(),incoming,rx,stop,online:Arc::new(Mutex::new(HashSet::new())),topic};
+        bus.reconcile(&[]);
+        bus
+    }
+    /// Keep invite anchors so old copies of the code remain usable. On a refreshed catalog,
+    /// connect up to three additional currently selected brokers and retire obsolete non-anchors.
+    /// Both peers use their independently refreshed catalog as a common discovery fallback.
+    pub fn reconcile(&mut self,preferred:&[String]){
+        let desired=broker_targets(&self.anchors,preferred);
+        self.workers.retain(|address,worker|{
+            let keep=desired.contains(address)&&!worker.thread.is_finished();
+            if !keep{worker.stop.store(true,Ordering::Release);}
+            keep
+        });
+        if self.stop.load(Ordering::Acquire){return;}
+        for addr in desired {
+            if self.workers.contains_key(&addr){continue;}
+            let (sender,outgoing)=mpsc::sync_channel(32);
+            let stop=Arc::new(AtomicBool::new(false));
+            let (address,topic,incoming,room_stop,worker_stop,status)=(addr.clone(),self.topic.clone(),self.incoming.clone(),self.stop.clone(),stop.clone(),self.online.clone());
+            let thread=std::thread::Builder::new().name("room-signal".into()).spawn(move||{
                 let mut backoff=2u64;
-                while !worker_stop.load(Ordering::Acquire) {
-                    if let Ok(mut mqtt) = Mqtt::connect(&addr,&topic) {
+                while !room_stop.load(Ordering::Acquire)&&!worker_stop.load(Ordering::Acquire){
+                    if let Ok(mut mqtt)=Mqtt::connect(&address,&topic){
+                        if room_stop.load(Ordering::Acquire)||worker_stop.load(Ordering::Acquire){break;}
                         backoff=2;
-                        status.lock().unwrap().insert(addr.clone());
-                        let _ = operate(&mut mqtt,&topic,&outgoing,&incoming,&worker_stop);
-                        status.lock().unwrap().remove(&addr);
+                        status.lock().unwrap().insert(address.clone());
+                        let _=operate(&mut mqtt,&topic,&outgoing,&incoming,&worker_stop);
+                        status.lock().unwrap().remove(&address);
                     }
-                    for _ in 0..backoff*10 {
-                        if worker_stop.load(Ordering::Acquire) { return; }
+                    for _ in 0..backoff*10{
+                        if room_stop.load(Ordering::Acquire)||worker_stop.load(Ordering::Acquire){return;}
                         std::thread::sleep(Duration::from_millis(100));
                     }
                     backoff=(backoff*2).min(30);
                 }
             });
-            senders.push(tx);
+            if let Ok(thread)=thread{self.workers.insert(addr,BrokerWorker{sender,stop,thread});}
         }
-        Self { tx:senders,rx,stop,online }
     }
-    pub fn publish(&self, sealed_signal: &[u8]) {
-        for tx in &self.tx { let _ = tx.try_send(sealed_signal.to_vec()); }
+    pub fn publish(&self,sealed_signal:&[u8]){
+        for w in self.workers.values(){let _=w.sender.try_send(sealed_signal.to_vec());}
     }
-    pub fn online(&self) -> Vec<String> { let mut v:Vec<_>=self.online.lock().unwrap().iter().cloned().collect();v.sort();v }
+    pub fn online(&self)->Vec<String>{
+        let mut v:Vec<_>=self.online.lock().unwrap().iter().filter(|a|self.workers.contains_key(*a)).cloned().collect();v.sort();v
+    }
 }
-impl Drop for SignalBus { fn drop(&mut self) { self.stop.store(true,Ordering::Release); } }
+impl Drop for SignalBus{
+    fn drop(&mut self){
+        for w in self.workers.values(){w.stop.store(true,Ordering::Release);}
+    }
+}
+fn broker_targets(anchors:&[String],preferred:&[String])->Vec<String>{
+    let mut result=Vec::new();
+    for a in anchors.iter().take(MAX_ROOM_BROKERS).chain(preferred.iter().take(MAX_ROOM_BROKERS)){
+        if valid_broker(a)&&!result.contains(a){result.push(a.clone());}
+    }
+    result.truncate(MAX_ACTIVE_BROKERS);result
+}
 fn operate(m:&mut Mqtt,topic:&str,outgoing:&mpsc::Receiver<Vec<u8>>,incoming:&mpsc::SyncSender<Vec<u8>>,stop:&AtomicBool) -> io::Result<()> {
     let mut ping = Instant::now();
     let mut last_response = Instant::now();
@@ -316,6 +354,13 @@ mod tests {
         assert!(buf.is_empty());
         assert_eq!(connect_frame("id").unwrap()[0],0x10);
         assert_eq!(subscribe_frame("room").unwrap()[0],0x82);
+    }
+    #[test] fn active_room_retains_invite_anchors_and_rotates_new_services(){
+        let a=vec!["a.example:8883".into(),"b.example:8883".into(),"c.example:8883".into()];
+        let b=vec!["c.example:8883".into(),"d.example:8883".into(),"e.example:8883".into()];
+        assert_eq!(broker_targets(&a,&b),vec!["a.example:8883","b.example:8883","c.example:8883","d.example:8883","e.example:8883"]);
+        let c=vec!["f.example:8883".into()];
+        assert_eq!(broker_targets(&a,&c),vec!["a.example:8883","b.example:8883","c.example:8883","f.example:8883"]);
     }
     #[test] fn endpoint_validation() {
         assert!(valid_broker("test.mosquitto.org:8886"));
