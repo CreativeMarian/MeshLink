@@ -1,5 +1,14 @@
 # MeshLink Changelog
 
+## 2026-12-30 — Room v2 stability and Windows acceptance
+
+- 修复诊断 JSON macro 编译错误；Windows 全 workspace check 和 release 编译通过。
+- Room 数据面独立认证的 IPv6/IPv4 路径探测、稳定回切、网络接口刷新、自动重连不改变虚拟 IP。
+- 动态公共 MQTT 池保留旧邀请码锚点，活跃房间加入新的排名服务，更新分享码。
+- Room Wintun policy 启用 IPv4 广播/组播，旧版不变；32 节点真实环回 UDP 自动化、房满拒绝和故障注入通过（Windows Actions run 52775509576）。
+- 邀请 URL 单实例转交、仪表盘路径状态和本地 Windows ZIP / NSIS 打包、真实 Edge 布局及 Wintun 驱动烟测门禁。跨公网联机仍待用户设备验证，无二进制上传或正式发布。
+
+
 ## 公共 STUN 自动发现与双端 CGNAT 直连准备（2026-12-30，Rust 待验证）
 
 - 正式 Agent 启动及空闲每小时更新公开 STUN 目录，缓存/内置地址降级；最多 24 个端点使用真实 UDP socket 并发探测，按本机 RTT 排序，诊断页显示实测结果。

@@ -126,7 +126,7 @@
         <article class="glass-panel join-panel">
           <h2>加入房间</h2>
           <label for="room-join-code">房主的连接码</label>
-          <textarea id="room-join-code" class="room-textarea" rows="3" maxlength="8192" spellcheck="false" placeholder="粘贴 ML2- 开头的连接码"></textarea>
+          <textarea id="room-join-code" class="room-textarea" rows="3" maxlength="8192" spellcheck="false" placeholder="粘贴 ML2- 连接码或 meshlink://room/ 邀请链接"></textarea>
           <button id="room-join" type="button" class="btn btn-primary">连接房间</button>
         </article>
       </div>
@@ -136,10 +136,10 @@
           <div class="room-metrics">
             <article class="glass-panel metric-panel"><span>房间成员</span><div class="big-stat" id="room-member-count">0</div><small id="room-capacity">最多 32 人</small></article>
             <article class="glass-panel metric-panel"><span>本机虚拟 IP</span><div class="metric-ip" id="room-local-ip">--</div><small id="room-role">--</small></article>
-            <article class="glass-panel metric-panel"><span>连接路径</span><div class="metric-ip" id="room-path">--</div><small id="room-ipv6">正在检测</small></article>
+            <article class="glass-panel metric-panel"><span>连接路径</span><div class="metric-ip" id="room-path">--</div><small id="room-ipv6">正在检测</small><span class="path-health" id="room-path-health">--</span></article>
           </div>
           <article id="room-code-panel" class="glass-panel invite-panel hidden">
-            <div class="panel-title-row"><div><h2>房间连接码</h2><p>复制发给成员，此房间由你管理。</p></div><button id="room-copy" class="btn btn-primary btn-sm" type="button">复制连接码</button></div>
+            <div class="panel-title-row"><div><h2>房间连接码</h2><p>复制发给成员，此房间由你管理。</p></div><div class="invite-actions"><button id="room-copy" class="btn btn-secondary btn-sm" type="button">复制连接码</button><button id="room-copy-link" class="btn btn-primary btn-sm" type="button">复制邀请链接</button></div></div>
             <textarea id="room-code" class="room-textarea room-code" rows="3" readonly spellcheck="false" aria-label="房间连接码"></textarea>
           </article>
           <article class="glass-panel members-panel">
@@ -158,6 +158,7 @@
           <button id="room-leave" class="leave-room-button" type="button">退出房间</button>
         </aside>
       </div>
+      <div id="room-invite-notice" class="room-invite-notice hidden" role="status">收到新的房间邀请。退出当前房间后可加入。</div>
       <div id="room-error" class="error-banner hidden" role="alert"></div>
     </section>
 

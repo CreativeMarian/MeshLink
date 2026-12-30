@@ -277,7 +277,14 @@ fn run_host(mut net:UdpPair,invite:Invite,identity:Arc<StaticIdentity>,overlay:&
             host_send_members(&net,&invite.host_id,host_ip,&mut peers);
             tick=Instant::now();
         }
-        if broker_tick.elapsed()>=Duration::from_secs(10){bus.reconcile(&pool.room_brokers());broker_tick=Instant::now();}
+        if broker_tick.elapsed()>=Duration::from_secs(10){
+            let preferred=pool.room_brokers();bus.reconcile(&preferred);
+            let mut current=invite.clone();current.candidates=net.candidates();
+            if !preferred.is_empty(){current.brokers=preferred;}
+            // Existing copies remain valid: the secret/room ID/IPv4 network do not change.
+            if let Ok(code)=current.code(){view.lock().unwrap().code=Some(code);}
+            broker_tick=Instant::now();
+        }
         if status.elapsed()>=Duration::from_millis(200){
             let mut v=view.lock().unwrap();v.members=members(&invite.host_id,host_ip,&peers);
             v.state=(if v.members.len()>1{"CONNECTED"}else{"WAITING"}).into();v.path="房主直连".into();v.signals=bus.online();v.ipv6_available=net.has_v6();

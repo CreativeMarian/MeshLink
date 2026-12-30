@@ -1,12 +1,16 @@
 # MeshLink Current Status
 
 
-## 开发分支变更（2026-12-30，待 Windows 验证）
+## 开发分支变更（2026-12-30，Windows CI 通过核心验证）
+
+- Room v2 P0/P1 稳定性：IPv6/IPv4 双向认证探测与动态切换、90 秒自动恢复、活跃信令池轮换、Wintun 房间模式支持 IPv4 广播/组播、32 节点容量测试。Windows Actions run 52775509576 已通过核心检查、Room 10、IPC 19、PathManager 16、N2N 3、release 编译。
+- 新增 URI 单实例交接、邀请链接复制、重连/RTT 状态、实际 Edge 布局门禁、Room Wintun 烟测、本地 NSIS/ZIP 打包脚本；最新构建验证以 CI run 记录为准。外部发布未执行。
+- 双运营商 CGNAT、真实游戏自动发现仍需实机验证。Room v2 只走房主直连；旧 M1-3b N2N ↔ DirectLink 接入保留为独立兼容路线，不强制启用数据中继。
 
 - 公共 STUN：启动、空闲每小时及创建/加入前重测，按真实 UDP Binding RTT 排序；缓存和内置服务容错。
 - 现有双端房间上传 srflx 并双方主动探测；正式客户端默认禁用 N2N 数据中继。
 - 前端四套契约测试通过；Rust 编译和双 CGNAT 双机联机待验证。
-- Room v2 新开发路径已实现：公共 MQTT 信令池启动/每小时刷新、IPv6 优先和 IPv4 UDP 探测、房主权威 IPAM 与最多 32 人星形虚拟局域网、ML2 连接码；旧 Controller 双端模式并存。五套前端测试通过，Rust/Windows 编译及真实异网测试待完成。详见 [ROOM_V2.md](ROOM_V2.md)。
+- Room v2 新开发路径已实现：公共 MQTT 信令池启动/每小时刷新、IPv6 优先和 IPv4 UDP 探测、房主权威 IPAM 与最多 32 人星形虚拟局域网、ML2 连接码；旧 Controller 双端模式并存。五套前端测试及上述 Windows 核心编译已通过，真实异网测试待完成。详见 [ROOM_V2.md](ROOM_V2.md)。
 
 ## Current Version
 

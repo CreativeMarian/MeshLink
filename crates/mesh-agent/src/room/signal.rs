@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 
 const SEEDS: &[&str] = &["broker.emqx.io:8883", "broker.hivemq.com:8883", "test.mosquitto.org:8886"];
 const MANIFEST: &str = "https://raw.githubusercontent.com/CreativeMarian/MeshLink/main/config/public-signaling.json";
+const DEVELOPMENT_MANIFEST: &str = "https://raw.githubusercontent.com/CreativeMarian/MeshLink/codex/m1-3b-path-manager-prep/config/public-signaling.json";
 const MAX_SERVICES: usize = 8;
 pub const MAX_ROOM_BROKERS: usize = 3;
 const MAX_PACKET: usize = 65536;
@@ -64,8 +65,11 @@ impl SignalPool {
         if let Ok(text) = std::env::var("MESHLINK_SIGNAL_BROKERS") {
             known = text.split(',').map(|s| s.trim().to_string()).collect();
         } else {
-            let url = std::env::var("MESHLINK_SIGNAL_CATALOG_URL").unwrap_or_else(|_| MANIFEST.into());
-            if let Some(m) = fetch_manifest(&url) { known.extend(m.brokers); }
+            let manifest=match std::env::var("MESHLINK_SIGNAL_CATALOG_URL") {
+                Ok(url)=>fetch_manifest(&url),
+                Err(_)=>fetch_manifest(MANIFEST).or_else(||fetch_manifest(DEVELOPMENT_MANIFEST)),
+            };
+            if let Some(m)=manifest{known.extend(m.brokers);}
             let path = self.dir.join("signal_brokers.json");
             if std::fs::metadata(&path).is_ok_and(|m| m.len() <= 65536) {
                 if let Ok(data) = std::fs::read(path) {

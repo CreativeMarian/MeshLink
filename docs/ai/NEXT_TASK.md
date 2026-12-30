@@ -1,6 +1,11 @@
 # Next Task
 
 
+## Room v2 priority (direct-only)
+
+Windows CI 已验证核心编译、Room 10、IPC 19、PathManager 16、N2N 3 及 release。继续以最新 CI 门禁验证 URL/UI/Wintun 本地打包；使用 3 台真实跨运营商设备执行异网 IPv6/CGNAT 联机、游戏广播发现及长时间负载测试。不能通过测试的 CGNAT 场景需用户决定是否允许第三方数据中继（当前明确禁用）。
+旧 M1-3b 仅为兼容旧双人模式的独立路线，不影响 Room v2 直接路径管理器。
+
 ## Current Milestone
 
 M1-3b：把 PathManager 接入 mesh-agent（M1-3a 核心已交付，commit 3756b69）

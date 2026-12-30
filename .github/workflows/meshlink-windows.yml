@@ -31,6 +31,9 @@ jobs:
             node $_.FullName
             if ($LASTEXITCODE -ne 0) { throw "UI tests failed: $($_.Name)" }
           }
+      - name: Actual Windows Edge layout checks
+        shell: pwsh
+        run: ./scripts/check-ui-render.ps1
       - name: Rust compile and test
         shell: pwsh
         run: |
@@ -40,12 +43,34 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test --locked -p overlay-router
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked -p mesh-vnic --lib
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked -p meshlink-ui --bin MeshLink
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test --locked -p mesh-agent --lib room:: -- --test-threads=1
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test --locked -p transport-n2n --test n2n_e2e -- --test-threads=1
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - name: Build Windows x64 release binaries
+      - name: Build local Windows x64 package (no upload)
         shell: pwsh
         run: |
-          cargo build --locked --release -p mesh-agent -p meshlink-ui
+          $nsis = Get-Command makensis.exe -ErrorAction SilentlyContinue
+          if ($nsis -or (Test-Path (Join-Path ${env:ProgramFiles(x86)} 'NSIS\makensis.exe'))) {
+            ./scripts/build-windows.ps1 -RoomOnly -Installer -OutputDirectory dist/ci-check
+          } else {
+            ./scripts/build-windows.ps1 -RoomOnly -OutputDirectory dist/ci-check
+            Write-Warning 'NSIS missing on this runner; portable build only.'
+          }
+          Get-ChildItem dist/ci-check -File | Select-Object Name,Length
+      - name: Real Wintun driver smoke (ephemeral Windows runner)
+        shell: pwsh
+        run: |
+          Expand-Archive third_party/wintun/wintun-0.14.1.zip -DestinationPath "$env:RUNNER_TEMP/meshlink-wintun" -Force
+          $dll = Get-ChildItem "$env:RUNNER_TEMP/meshlink-wintun" -Recurse -Filter wintun.dll | Where-Object { $_.Directory.Name -eq 'amd64' } | Select-Object -First 1
+          if (!$dll) { throw 'Wintun x64 DLL missing' }
+          if ((Get-FileHash $dll.FullName -Algorithm SHA256).Hash.ToLowerInvariant() -ne 'e5da8447dc2c320edc0fc52fa01885c103de8c118481f683643cacc3220dafce') { throw 'Wintun DLL checksum mismatch' }
+          New-Item -ItemType Directory -Force third_party/wintun/bin/amd64 | Out-Null
+          Copy-Item $dll.FullName third_party/wintun/bin/amd64/wintun.dll
+          $env:MESH_VNIC_E2E = '1'
+          cargo test --locked -p mesh-vnic --test real_machine room_group_driver_smoke -- --ignored --test-threads=1 --nocapture
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

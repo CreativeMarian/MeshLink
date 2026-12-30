@@ -494,3 +494,14 @@ h2 {font-size:20px;font-weight:650;}
 .idle-services .room-service-list {grid-template-columns:repeat(auto-fit,minmax(210px,1fr));}
 .idle-services .signal-service-row {background:#f6f8f0;border-color:#d6dec9;color:#394531;}
 .idle-services .signal-service-row strong {color:#4c6c22;}
+
+/* Live path health and invite interactions */
+.invite-actions{display:flex;flex-wrap:wrap;justify-content:flex-end;gap:7px;}
+.path-health{font-size:11px;color:#516447;font-variant-numeric:tabular-nums;}
+.path-tag.path-wait{background:#f7ecd4;color:#8b6118;}
+.mode-pill.mode-warning .mode-dot{background:#e2af45;box-shadow:0 0 0 4px #f4d39660;}
+.mode-pill.mode-offline .mode-dot{background:#a2a59e;box-shadow:0 0 0 4px #a2a59e33;}
+.signal-service-row .signal-connected::before{content:"";display:inline-block;width:6px;height:6px;background:#d7f976;border-radius:50%;margin-right:5px;vertical-align:1px;}
+.room-invite-notice{margin:14px 0 0;padding:13px 15px;border-radius:17px;background:#eef2d8;border:1px solid #d5dfbf;color:#50642e;font-size:13px;}
+.room-members{max-height:480px;overflow:auto;overscroll-behavior:contain;}
+@media(max-width:650px){.invite-actions{justify-content:flex-start;}}

@@ -1137,3 +1137,35 @@ fn vnic_latency_stall_30min() {
     }
     vnic.stop().ok();
 }
+
+// Room v2: real driver and Windows IP stack (feature-specific, no external network).
+#[test]
+#[ignore]
+fn room_group_driver_smoke(){
+    if !require_env_and_admin(){return;}
+    let mut config=test_config();
+    config.adapter_name="MeshLinkRoomSmoke".into();
+    let mut vnic=MeshVnic::create_room_with_dll(&dll_path(),config).expect("room Wintun create");
+    let lip:Ipv4Addr=TEST_IP.parse().unwrap();let peer:Ipv4Addr=TEST_PEER.parse().unwrap();
+    let local=std::net::UdpSocket::bind((lip,0)).expect("bind to virtual interface");
+    local.set_broadcast(true).unwrap();
+    let dst=Ipv4Addr::new(10,219,177,255);let marker=b"meshlink-room-discovery-test";
+    let deadline=Instant::now()+Duration::from_secs(12);let mut captured=false;
+    while Instant::now()<deadline{
+        let _=local.send_to(marker,(dst,27191));
+        if let Ok(Some(packet))=vnic.recv_timeout(Duration::from_millis(200)){
+            if packet.len()>20&&packet[16..20]==dst.octets()&&packet.windows(marker.len()).any(|x|x==marker){captured=true;break;}
+        }
+    }
+    assert!(captured,"Windows UDP subnet broadcast must traverse room Wintun RX");
+    let group=Ipv4Addr::new(239,255,255,250);let mut pkt=vec![0u8;32];pkt[0]=0x45;pkt[2..4].copy_from_slice(&32u16.to_be_bytes());
+    pkt[8]=64;pkt[9]=17;pkt[12..16].copy_from_slice(&peer.octets());pkt[16..20].copy_from_slice(&group.octets());
+    pkt[20..22].copy_from_slice(&27191u16.to_be_bytes());pkt[22..24].copy_from_slice(&27191u16.to_be_bytes());pkt[24..26].copy_from_slice(&12u16.to_be_bytes());
+    pkt[28..].copy_from_slice(b"room");let sum=mesh_vnic::icmp_checksum(&pkt[..20]);pkt[10..12].copy_from_slice(&sum.to_be_bytes());
+    let initial=vnic.stats().tx_packets;vnic.send(pkt).expect("room multicast accepted for injection");
+    let deadline=Instant::now()+Duration::from_secs(3);
+    while vnic.stats().tx_packets==initial&&Instant::now()<deadline{std::thread::sleep(Duration::from_millis(20));}
+    assert!(vnic.stats().tx_packets>initial);
+    assert!(!vnic.routes_via_self().unwrap().iter().any(|(_,p)|*p==0));
+    vnic.stop().expect("room driver cleanup");
+}

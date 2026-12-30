@@ -11,28 +11,25 @@
 
 mod ipc;
 mod supervisor;
+mod invite;
 
-use tauri::{Emitter, Manager};
+use tauri::Manager;
 
 fn main() {
-    let invite_arg: Option<String> = std::env::args().collect::<Vec<_>>()
-        .windows(2)
-        .find(|w| w[0] == "--invite")
-        .and_then(|w| Some(w[1].clone()))
-        .or_else(|| {
-            // meshlink://invite/<token> 作为单个 argv 传入时。
-            std::env::args().nth(1).filter(|a| a.starts_with("meshlink://"))
-        });
-
+    let args:Vec<_>=std::env::args().collect();
+    let initial=invite::parse_args(&args);
+    let mut instance=match invite::start(initial){
+        Ok(Some(instance))=>instance,
+        Ok(None)=>return, // running UI receives link via its one-time inbox
+        Err(e)=>{eprintln!("MeshLink UI startup: {e}");return;}
+    };
+    // Keep the native instance guard alive until the main event loop exits.
+    let inbox=instance.take_inbox();
     tauri::Builder::default()
         .manage(ipc::IpcState::new())
-        .setup(move |app| {
-            if let Some(value) = invite_arg {
-                let _ = app.emit("meshlink-invite", serde_json::json!({ "value": value }));
-            }
-            Ok(())
-        })
+        .manage(inbox)
         .invoke_handler(tauri::generate_handler![
+            invite::take_pending_invite,
             ipc::agent_connect,
             ipc::ensure_agent_running,
             ipc::ipc_request,

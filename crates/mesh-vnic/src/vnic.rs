@@ -334,6 +334,12 @@ impl MeshVnic {
         Self::with_library(library,config,true)
     }
 
+    /// Room integration test / explicit deployment path.
+    pub fn create_room_with_dll(dll:&std::path::Path,config:VnicConfig)->Result<Self,VnicError>{
+        let library=Arc::new(WintunLibrary::load(dll)?);
+        Self::with_library(library,config,true)
+    }
+
     /// 显式注入 DLL 路径（测试/开发）。
     pub fn create_with_dll(dll: &std::path::Path, config: VnicConfig) -> Result<Self, VnicError> {
         let library = Arc::new(WintunLibrary::load(dll)?);

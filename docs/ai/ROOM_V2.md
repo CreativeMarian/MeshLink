@@ -4,21 +4,21 @@
 - 正式版启动 Agent 时独立发现、测量公共信令服务，每小时刷新；创建/加入房间不需要旧 Controller 注册成功。
 - 首页「创建房间」成为房主。房主获得虚拟 IP 和 ML2- 开头的完整连接码；复制发给成员。
 - 成员粘贴同一连接码加入，最多 32 人（房主 + 31 客户端）。房主退出则关闭整个房间。
-- 当前连接码不是旧版本六位码：它携带房间标识、协商参数、房主公钥与直连候选，避免依赖中心房间码数据库。支持解析 meshlink://room/ML2-… 形式；目前未注册系统 URI handler。
-- 游戏/应用使用分配的 IPv4 虚拟网卡地址连接；L3 IP unicast 与房间内组播/广播尽力转发，不是以太网二层桥接。
+- 当前连接码不是旧版本六位码：它携带房间标识、协商参数、房主公钥与直连候选，避免依赖中心房间码数据库。支持复制完整链接 meshlink://room/ML2-…；NSIS 安装器自动注册当前用户的 URL handler，便携版执行 register-room-link.ps1 注册。已运行时转交给现有窗口，不自动退出当前房间或自动加入。
+- 游戏/应用使用分配的 IPv4 虚拟网卡地址连接；L3 IPv4 单播与房间内 IPv4 组播/广播尽力转发；Room 模式单独启用 Wintun group 包，旧版策略不变。不会修改系统默认路由，也不是以太网二层桥接。游戏仍须通过原生 IPv4 虚拟网卡通信；并非所有依赖物理网卡广播/二层发现的游戏均可自动搜房。
 - 旧双人连接、好友、设备等继续兼容，但不能与多人房间同时占用同一虚拟网卡。
 
 ## 数据面和控制面
 房主为唯一房间管理者，权威分配 10.89.x.0/24 中的地址，控制成员列表和数据转发。
 每个客户端建立到房主的独立 Noise IK UDP 通道，客户端互访由房主转发，绝不经公共 MQTT/STUN 数据中继。
 IPv6 和 IPv4 UDP 使用独立 socket；优先实际测试 IPv6（全球可路由/ULA 候选），500ms 后并行 IPv4。
-IPv4 使用当前房间真实 socket 获取 STUN 外网映射并双方主动打洞；不可达则明确超时，不自动切换第三方数据中继。
+IPv4 使用当前房间真实 socket 获取 STUN 外网映射并双方主动打洞。每条候选需通过 Noise 加密挑战/响应验证有效性；优先 IPv6，活动路径连续 6 秒未见有效流量则切到已验证端点，IPv6/同族优质路径稳定 5 秒之后回切。网络接口每 12 秒重扫；失联 8 秒展示重连中，25 秒后可自动重建握手，保留原 IP，最长 90 秒。不可达明确报错，绝不自动切换第三方数据中继。
 双 CGNAT、对称 NAT、IPv6 防火墙等环境仍可能无法直连；需要真实异网测试。IPv6 指承载通道，虚拟网卡业务包仍为 IPv4。
 
 ## 公共 MQTT 信令服务
-- 清单：config/public-signaling.json，程序默认从 main 分支 raw 文件 HTTPS 更新（开发分支尚未合并时使用内置和缓存）。
+- 清单：config/public-signaling.json，程序先从 main 分支 raw 文件 HTTPS 更新，未合并时回退本开发分支清单，再回退内置和缓存。
 - 启动、每小时读取清单、缓存、种子，真实 TLS 建连、MQTT 订阅与发布回环延迟探测；仅成功项进入排名。
-- 每房间选最多 3 个服务，排名在前，未响应备用地址在后。邀请绑定该组服务，信令并发冗余发布；断线退避重连。新房间采用最新排名。
+- 每房间选最多 3 个服务，排名在前，未响应备用地址在后。邀请中的三个服务为锚点，活跃房间同时最多追加三个当前优选服务，定时替换非锚点服务；信令并发冗余发布、断线退避重连。新分享的连接码自动更新候选和池，房间 ID/密钥不改变。
 - 这些公共端点主要面向测试、体验，并无可用性或生产 SLA 保证；勿当作永久稳定基础设施。实际可用由客户端每次探测决定。
 - MESHLINK_SIGNAL_CATALOG_URL 指定替代 HTTPS JSON 清单；MESHLINK_SIGNAL_BROKERS 指定逗号分隔 TLS MQTT host:port（空字符串关闭公共 MQTT）。
 - 公共 MQTT 仅传短小加密协商消息，STUN 用于地址发现；业务数据不走任何公共服务。
@@ -27,14 +27,19 @@ IPv4 使用当前房间真实 socket 获取 STUN 外网映射并双方主动打�
 玻璃质感浅色仪表盘、墨色胶囊导航、黄绿和暖陶土色创建/加入卡片、渐变信令状态面板；房间列表、虚拟 IP、连接路径、可用公共信令与复制连接码均接入真实 IPC。适配较窄窗口；旧入口独立于主房间流程。
 
 ## 验证状态
-本次已通过 Node.js 五套契约测试，包括房主创建、连接码校验、客户端加入、成员显示、排名、退出和失败状态（模拟 IPC）；既有四套测试不回归。
-新增 Rust 离线测试：邀请码、MQTT 帧协议和三节点 MockOverlay + 真实本机 UDP 成员互访。此环境缺少 Rust/Windows 工具链及 Chromium 可执行文件，未执行 Rust 编译、真实 Wintun 或视觉渲染，未进行公网/双 CGNAT 联机验证。
+Windows GitHub Actions run 52775509576（commit 75a130d）已通过 workspace check、IPC 19、overlay-router 16、Room 10、N2N 3、五套 UI 契约及 release 编译。Room 测试包含 32 节点真实本机 UDP+MockOverlay、房间满员第 33 人拒绝、IPv6 故障切换至 IPv4 后恢复、主动断开重连保持虚拟 IP、广播/组播扇出。
+本轮后续新增浏览器实际布局验证、URI 交接和 Wintun 实机烟测，并配置 Windows CI 门禁。跨运营商/双 CGNAT 和真实游戏联机仍需用户两地设备，不以本机 mock 测试替代。
+构建脚本本地生成 ZIP/SHA256，已装 NSIS 时可通过 -Installer 生成安装包；CI 不上传二进制或公开发布产物。
 
 建议在 Windows 项目根目录执行：
 ```powershell
 cargo test -p mesh-ipc --locked
 cargo test -p mesh-agent --lib room:: --locked
 cargo check -p meshlink-ui --locked
+cargo test -p mesh-vnic --lib --locked
+cargo test -p meshlink-ui --bin MeshLink --locked
+.\scripts\check-ui-render.ps1
+.\scripts\build-windows.ps1 -RoomOnly -Installer
 Get-ChildItem apps/meshlink-ui/tests/*.test.js | ForEach-Object { node $_.FullName; if ($LASTEXITCODE -ne 0) { throw "UI test failed" } }
 ```
 完成上述构建后，至少使用三台设备测试同 LAN、跨运营商 IPv6 和纯 IPv4 CGNAT。记录实际路径、虚拟 IP、成员互访和房主退出。
