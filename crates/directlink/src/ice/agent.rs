@@ -22,7 +22,7 @@
 use super::candidate::Candidate;
 use super::stun::{append_fingerprint, binding_exchange_with, new_txid, StunAttr, StunError, StunMessage, BINDING_REQUEST, BINDING_RESPONSE};
 use std::net::SocketAddrV4;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -173,6 +173,8 @@ where
 pub struct Keepalive {
     stop: Arc<AtomicBool>,
     handle: Option<JoinHandle<()>>,
+    misses: Arc<AtomicU32>,
+    miss_limit: u32,
 }
 
 impl Keepalive {
@@ -193,6 +195,9 @@ impl Keepalive {
         let stop2 = stop.clone();
         let last_rtt: Arc<Mutex<Option<Duration>>> = Arc::new(Mutex::new(None));
         let rtt_out = last_rtt.clone();
+        let misses_shared = Arc::new(AtomicU32::new(0));
+        let misses_out = misses_shared.clone();
+        let miss_limit = miss_limit.max(1);
         let handle = std::thread::Builder::new()
             .name("ice-keepalive".into())
             .spawn(move || {
@@ -200,10 +205,10 @@ impl Keepalive {
                 while !stop2.load(Ordering::Acquire) {
                     let req = check_request("meshlink-keepalive");
                     let txid = req.txid;
+                    let mut got = false;
                     if send(&req.encode(), peer).is_ok() {
                         let started = Instant::now();
                         let budget = interval.min(Duration::from_secs(2));
-                        let mut got = false;
                         while started.elapsed() < budget {
                             if stop2.load(Ordering::Acquire) {
                                 return;
@@ -220,20 +225,30 @@ impl Keepalive {
                                 }
                             }
                         }
-                        if got {
-                            misses = 0;
-                        } else {
-                            misses += 1;
-                            if misses % miss_limit == 0 {
-                                on_down(misses);
-                            }
-                        }
                     }
-                    std::thread::sleep(interval);
+                    // UDP send 失败与响应超时一样，都会使路径失去连通性。
+                    if got {
+                        misses = 0;
+                    } else {
+                        misses = misses.saturating_add(1);
+                    }
+                    misses_out.store(misses, Ordering::Release);
+                    if !got && misses % miss_limit == 0 {
+                        on_down(misses);
+                    }
+                    // Drop 唤醒保活线程；不必等待默认 15 秒 interval 才能结束会话。
+                    if !stop2.load(Ordering::Acquire) {
+                        std::thread::park_timeout(interval);
+                    }
                 }
             })
             .expect("keepalive 线程必须可创建");
-        (Self { stop, handle: Some(handle) }, last_rtt)
+        (Self { stop, handle: Some(handle), misses: misses_shared, miss_limit }, last_rtt)
+    }
+
+    /// 连续探测失败数及失联阈值，供真实 health() 采样。
+    pub fn miss_status(&self) -> (u32, u32) {
+        (self.misses.load(Ordering::Acquire), self.miss_limit)
     }
 }
 
@@ -241,6 +256,7 @@ impl Drop for Keepalive {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
         if let Some(h) = self.handle.take() {
+            h.thread().unpark();
             let _ = h.join();
         }
     }
@@ -519,5 +535,39 @@ mod tests {
         drop(ka); // 触发 stop + join
         assert!(rtt.lock().unwrap().is_some(), "正常路径必须记录 RTT");
         assert!(down_hits.load(Ordering::SeqCst) >= 1, "持续 miss 必须触发 on_down");
+    }
+
+    #[test]
+    fn keepalive_send_error_marks_path_down_and_recovers() {
+        let peer = v4([10, 0, 0, 9], 60000);
+        let failing = Arc::new(AtomicBool::new(true));
+        let fail_send = failing.clone();
+        let pending = Arc::new(Mutex::new(None::<[u8; 12]>));
+        let tx = pending.clone();
+        let (down_tx, down_rx) = std::sync::mpsc::channel();
+        let (ka, rtt) = Keepalive::start(
+            move |buf, _| {
+                if fail_send.load(Ordering::Acquire) {
+                    return Err(std::io::Error::new(std::io::ErrorKind::Other, "synthetic send failure"));
+                }
+                *tx.lock().unwrap() = Some(StunMessage::decode(buf).unwrap().txid);
+                Ok(buf.len())
+            },
+            move |_| {
+                let txid = pending.lock().unwrap().take()?;
+                Some((peer, StunMessage { msg_type: BINDING_RESPONSE, txid, attrs: vec![] }.encode()))
+            },
+            peer, Duration::from_millis(20), 2,
+            move |misses| { let _ = down_tx.send(misses); },
+        );
+        assert_eq!(down_rx.recv_timeout(Duration::from_secs(3)).unwrap(), 2);
+        assert!(ka.miss_status().0 >= ka.miss_status().1);
+        failing.store(false, Ordering::Release);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while (ka.miss_status().0 != 0 || rtt.lock().unwrap().is_none()) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(ka.miss_status(), (0, 2));
+        assert!(rtt.lock().unwrap().is_some());
     }
 }

@@ -96,6 +96,7 @@ struct PeerSession {
     rx_rx: Mutex<Option<mpsc::UnboundedReceiver<Vec<u8>>>>,
     keepalive: Mutex<Option<Keepalive>>,
     last_rtt: Arc<Mutex<Option<Duration>>>,
+    keepalive_rtt: Arc<Mutex<Option<Duration>>>,
     /// 路径稳定起点（防抖输入）
     since: std::time::Instant,
     path_mtu: Arc<Mutex<Option<u16>>>,
@@ -713,7 +714,7 @@ fn ensure_session(
     let last_rtt = Arc::new(Mutex::new(if rtt.is_zero() { None } else { Some(rtt) }));
     let ka_sock = running.socket.clone();
     let ka_outstanding = running.outstanding.clone();
-    let keepalive = {
+    let (keepalive, keepalive_rtt) = {
         let (ka_tx, ka_rx) = std_mpsc::channel();
         let outstanding_for_send = ka_outstanding.clone();
         let outstanding_for_recv = ka_outstanding.clone();
@@ -744,7 +745,6 @@ fn ensure_session(
             running.params.keepalive_miss_limit,
             |_misses| {},
         )
-        .0
     };
     let session = PeerSession {
         remote: from,
@@ -753,6 +753,7 @@ fn ensure_session(
         rx_rx: Mutex::new(Some(rx_rx)),
         keepalive: Mutex::new(Some(keepalive)),
         last_rtt,
+        keepalive_rtt,
         since: std::time::Instant::now(),
         path_mtu: Arc::new(Mutex::new(None)),
         channel: Arc::new(Mutex::new(None)),
@@ -1326,7 +1327,7 @@ impl TransportProvider for DirectLinkTransport {
         let ka_outstanding = running.outstanding.clone();
         let ka_sock = running.socket.clone();
         let ka_peer2 = peer.clone();
-        let (keepalive, _ka_rtt) = {
+        let (keepalive, keepalive_rtt) = {
             let (ka_tx, ka_rx) = std_mpsc::channel();
             let outstanding_for_send = ka_outstanding.clone();
             let outstanding_for_recv = ka_outstanding.clone();
@@ -1378,6 +1379,7 @@ impl TransportProvider for DirectLinkTransport {
             rx_rx: Mutex::new(Some(rx_rx)),
             keepalive: Mutex::new(Some(keepalive)),
             last_rtt,
+            keepalive_rtt,
             since: std::time::Instant::now(),
             path_mtu: Arc::new(Mutex::new(None)),
             channel: Arc::new(Mutex::new(None)),
@@ -1450,11 +1452,16 @@ impl TransportProvider for DirectLinkTransport {
         let sessions = running.sessions.lock().unwrap();
         match sessions.get(&peer) {
             Some(s) => {
-                let rtt_ms = s.last_rtt.lock().unwrap().map(|d| d.as_secs_f64() * 1000.0);
-                let alive = s.keepalive.lock().unwrap().is_some();
+                let rtt = (*s.keepalive_rtt.lock().unwrap()).or(*s.last_rtt.lock().unwrap());
+                let (score, alive) = match s.keepalive.lock().unwrap().as_ref().map(Keepalive::miss_status) {
+                    Some((misses, limit)) if misses >= limit => (0, false),
+                    Some((misses, _)) if misses > 0 => (50, true),
+                    Some(_) => (100, true),
+                    None => (0, false),
+                };
                 HealthSnapshot {
-                    score: if alive { 100 } else { 0 },
-                    rtt_ms,
+                    score,
+                    rtt_ms: rtt.map(|d| d.as_secs_f64() * 1000.0),
                     loss_pct: None,
                     jitter_ms: None,
                     stall_events: 0,
@@ -1514,7 +1521,8 @@ impl TransportProvider for DirectLinkTransport {
         let running = self.running.lock().unwrap().clone()?;
         let sessions = running.sessions.lock().unwrap();
         let s = sessions.get(&peer)?;
-        let rtt_ms = s.last_rtt.lock().unwrap().map(|d| d.as_secs_f64() * 1000.0);
+        let rtt = (*s.keepalive_rtt.lock().unwrap()).or(*s.last_rtt.lock().unwrap());
+        let rtt_ms = rtt.map(|d| d.as_secs_f64() * 1000.0);
         let detail = format!("ice/udp punched → {}", s.remote);
         let stable_for = s.since.elapsed();
         Some(PathInfo {
