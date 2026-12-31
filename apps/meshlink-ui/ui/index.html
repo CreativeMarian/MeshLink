@@ -343,7 +343,7 @@
     <h2>完整二层 Ethernet 网桥（开发测试）</h2>
     <p>仅用于拥有专用虚拟交换机或独立有线网段的测试环境。原有 Wi-Fi、上网网卡、代理 TUN 绝不参与桥接。</p>
     <div class="guide-columns">
-      <section><h3>房主一次性准备</h3><ol><li>使用 OpenVPN 官方签名 TAP-Windows6 驱动及 tapctl 创建名为 MeshLink Ethernet 的独立 TAP。不要重用其他 VPN 网卡。</li><li>将 TAP 与独立 VM 网卡在 Windows 网络连接面板中建立桥接，命名 MeshLink Bridge。不可选实际默认上网网卡。</li><li>专用桥接接口设置现有房主 IPv4 / 前缀，不填默认网关与 DNS，禁用 DHCP 和 IPv6 RouterDiscovery；TAP 成员不设置额外 IPv4。</li><li>为成员预留空闲地址池，排除 DHCP。检测专用网卡，创建房间。</li></ol></section>
+      <section><h3>房主一次性准备</h3><ol><li>使用 OpenVPN 官方签名 TAP-Windows6 驱动及 tapctl 创建名为 MeshLink Ethernet 的独立 TAP。不要重用其他 VPN 网卡。</li><li>将 TAP 与独立 VM 网卡在 Windows 网络连接面板中建立桥接，命名 MeshLink Bridge。开发包还附带实验性 prepare-ethernet-bridge.ps1，可在支持 netsh bridge 的 Windows 中按文档预检后创建。不可选实际默认上网网卡。</li><li>专用桥接接口设置现有房主 IPv4 / 前缀，不填默认网关与 DNS，禁用 DHCP 和 IPv6 RouterDiscovery；TAP 成员不设置额外 IPv4。</li><li>为成员预留空闲地址池，排除 DHCP。检测专用网卡，创建房间。</li></ol></section>
       <section><h3>成员一次性准备</h3><ol><li>创建独立 MeshLink Ethernet TAP，不加入 Windows 网桥。禁用 IPv4 DHCP、IPv6 RouterDiscovery，不填地址、默认网关与 DNS。</li><li>确保房主网段不与本地网卡重叠。输入八位码，自动识别房间类型并获取同网段地址；也可指定房主预留池内地址。</li><li>退出正常回收本次配置的 IPv4 地址和 TAP 会话，保留专用网卡。</li></ol></section>
     </div>
     <div class="guide-note"><strong>验证范围</strong><p>数据面支持标准 Ethernet 帧、MAC 学习、ARP 与广播；当前 IP 获取是 MeshLink IPAM（非 DHCP），原始转发不代表所有实际 LAN 设备都已实测。虚拟机不安装客户端。签名驱动自动部署、自动创建物理网桥、现场双端测试仍待完成。</p></div>

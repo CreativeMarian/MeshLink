@@ -187,3 +187,36 @@ fn native_managed_guest_address_lifecycle(){
     assert!(!inventory().unwrap().tap().unwrap().ipv4.iter().any(|a|a.ip==ip));
     tap.teardown().expect("idempotent teardown");
 }
+
+#[cfg(all(test,windows))]
+#[test]
+#[ignore = "Requires an isolated Windows bridge with two dedicated signed TAP ports"]
+fn native_host_bridge_ethernet_round_trip(){
+    use crate::overlay::{ManagedTapOverlay,OverlayBackend,OverlayConfig};
+    use std::time::{Duration,Instant};
+    let network=RoomNetwork::from_cidr("172.30.251.0/24","172.30.251.147".parse().unwrap(),None).unwrap();
+    let i=inventory().expect("enumerate configured bridge");
+    let a=i.host(network).expect("verify isolated host bridge");
+    let vm_guid=std::env::var("MESHLINK_VM_TAP_TEST_GUID").expect("second isolated TAP GUID");
+    assert_ne!(normalized_guid(&vm_guid).unwrap(),normalized_guid(&a.guid).unwrap());
+    let mut vm=mesh_l2::tap::Tap::open(&vm_guid).expect("open VM-side TAP port");
+    let mut host=ManagedTapOverlay::new(a.guid.clone(),true).unwrap();
+    host.bring_up(OverlayConfig{adapter_name:TAP_NAME.into(),tunnel_type:"Ethernet".into(),local_ip:network.host,subnet:network.subnet,prefix:network.prefix}).expect("open host-side TAP bridge port");
+    let mut arp=mesh_l2::arp::probe(vm.mac(),"172.30.251.201".parse().unwrap()).unwrap();
+    arp.resize(60,0);
+    let deadline=Instant::now()+Duration::from_secs(30);
+    loop{
+        vm.write_frame(&arp,Duration::from_secs(1)).expect("inject ARP from VM-side TAP");
+        if host.recv_timeout(Duration::from_millis(500)).expect("receive bridged Ethernet").is_some_and(|f|f==arp){break;}
+        assert!(Instant::now()<deadline,"Windows bridge never delivered actual ARP broadcast");
+    }
+    let mut frame=vm.mac().to_vec();frame.extend(host.ethernet_mac().unwrap());frame.extend([0x88,0xb5]);frame.extend([0x6a;46]);
+    let deadline=Instant::now()+Duration::from_secs(10);
+    loop{
+        host.send_packet(&frame).expect("inject opaque Ethernet unicast from host TAP");
+        if vm.read_frame(Duration::from_millis(300)).expect("receive return frame").is_some_and(|f|f==frame){break;}
+        assert!(Instant::now()<deadline,"Windows bridge never delivered actual unicast");
+    }
+    host.teardown().expect("close host TAP without changing persistent bridge");
+    vm.disconnect().expect("close VM-side TAP");
+}

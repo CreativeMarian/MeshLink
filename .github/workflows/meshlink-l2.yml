@@ -70,10 +70,44 @@ jobs:
           if($LASTEXITCODE -ne 0){exit $LASTEXITCODE}
           cargo +stable test --locked -p mesh-agent --lib room::tap_config::native_managed_guest_address_lifecycle -- --ignored --nocapture
           if($LASTEXITCODE -ne 0){exit $LASTEXITCODE}
-      - name: Remove dedicated test adapter
+      - name: Create isolated two-TAP Windows bridge (no real uplink)
+        shell: pwsh
+        run: |
+          $tool=Join-Path $env:ProgramFiles 'OpenVPN\bin\tapctl.exe'
+          $guidText=(& $tool create --hwid 'root\tap0901' --name 'MeshLink VM LAN' | Out-String).Trim()
+          if($LASTEXITCODE -ne 0){throw 'Could not create VM-side test TAP'}
+          $guid=[Guid]$guidText
+          "MESHLINK_VM_TAP_TEST_GUID=$($guid.ToString('B'))" >> $env:GITHUB_ENV
+          $vm=$null
+          for($n=0;$n -lt 40;$n++){
+            $vm=Get-NetAdapter -Name 'MeshLink VM LAN' -ErrorAction SilentlyContinue
+            if($vm -and ([Guid]$vm.InterfaceGuid) -eq $guid){break}
+            Start-Sleep -Milliseconds 500
+          }
+          if(-not $vm -or ([Guid]$vm.InterfaceGuid) -ne $guid){throw 'VM TAP identity did not match'}
+          Set-NetIPInterface -InterfaceIndex $vm.InterfaceIndex -AddressFamily IPv4 -Dhcp Disabled
+          Set-NetIPInterface -InterfaceIndex $vm.InterfaceIndex -AddressFamily IPv6 -RouterDiscovery Disabled
+          Set-DnsClientServerAddress -InterfaceIndex $vm.InterfaceIndex -ResetServerAddresses
+          netsh.exe bridge show adapter
+          ./scripts/prepare-ethernet-bridge.ps1 -VmAdapterGuid $guid -HostIPv4 172.30.251.147 -PrefixLength 24 -Confirm:$false
+      - name: Actual Windows Ethernet bridge ARP and unicast round trip
+        shell: pwsh
+        run: |
+          cargo +stable test --locked -p mesh-agent --lib room::tap_config::native_host_bridge_ethernet_round_trip -- --ignored --nocapture
+          if($LASTEXITCODE -ne 0){exit $LASTEXITCODE}
+      - name: Remove dedicated test bridge and adapters
         if: always()
         shell: pwsh
         run: |
+          if($env:MESHLINK_VM_TAP_TEST_GUID){
+            $out=netsh.exe bridge list
+            $guids=@([regex]::Matches(($out -join "`n"),'\{[0-9a-fA-F-]{36}\}') | ForEach-Object {$_.Value} | Select-Object -Unique)
+            if($guids.Count -gt 1){throw 'Ambiguous bridge identity on ephemeral runner'}
+            if($guids.Count -eq 1){netsh.exe bridge destroy "bridge=$($guids[0])"; if($LASTEXITCODE -ne 0){throw 'Test bridge cleanup failed'}}
+            $tool=Join-Path $env:ProgramFiles 'OpenVPN\bin\tapctl.exe'
+            & $tool delete $env:MESHLINK_VM_TAP_TEST_GUID
+            if($LASTEXITCODE -ne 0){throw 'VM-side TAP cleanup failed'}
+          }
           if($env:MESHLINK_TAP_TEST_GUID) {
             $tool=Join-Path $env:ProgramFiles 'OpenVPN\bin\tapctl.exe'
             & $tool delete $env:MESHLINK_TAP_TEST_GUID
