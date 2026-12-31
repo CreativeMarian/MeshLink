@@ -94,6 +94,11 @@ jobs:
         run: |
           cargo +stable test --locked -p mesh-agent --lib room::tap_config::native_host_bridge_ethernet_round_trip -- --ignored --nocapture
           if($LASTEXITCODE -ne 0){exit $LASTEXITCODE}
+      - name: End-to-end encrypted room through actual Windows bridge
+        shell: pwsh
+        run: |
+          cargo +stable test --locked -p mesh-agent --lib room::tap_config::native_host_bridge_room_round_trip -- --ignored --nocapture
+          if($LASTEXITCODE -ne 0){exit $LASTEXITCODE}
       - name: Remove dedicated test bridge and adapters
         if: always()
         shell: pwsh

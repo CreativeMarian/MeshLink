@@ -281,3 +281,75 @@ foreach($role in @(@{Name='MeshLink Ethernet';Guid=$tapGuid},@{Name='MeshLink VM
     host.disconnect().expect("close host TAP without changing persistent bridge");
     vm.disconnect().expect("close VM-side TAP");
 }
+
+#[cfg(all(test,windows))]
+#[test]
+#[ignore = "Requires the isolated bridge created by native_host_bridge_ethernet_round_trip"]
+fn native_host_bridge_room_round_trip(){
+    use crate::overlay::{EthernetMock,ManagedTapOverlay};
+    use directlink::crypto::StaticIdentity;
+    use std::{path::PathBuf,sync::{Arc,Mutex},time::{Duration,Instant}};
+    let host_guid=normalized_guid(&std::env::var("MESHLINK_TAP_TEST_GUID").expect("room TAP GUID")).unwrap();
+    let vm_guid=normalized_guid(&std::env::var("MESHLINK_VM_TAP_TEST_GUID").expect("VM TAP GUID")).unwrap();
+    let vm_ip:Ipv4Addr="172.30.251.155".parse().unwrap();
+    let host_ip:Ipv4Addr="172.30.251.147".parse().unwrap();
+    let mut vm=mesh_l2::tap::Tap::open(&vm_guid).expect("VM-facing native TAP");
+    let pool=Arc::new(super::signal::SignalPool::new(PathBuf::new(),false));
+    let host=super::RoomService::new(pool.clone());
+    let guest=super::RoomService::new(pool);
+    let gen=|id|Arc::new(StaticIdentity::generate(id).unwrap());
+    let h:super::Overlay=Arc::new(Mutex::new(Box::new(ManagedTapOverlay::new(host_guid,true).unwrap())));
+    let g=EthernetMock::default();
+    let g_backend:super::Overlay=Arc::new(Mutex::new(Box::new(g.clone())));
+    host.create_ethernet_pooled("172.30.251.0/24",host_ip,gen("native-bridge-host"),h,TAP_NAME.into(),vec![],false,true,false,None,
+        Some(("172.30.251.201".parse().unwrap(),"172.30.251.210".parse().unwrap()))).expect("create room with real host TAP");
+    let deadline=Instant::now()+Duration::from_secs(60);
+    let code=loop{
+        let s=host.status();
+        assert_ne!(s.state,"FAILED","native bridge host failed: {:?}",s.error);
+        if let Some(code)=s.short_code{break code;}
+        assert!(Instant::now()<deadline,"native host did not create an eight-digit room: {:?}",s.error);
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    assert_eq!(code.len(),8);
+    guest.join(&code,gen("native-bridge-guest"),g_backend,"Mock".into(),vec![],false,true).expect("join actual encrypted UDP room by code");
+    let deadline=Instant::now()+Duration::from_secs(60);
+    let guest_ip=loop{
+        let s=guest.status();let h=host.status();
+        assert_ne!(h.state,"FAILED","native bridge host failed: {:?}",h.error);
+        assert_ne!(s.state,"FAILED","native bridge guest failed: {:?}",s.error);
+        if s.state=="CONNECTED"&&h.members.len()==2{break s.local_ip.expect("assigned room IP");}
+        assert!(Instant::now()<deadline,"native bridge room did not connect: {:?} {:?}",h.error,s.error);
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    assert!((201..=210).contains(&guest_ip.octets()[3]));
+    let guest_mac=[2,0,0,0,0,99];
+    let mut arp=mesh_l2::arp::probe(guest_mac,vm_ip).unwrap();arp.resize(60,0);
+    // Remote guest -> actual encrypted room -> native room TAP -> Windows
+    // bridge -> VM-facing TAP. No packet is injected directly into the host
+    // overlay by the test. The guest NIC is mocked; all host-side bridging is real.
+    let deadline=Instant::now()+Duration::from_secs(15);
+    loop{
+        g.outgoing(arp.clone());
+        if vm.read_frame(Duration::from_millis(300)).expect("VM-side bridged RX").is_some_and(|f|f==arp){break;}
+        assert!(Instant::now()<deadline,"remote guest ARP never reached Windows bridge VM port");
+    }
+    // A real IPv4 packet with an unchanged source/destination crosses the bridge
+    // in the opposite direction. Also exercise full-size raw Ethernet frames.
+    let mut reply=guest_mac.to_vec();reply.extend(vm.mac());reply.extend([0x08,0x00]);reply.extend(crate::icmp::echo_request(vm_ip,guest_ip));reply.resize(reply.len().max(60),0);
+    let mut mtu=guest_mac.to_vec();mtu.extend(vm.mac());mtu.extend([0x88,0xb5]);mtu.extend([0x4d;1500]);
+    for frame in [&reply,&mtu]{
+        let deadline=Instant::now()+Duration::from_secs(15);
+        loop{
+            vm.write_frame(frame,Duration::from_secs(1)).expect("VM-side Ethernet injection");
+            if g.incoming().contains(frame){break;}
+            assert!(Instant::now()<deadline,"VM-origin Ethernet never reached the remote guest");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+    guest.leave();host.leave();
+    assert!(!host.status().active && !guest.status().active);
+    assert_eq!(host.status().state,"CLOSED","{:?}",host.status().error);
+    vm.disconnect().expect("disconnect isolated VM TAP");
+    println!("Actual UDP/Noise room, eight-digit join, ARP, raw IPv4 and full-MTU Ethernet crossed the real Windows bridge");
+}
