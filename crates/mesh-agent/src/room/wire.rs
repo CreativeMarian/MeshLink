@@ -113,9 +113,13 @@ pub fn valid_endpoint(a:&SocketAddr)->bool {
         SocketAddr::V6(a)=>a.scope_id()==0 && a.ip().to_ipv4_mapped().is_none() && (a.ip().segments()[0]&0xffc0)!=0xfe80,
     }
 }
+/// APIPA is link-local and cannot be advertised as an internet punch candidate.
+pub fn usable_endpoint(a:&SocketAddr)->bool{
+    valid_endpoint(a)&&!matches!(a,SocketAddr::V4(v) if v.ip().is_link_local())
+}
 pub fn endpoints(values:Vec<SocketAddr>)->Vec<SocketAddr>{
     let mut out=Vec::new();
-    for a in values { if valid_endpoint(&a)&&!out.contains(&a)&&out.len()<MAX_CANDIDATES { out.push(a); } }
+    for a in values { if usable_endpoint(&a)&&!out.contains(&a)&&out.len()<MAX_CANDIDATES { out.push(a); } }
     out
 }
 impl Invite {

@@ -8,7 +8,7 @@
 //! 纯逻辑零网络依赖；网络部分在 [`binding_exchange`]，可注入任意 socket 测试。
 //! FINGERPRINT 校验用 IEEE CRC32（RFC 5389 §15.5，XOR 0x5354554E）。
 
-use std::net::{Ipv4Addr, SocketAddrV4};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 use std::time::{Duration, Instant};
 
 /// RFC 5389 §6 魔数。
@@ -64,12 +64,15 @@ pub struct CandidateWire {
 pub enum StunAttr {
     XorMapped(SocketAddrV4),
     Mapped(SocketAddrV4),
+    XorMappedV6(SocketAddrV6),
+    MappedV6(SocketAddrV6),
     Username(String),
     Software(String),
     ErrorCode { class: u8, number: u8, reason: String },
     Fingerprint(u32),
     /// RFC 5780 OTHER-ADDRESS（服务器第二 ip:port；行为发现能力指示）
     OtherAddress(SocketAddrV4),
+    OtherAddressV6(SocketAddrV6),
     /// RFC 5780 CHANGE-REQUEST（change-ip / change-port 标志）
     ChangeRequest { change_ip: bool, change_port: bool },
     /// 本端候选集（punch 请求携带；超限截断）
@@ -110,6 +113,16 @@ impl StunMessage {
                     v[2..4].copy_from_slice(&a.port().to_be_bytes());
                     v[4..8].copy_from_slice(&a.ip().octets());
                     push_attr(&mut body, ATTR_MAPPED_ADDRESS, &v);
+                }
+                StunAttr::XorMappedV6(a) | StunAttr::MappedV6(a) | StunAttr::OtherAddressV6(a) => {
+                    let xor=matches!(attr,StunAttr::XorMappedV6(_));
+                    let t=if xor{ATTR_XOR_MAPPED_ADDRESS}else if matches!(attr,StunAttr::OtherAddressV6(_)){ATTR_OTHER_ADDRESS}else{ATTR_MAPPED_ADDRESS};
+                    let mut v=[0u8;20];v[1]=0x02;
+                    v[2..4].copy_from_slice(&(if xor{a.port()^(MAGIC_COOKIE>>16) as u16}else{a.port()}).to_be_bytes());
+                    let mut raw=a.ip().octets();
+                    if xor{for (b,mask) in raw.iter_mut().zip(MAGIC_COOKIE.to_be_bytes().into_iter().chain(self.txid)){*b^=mask;}}
+                    v[4..].copy_from_slice(&raw);
+                    push_attr(&mut body,t,&v);
                 }
                 StunAttr::Username(s) | StunAttr::Software(s) => {
                     let t = if matches!(attr, StunAttr::Username(_)) { ATTR_USERNAME } else { ATTR_SOFTWARE };
@@ -207,6 +220,14 @@ impl StunMessage {
         Ok(Self { msg_type, txid, attrs })
     }
 
+    /// Family-neutral reflected address; prefer XOR-MAPPED over legacy MAPPED.
+    pub fn mapped_endpoint(&self)->Option<SocketAddr>{
+        self.attrs.iter().find_map(|a|match a{
+            StunAttr::XorMapped(a)=>Some(SocketAddr::V4(*a)),StunAttr::XorMappedV6(a)=>Some(SocketAddr::V6(*a)),_=>None,
+        }).or_else(||self.attrs.iter().find_map(|a|match a{
+            StunAttr::Mapped(a)=>Some(SocketAddr::V4(*a)),StunAttr::MappedV6(a)=>Some(SocketAddr::V6(*a)),_=>None,
+        }))
+    }
     pub fn get_xor_mapped(&self) -> Option<SocketAddrV4> {
         self.attrs.iter().find_map(|a| match a {
             StunAttr::XorMapped(a) => Some(*a),
@@ -215,8 +236,19 @@ impl StunMessage {
     }
 }
 
-fn parse_attr(t: u16, v: &[u8], _txid: &[u8; 12]) -> Result<StunAttr, StunError> {
-    // RFC 5389 §15.2：XOR-MAPPED 只 XOR magic cookie（不含 txid），故 _txid 未用
+fn parse_attr(t: u16, v: &[u8], txid: &[u8; 12]) -> Result<StunAttr, StunError> {
+    // IPv6 XOR-MAPPED uses the 32-bit cookie followed by the 96-bit transaction ID.
+    if matches!(t,ATTR_XOR_MAPPED_ADDRESS|ATTR_MAPPED_ADDRESS|ATTR_OTHER_ADDRESS)&&v.get(1)==Some(&0x02){
+        if v.len()!=20{return Err(StunError::BadAttribute);}
+        let mut raw:[u8;16]=v[4..20].try_into().map_err(|_|StunError::BadAttribute)?;
+        let mut port=u16::from_be_bytes([v[2],v[3]]);
+        if t==ATTR_XOR_MAPPED_ADDRESS{
+            port^=(MAGIC_COOKIE>>16) as u16;
+            for (b,mask) in raw.iter_mut().zip(MAGIC_COOKIE.to_be_bytes().into_iter().chain(txid.iter().copied())){*b^=mask;}
+        }
+        let a=SocketAddrV6::new(Ipv6Addr::from(raw),port,0,0);
+        return Ok(match t{ATTR_XOR_MAPPED_ADDRESS=>StunAttr::XorMappedV6(a),ATTR_OTHER_ADDRESS=>StunAttr::OtherAddressV6(a),_=>StunAttr::MappedV6(a)});
+    }
     match t {
         ATTR_XOR_MAPPED_ADDRESS | ATTR_MAPPED_ADDRESS => {
             if v.len() < 8 || v[1] != 0x01 {
@@ -569,5 +601,20 @@ mod tests {
         .unwrap_err();
         assert_eq!(sends, 4, "首播 + 3 次重传");
         assert_eq!(err, StunError::TooShort);
+    }
+}
+
+#[cfg(test)]
+mod ipv6_mapping_tests{
+    use super::*;
+    #[test]fn ipv6_xor_mapped_codec_and_plain_mapping(){
+        let a:SocketAddrV6="[2001:db8:1234:5678:11:2233:4455:6677]:32853".parse().unwrap();
+        let txid=[0xb7,0xe7,0xa7,0x01,0xbc,0x34,0xd6,0x86,0xfa,0x87,0xdf,0xae];
+        let msg=StunMessage{msg_type:BINDING_RESPONSE,txid,attrs:vec![StunAttr::XorMappedV6(a)]};
+        let raw=msg.encode();
+        assert_eq!(&raw[24..44],&[0,2,0xa1,0x47,0x01,0x13,0xa9,0xfa,0xa5,0xd3,0xf1,0x79,0xbc,0x25,0xf4,0xb5,0xbe,0xd2,0xb9,0xd9]);
+        assert_eq!(StunMessage::decode(&raw).unwrap().mapped_endpoint(),Some(SocketAddr::V6(a)));
+        let msg=StunMessage{msg_type:BINDING_RESPONSE,txid,attrs:vec![StunAttr::MappedV6(a)]};
+        assert_eq!(StunMessage::decode(&msg.encode()).unwrap().mapped_endpoint(),Some(SocketAddr::V6(a)));
     }
 }

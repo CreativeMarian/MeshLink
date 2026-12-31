@@ -18,9 +18,10 @@ struct Address { index:u32, ip:String, prefix:u8 }
 struct Route { index:u32, alias:String, prefix:String, next:String, metric:u32 }
 #[derive(Clone,Debug,Deserialize)]
 struct Snapshot { adapters:Vec<Adapter>, addresses:Vec<Address>, routes:Vec<Route>, ip_interfaces:Vec<IpInterface>, dns:Vec<Dns>,
-    #[serde(default)] ipv6_addresses:Vec<Address>, #[serde(default)] proxy_processes:Vec<String>, #[serde(default)] system_proxy:bool, #[serde(default)] env_proxy:bool }
+    #[serde(default)] ipv6_addresses:Vec<Address>, #[serde(default)] proxy_processes:Vec<String>, #[serde(default)] system_proxy:bool, #[serde(default)] env_proxy:bool, #[serde(default)] firewall_profiles:Vec<String> }
 #[derive(Clone,Debug)]
 pub(super) struct UplinkPolicy{
+    // Strict bypass when a foreign TUN is active; otherwise a missing family may use local automatic routing.
     pub pin:bool,
     pub v4:Option<u32>,
     pub v6:Option<u32>,
@@ -36,7 +37,7 @@ struct Dns { index:u32, family:String, servers:Vec<String> }
 fn looks_tun(a:&Adapter)->bool {
     let name=a.name.to_ascii_lowercase();
     let desc=a.description.to_ascii_lowercase();
-    ["wintun","sing-box","mihomo","clash","v2ray","wireguard","warp tunnel"]
+    ["wintun","sing-box","mihomo","clash","v2ray","wireguard","warp tunnel","tailscale","openvpn","tap-windows","tun2socks"]
         .iter().any(|s|name.contains(s)||desc.contains(s))
         || name=="tun" || name.starts_with("tun-")
 }
@@ -60,14 +61,15 @@ $p=@(Get-NetIPInterface -PolicyStore ActiveStore | ForEach-Object {
 $d=@(Get-DnsClientServerAddress | ForEach-Object {
     [PSCustomObject]@{index=[int]$_.InterfaceIndex;family=[string]$_.AddressFamily;servers=[string[]]@($_.ServerAddresses | Where-Object { $_ -ne $null -and $_ -ne '' })}
 })
-$i6=@(Get-NetIPAddress -AddressFamily IPv6 -PolicyStore ActiveStore | ForEach-Object {
+$i6=@(Get-NetIPAddress -AddressFamily IPv6 -PolicyStore ActiveStore -ErrorAction SilentlyContinue | Where-Object { $_.AddressState -in @('Preferred','Deprecated') -and -not $_.SkipAsSource } | ForEach-Object {
     [PSCustomObject]@{index=[int]$_.InterfaceIndex;ip=[string]$_.IPAddress;prefix=[int]$_.PrefixLength}
 })
 $proxy=@(Get-Process -Name 'v2rayN','sing-box','xray','mihomo','clash','clash-meta','clash-verge','nekoray','hiddify','warp-svc' -ErrorAction SilentlyContinue | Select-Object -ExpandProperty ProcessName -Unique)
 $settings=Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings' -ErrorAction SilentlyContinue
 $systemProxy=([int]$settings.ProxyEnable -eq 1 -or [bool]$settings.AutoConfigURL)
 $envProxy=[bool]($env:HTTP_PROXY -or $env:HTTPS_PROXY -or $env:ALL_PROXY)
-[PSCustomObject]@{adapters=$a;addresses=$i;ipv6_addresses=$i6;routes=$r;ip_interfaces=$p;dns=$d;proxy_processes=$proxy;system_proxy=$systemProxy;env_proxy=$envProxy} | ConvertTo-Json -Depth 5 -Compress
+$fw=@(Get-NetFirewallProfile -ErrorAction SilentlyContinue | ForEach-Object { "$($_.Name): enabled=$($_.Enabled), inbound=$($_.DefaultInboundAction), outbound=$($_.DefaultOutboundAction)" })
+[PSCustomObject]@{adapters=$a;addresses=$i;ipv6_addresses=$i6;routes=$r;ip_interfaces=$p;dns=$d;proxy_processes=$proxy;system_proxy=$systemProxy;env_proxy=$envProxy;firewall_profiles=$fw} | ConvertTo-Json -Depth 5 -Compress
 "#)?;
     serde_json::from_str(&raw).map_err(|e|format!("无法读取 Windows 网卡与默认路由快照：{e}"))
 }
@@ -89,13 +91,20 @@ fn direct_index(snapshot:&Snapshot,adapter:&str,v6:bool)->Option<u32>{
 fn uplink_policy(snapshot:&Snapshot,adapter:&str)->UplinkPolicy{
     let foreign:Vec<_>=snapshot.adapters.iter().filter(|a|!owned(a,adapter)&&looks_tun(a)).collect();
     let pin=foreign.iter().any(|a|a.up);
-    let v4=if pin{direct_index(snapshot,adapter,false)}else{None};
-    let v6=if pin{direct_index(snapshot,adapter,true)}else{None};
+    // Even without a proxy TUN, prefer a real, active default-route adapter.
+    // APIPA, disconnected interfaces and virtual switches without a default
+    // route must not be preferred ahead of the actual internet uplink.
+    let v4=direct_index(snapshot,adapter,false);
+    let v6=direct_index(snapshot,adapter,true);
     let excluded=snapshot.addresses.iter().chain(&snapshot.ipv6_addresses)
         .filter(|a|foreign.iter().any(|x|x.index==a.index)||snapshot.adapters.iter().any(|x|owned(x,adapter)&&x.index==a.index))
         .filter_map(|a|a.ip.parse().ok()).collect();
-    let allowed=snapshot.addresses.iter().filter(|a|Some(a.index)==v4)
-        .chain(snapshot.ipv6_addresses.iter().filter(|a|Some(a.index)==v6))
+    let allowed_for=|a:&Address,index:Option<u32>| {
+        snapshot.adapters.iter().any(|x|x.index==a.index&&x.up&&!owned(x,adapter)&&!looks_tun(x))
+            && match index{Some(i)=>i==a.index,None=>!pin}
+    };
+    let allowed=snapshot.addresses.iter().filter(|a|allowed_for(a,v4))
+        .chain(snapshot.ipv6_addresses.iter().filter(|a|allowed_for(a,v6)))
         .filter_map(|a|a.ip.parse().ok()).collect();
     UplinkPolicy{pin,v4,v6,allowed,excluded}
 }
@@ -113,10 +122,17 @@ impl NetworkGuard {
         let original=snapshot()?;
         let tun:Vec<_>=original.adapters.iter().filter(|a|a.up&&!owned(a,adapter)&&looks_tun(a)).map(|a|format!("{} (#{} / {})",a.name,a.index,a.description)).collect();
         trace.info("PROXY_DETECTED",format!("系统代理/PAC={}；环境代理={}；代理进程={:?}；活动 TUN/VPN={:?}",original.system_proxy,original.env_proxy,original.proxy_processes,tun));
+        trace.info("FIREWALL_STATUS",format!("Windows 防火墙配置（只读；不代表具体 UDP 端口是否可达）={:?}",original.firewall_profiles));
         let policy=uplink_policy(&original,adapter);
         trace.info("PROXY_POLICY",if policy.pin{
             format!("检测到活动 TUN；MeshLink UDP 仅使用非 TUN 默认出口：IPv4 接口 {:?}、IPv6 接口 {:?}；候选源地址 {:?}",policy.v4,policy.v6,policy.allowed)
-        }else{"未发现活动 TUN：使用 Windows 自动选路，排除已识别的代理和 MeshLink 地址；不改变系统代理。".into()});
+        }else{format!("未发现活动 TUN：按有效默认路由选择 IPv4 接口 {:?}、IPv6 接口 {:?}；源地址 {:?}；仅绑定本程序 UDP，不改变系统代理或路由。",policy.v4,policy.v6,policy.allowed)});
+        for (family,index) in [("IPv4",policy.v4),("IPv6",policy.v6)] {
+            if let Some(index)=index{
+                let name=original.adapters.iter().find(|a|a.index==index).map(|a|a.name.as_str()).unwrap_or("?");
+                trace.info("UDP_UPLINK",format!("{family} 实际出口 {name} (#{index})"));
+            }else{trace.warn("UDP_UPLINK",format!("{family} 无非 TUN 默认路由，{}",if policy.pin{"禁用该地址族"}else{"仅尝试 Windows 自动局域网选路"}));}
+        }
         Self::from_snapshot(adapter,original)
     }
     pub(super) fn uplink_policy(&self)->UplinkPolicy{uplink_policy(&self.original,&self.adapter)}
@@ -214,7 +230,7 @@ mod tests{
             routes:vec![Route{index:4,alias:"Ethernet".into(),prefix:"0.0.0.0/0".into(),next:"192.168.10.1".into(),metric:0}],
             ip_interfaces:vec![IpInterface{index:4,family:"IPv4".into(),metric:25,dhcp:"Enabled".into(),automatic_metric:"Enabled".into()}],
             dns:vec![Dns{index:4,family:"IPv4".into(),servers:vec!["192.168.10.1".into()]}],
-            ipv6_addresses:vec![],proxy_processes:vec![],system_proxy:false,env_proxy:false,
+            ipv6_addresses:vec![],proxy_processes:vec![],system_proxy:false,env_proxy:false,firewall_profiles:vec![],
         }
     }
     #[test]fn network_guard_allows_only_room_additions(){
@@ -253,9 +269,24 @@ mod tests{
         s.adapters[3].up=false;assert!(!NetworkGuard::from_snapshot("MeshLink",s.clone()).unwrap().uplink_policy().pin);
         s.adapters.push(adapter(13,"MeshLink","Intel Ethernet"));assert!(NetworkGuard::from_snapshot("MeshLink",s).is_err());
     }
-    #[test]fn proxy_process_without_tun_keeps_automatic_routing(){
+    #[test]fn proxy_process_without_tun_still_selects_real_default_route(){
         let mut s=baseline();s.system_proxy=true;s.env_proxy=true;s.proxy_processes.push("v2rayN".into());
-        assert!(!NetworkGuard::from_snapshot("MeshLink",s).unwrap().uplink_policy().pin);
+        let policy=NetworkGuard::from_snapshot("MeshLink",s).unwrap().uplink_policy();
+        assert!(!policy.pin);assert_eq!(policy.v4,Some(4));assert_eq!(policy.v6,None);
+    }
+    #[test]fn real_uplink_candidate_excludes_disconnected_and_non_uplink_interfaces(){
+        let mut s=baseline();
+        s.adapters[1].up=false;
+        s.addresses.push(Address{index:7,ip:"169.254.202.24".into(),prefix:16});
+        s.addresses.push(Address{index:9,ip:"172.18.0.1".into(),prefix:16});
+        s.ipv6_addresses.push(Address{index:4,ip:"2408:abcd::1".into(),prefix:64});
+        s.routes.push(Route{index:4,alias:"Ethernet".into(),prefix:"::/0".into(),next:"fe80::1".into(),metric:10});
+        let p=uplink_policy(&s,"MeshLink");
+        assert_eq!((p.v4,p.v6),(Some(4),Some(4)));
+        assert!(p.allowed.contains(&"192.168.10.147".parse().unwrap()));
+        assert!(p.allowed.contains(&"2408:abcd::1".parse().unwrap()));
+        assert!(!p.allowed.contains(&"172.18.0.1".parse().unwrap()));
+        assert!(!p.allowed.contains(&"169.254.202.24".parse().unwrap()));
     }
     #[cfg(windows)]
     #[test]

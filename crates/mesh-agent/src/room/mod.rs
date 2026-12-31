@@ -143,7 +143,7 @@ impl RoomService {
                 }
                 t.phase("收集 UDP / STUN 候选");
                 let net=UdpPair::bind_with_policy(stun,public,loopback,policy.as_ref(),Some(&t)).map_err(|e|e.to_string())?;
-                t.info("UDP_CANDIDATES",net.diagnostic());
+                t.info("UDP_STATS",net.diagnostic());t.info("UDP_CANDIDATES",net.candidate_diagnostic());
                 #[cfg(test)] let net={let mut n=net;n.set_faults(faults);n};
                 if s.load(Ordering::Acquire){return Ok(());}
                 if let Some(invite)=invite {
@@ -475,7 +475,7 @@ fn run_host(mut net:UdpPair,invite:Invite,vm_config:Option<mesh_ipc::proto::VmBr
         v.room_id=invite.room_id();v.code=Some(current.code()?);v.short_code=Some(short_code);v.local_ip=Some(host_ip);v.state="WAITING".into();v.ipv6_available=net.has_v6();
         v.network_cidr=Some(network.cidr());v.host_ip=Some(host_ip);v.max_members=invite.capacity();v.vm_alias=network.vm_alias;v.vm_bridge=vm.as_ref().map(|b|b.info.clone());v.lan_route=invite.lan;v.lan_status=lan_runtime.as_ref().map(|r|r.info.clone());v.same_lan=invite.same_lan;v.bridge_status=same.as_ref().map(|r|r.status());
     }
-    trace.phase("等待成员加入");trace.info("HOST_WAITING",format!("房间已创建；{}",net.diagnostic()));
+    trace.phase("等待成员加入");trace.info("HOST_WAITING",format!("房间已创建；{}",net.diagnostic()));trace.info("HOST_CANDIDATES",net.candidate_diagnostic());
     let mut peers=HashMap::<String,HostPeer>::new();
     let mut trace_tick=Instant::now();
     let mut tick=Instant::now();let mut stun=Instant::now();let mut status=Instant::now();let mut broker_tick=Instant::now();
@@ -488,13 +488,14 @@ fn run_host(mut net:UdpPair,invite:Invite,vm_config:Option<mesh_ipc::proto::VmBr
         }
         for (from,bytes) in net.receive(64){
             if net.handle_stun(from,&bytes){continue;}
+            net.record_peer_receive(from);
             if let Some(s)=invite.open(&bytes){host_signal(&net,&bus,&invite,&mut peers,same.as_ref(),s,Some(from),trace);}
             else {host_packet(&net,overlay,&invite,vm.as_ref(),same.as_mut(),&identity,&mut peers,from,&bytes,trace);}
             if let Some(e)=same.as_mut().and_then(|r|r.take_fault()){return Err(e);}
         }
         for _ in 0..64{let Some(data)=outgoing(overlay)?else{break;};host_forward(&net,overlay,&invite,vm.as_ref(),&mut peers,None,&data);}
         net.expire_stun();
-        if stun.elapsed()>=Duration::from_secs(12){net.refresh_interfaces();net.refresh_stun();stun=Instant::now();}
+        if stun.elapsed()>=net.stun_interval(){net.refresh_interfaces();net.refresh_stun();stun=Instant::now();}
         if tick.elapsed()>=Duration::from_secs(2){
             let old=peers.len();
             peers.retain(|id,p|{
@@ -518,10 +519,17 @@ fn run_host(mut net:UdpPair,invite:Invite,vm_config:Option<mesh_ipc::proto::VmBr
         if trace_tick.elapsed()>=Duration::from_secs(5){
             let connected=peers.values().filter(|p|p.connected).count();
             trace.phase(if peers.len()>connected{"等待成员握手 / IP 确认"}else if connected>0{"房间已连接"}else{"等待成员加入"});
-            trace.info("HOST_PROGRESS",format!("预留成员={} 已连接成员={}；{}；{}",peers.len(),connected,bus.diagnostic(),net.diagnostic()));
+            trace.info("HOST_PROGRESS",format!("预留成员={} 已连接成员={}；{}",peers.len(),connected,bus.diagnostic()));
+            trace.info("HOST_UDP_STATS",net.diagnostic());
             trace_tick=Instant::now();
         }
         if status.elapsed()>=Duration::from_millis(200){
+            let latest_candidates=net.candidates();
+            if latest_candidates!=current.candidates{
+                current.candidates=latest_candidates;
+                if let Ok(code)=current.code(){view.lock().unwrap().code=Some(code);}
+                trace.info("HOST_CANDIDATES_UPDATED",net.candidate_diagnostic());
+            }
             let mut v=view.lock().unwrap();v.members=members(&invite.host_id,host_ip,&peers);
             v.state=(if v.members.len()>1{"CONNECTED"}else{"WAITING"}).into();v.path="房主直连".into();v.signals=bus.online();v.directory_signals=directory.online();v.ipv6_available=net.has_v6();
             v.bridge_status=same.as_ref().map(|r|r.status());v.path_switches=peers.values().map(|p|p.paths.switches()).fold(0u32,u32::saturating_add);status=Instant::now();
@@ -710,7 +718,8 @@ fn run_guest(mut net:UdpPair,invite:Invite,preferred:Option<Ipv4Addr>,identity:A
         v.network_cidr=Some(invite.network().cidr());v.host_ip=Some(invite.host_ip());v.max_members=invite.capacity();v.vm_alias=invite.network().vm_alias;v.lan_route=invite.lan;v.same_lan=invite.same_lan;
     }
     trace.phase("等待房主回复加入请求");
-    trace.info("GUEST_CANDIDATES",format!("邀请房主候选={:?}；排除重叠后的可用候选={:?}；{}",invite.candidates,g.candidates,net.diagnostic()));
+    trace.info("GUEST_CANDIDATES",format!("邀请房主候选={:?}；排除重叠后的可用候选={:?}",invite.candidates,g.candidates));
+    trace.info("GUEST_LOCAL_CANDIDATES",net.candidate_diagnostic());trace.info("GUEST_UDP_STATS",net.diagnostic());
     let mut trace_tick=Instant::now();
     let mut next_join=start;let mut next_handshake=start;let mut first_handshake=None;let mut next_ping=start;
     let mut stun=start;let mut status=start;let mut broker_tick=start;let mut retry_handshake=start;
@@ -720,8 +729,12 @@ fn run_guest(mut net:UdpPair,invite:Invite,preferred:Option<Ipv4Addr>,identity:A
         let now=Instant::now();
         if g.ready&&g.seen.elapsed()<RECONNECT_AFTER&&g.paths.active().is_some(){last_ready=Some(now);}
         if let Err(e)=connection_deadline(start,last_ready,now){
-            let detail=if last_ready.is_some(){e}else{join_failure(g.offer_received,g.channel.is_some(),g.local.is_some(),!bus.online().is_empty(),g.candidates.len())};
-            trace.error("JOIN_TIMEOUT",format!("{detail}；{}；{}",bus.diagnostic(),net.diagnostic()));
+            let mut detail=if last_ready.is_some(){e}else{join_failure(g.offer_received,g.channel.is_some(),g.local.is_some(),!bus.online().is_empty(),g.candidates.len())};
+            if last_ready.is_none()&&g.channel.is_none()&&net.no_peer_datagrams(){
+                detail.push_str("；本机未收到任何非 STUN UDP 数据，请结合房主日志确认实际网络出口、ISP/路由器及防火墙是否允许双向 UDP");
+            }
+            trace.error("JOIN_TIMEOUT",format!("{detail}；{}",net.diagnostic()));
+            trace.info("JOIN_TIMEOUT_SIGNAL",bus.diagnostic());trace.info("JOIN_TIMEOUT_CANDIDATES",net.candidate_diagnostic());
             return Err(detail);
         }
         // Continue probing the original channel first. If it cannot recover, renegotiate with
@@ -736,6 +749,7 @@ fn run_guest(mut net:UdpPair,invite:Invite,preferred:Option<Ipv4Addr>,identity:A
         }
         for (from,bytes) in net.receive(64){
             if net.handle_stun(from,&bytes){continue;}
+            net.record_peer_receive(from);
             if let Some(s)=invite.open(&bytes){g.on_signal(&identity,s,Some(from),trace)?;g.candidates.retain(|a|!outer_conflicts(&invite,*a));}
             else{guest_packet(&net,overlay,adapter,&invite,&identity,&mut g,guard.as_ref(),&mut watch,from,&bytes,trace)?;}
         }
@@ -777,10 +791,12 @@ fn run_guest(mut net:UdpPair,invite:Invite,preferred:Option<Ipv4Addr>,identity:A
             }
         }
         net.expire_stun();
-        if stun.elapsed()>=Duration::from_secs(12){net.refresh_interfaces();net.refresh_stun();stun=Instant::now();}
+        if stun.elapsed()>=net.stun_interval(){net.refresh_interfaces();net.refresh_stun();stun=Instant::now();}
         if broker_tick.elapsed()>=Duration::from_secs(10){bus.reconcile(&pool.room_brokers());broker_tick=Instant::now();}
         if trace_tick.elapsed()>=Duration::from_secs(5){
-            trace.info("GUEST_PROGRESS",format!("收到房主 Offer={}，双向握手={}，已分配 IP={:?}，房主确认={}，已尝试 {} 秒；远端候选 {:?}；{}；{}",g.offer_received,g.channel.is_some(),g.local,g.ready,start.elapsed().as_secs(),g.candidates,bus.diagnostic(),net.diagnostic()));
+            trace.info("GUEST_PROGRESS",format!("收到房主 Offer={}，双向握手={}，已分配 IP={:?}，房主确认={}，已尝试 {} 秒；{}",g.offer_received,g.channel.is_some(),g.local,g.ready,start.elapsed().as_secs(),bus.diagnostic()));
+            trace.info("GUEST_UDP_STATS",net.diagnostic());
+            trace.limited("INFO","GUEST_LOCAL_CANDIDATES","local",net.candidate_diagnostic());
             trace_tick=Instant::now();
         }
         if status.elapsed()>=Duration::from_millis(200){

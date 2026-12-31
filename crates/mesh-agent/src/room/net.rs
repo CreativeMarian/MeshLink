@@ -1,15 +1,18 @@
-//! IPv4/IPv6 双 socket 同时打洞；IPv4 STUN 使用实际房间数据 socket 取得反射候选。
-use super::wire::{endpoints, valid_endpoint};
+//! IPv4/IPv6 双 socket 同时打洞；双栈 STUN 使用实际房间数据 socket 取得反射候选。
+use super::wire::{endpoints, usable_endpoint};
 use super::{network_guard::UplinkPolicy,Trace};
 use std::cell::RefCell;
-use directlink::ice::stun::{new_txid, StunMessage, StunAttr, BINDING_RESPONSE};
+use directlink::ice::stun::{new_txid, StunMessage, BINDING_RESPONSE};
 use std::collections::HashMap;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6, ToSocketAddrs, UdpSocket};
 use std::time::{Duration, Instant};
 
 #[derive(Default,Debug)]
-struct Traffic{sent_v4:u64,sent_v6:u64,rx_v4:u64,rx_v6:u64,send_errors:u64,receive_errors:u64,excluded:u64,last_error:Option<String>}
+struct Traffic{sent_v4:u64,sent_v6:u64,rx_v4:u64,rx_v6:u64,peer_rx_v4:u64,peer_rx_v6:u64,send_errors:u64,receive_errors:u64,excluded:u64,last_error:Option<String>}
+#[derive(Clone,Copy)]
+struct PendingStun { server:SocketAddr, started:Instant, next:Instant, attempts:u8 }
+const STUN_DEADLINE:Duration=Duration::from_secs(3);
 #[cfg(windows)]
 pub(super) fn pin_socket(socket:&UdpSocket,index:u32,v6:bool)->io::Result<()>{
     use std::os::windows::io::AsRawSocket;
@@ -36,17 +39,18 @@ pub struct UdpPair {
     policy:Option<UplinkPolicy>,
     traffic:RefCell<Traffic>,
     #[cfg(test)] faults:Option<std::sync::Arc<std::sync::atomic::AtomicU8>>,
-    servers: Vec<SocketAddrV4>,
-    pending: HashMap<[u8;12],SocketAddrV4>,
-    pending_since: Instant,
-    mapped: HashMap<SocketAddrV4,SocketAddrV4>,
+    servers: Vec<SocketAddr>,
+    pending: HashMap<[u8;12],PendingStun>,
+    mapped: HashMap<SocketAddr,SocketAddr>,
+    stun_timeouts:u64,
+    stun_responses:u64,
 }
 impl UdpPair {
     #[cfg(test)]
     pub fn bind(servers:Vec<SocketAddrV4>, public:bool, loopback:bool)->io::Result<Self>{
         Self::bind_with_policy(servers,public,loopback,None,None)
     }
-    pub fn bind_with_policy(mut servers:Vec<SocketAddrV4>,public:bool,loopback:bool,policy:Option<&UplinkPolicy>,trace:Option<&Trace>)->io::Result<Self>{
+    pub fn bind_with_policy(servers:Vec<SocketAddrV4>,public:bool,loopback:bool,policy:Option<&UplinkPolicy>,trace:Option<&Trace>)->io::Result<Self>{
         let bind_family=|v6:bool|->io::Result<UdpSocket>{
             let socket=if v6{
                 let s=socket2::Socket::new(socket2::Domain::IPV6,socket2::Type::DGRAM,Some(socket2::Protocol::UDP))?;
@@ -54,9 +58,10 @@ impl UdpPair {
                 s.bind(&SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::UNSPECIFIED,0,0,0)).into())?;
                 s.into()
             }else{UdpSocket::bind("0.0.0.0:0")?};
-            if let Some(p)=policy.filter(|p|p.pin){
-                let index=(if v6{p.v6}else{p.v4}).ok_or_else(||io::Error::new(io::ErrorKind::AddrNotAvailable,"没有该地址族的非 TUN 默认出口"))?;
-                pin_socket(&socket,index,v6)?;
+            if let Some(p)=policy{
+                let index=if v6{p.v6}else{p.v4};
+                if let Some(index)=index{pin_socket(&socket,index,v6)?;}
+                else if p.pin{return Err(io::Error::new(io::ErrorKind::AddrNotAvailable,"没有该地址族的非 TUN 默认出口"));}
             }
             socket.set_nonblocking(true)?;
             Ok(socket)
@@ -66,27 +71,38 @@ impl UdpPair {
         if let Some(t)=trace{
             for (family,res) in [("IPv4",&v4),("IPv6",&v6)]{
                 match res{
-                    Ok(s)=>t.info("UDP_BIND",format!("{family} UDP 绑定 {:?}，非 TUN 出口绑定={}",s.local_addr().ok(),policy.is_some_and(|p|p.pin))),
+                    Ok(s)=>t.info("UDP_BIND",format!("{family} UDP 绑定 {:?}，出口接口 {:?}",s.local_addr().ok(),policy.and_then(|p|if family=="IPv6"{p.v6}else{p.v4}))),
                     Err(e)=>t.warn("UDP_BIND_FAILED",format!("{family}: {e}")),
                 }
             }
         }
         let v4=v4.ok();let v6=v6.ok();
         if v4.is_none()&&v6.is_none(){return Err(io::Error::new(io::ErrorKind::AddrNotAvailable,"无法建立房间 UDP socket；查看 UDP_BIND_FAILED 和代理出口检测日志"));}
-        if public && servers.is_empty() {
-            for name in ["stun.l.google.com:19302","stun.cloudflare.com:3478"]{
-                if let Ok(addrs)=name.to_socket_addrs(){if let Some(SocketAddr::V4(a))=addrs.filter(|a|a.is_ipv4()).next(){servers.push(a);}}
+        let mut servers:Vec<SocketAddr>=endpoints(servers.into_iter().map(SocketAddr::V4).collect()).into_iter().take(if public{2}else{4}).collect();
+        // Keep ranked IPv4 services and fill the remaining slots by provider;
+        // discover IPv6 endpoints as well instead of assuming a global address is reachable.
+        if public {
+            for name in ["stun.cloudflare.com:3478","stun.l.google.com:19302","stun1.l.google.com:19302","stun2.l.google.com:19302"]{
+                if let Ok(addrs)=name.to_socket_addrs(){
+                    let addrs=addrs.collect::<Vec<_>>();
+                    for (is_v6,max) in [(false,4),(true,2)]{
+                        if servers.iter().filter(|a|a.is_ipv6()==is_v6).count()>=max{continue;}
+                        if let Some(a)=addrs.iter().find(|a|a.is_ipv6()==is_v6&&!servers.contains(a)).copied(){servers.push(a);}
+                    }
+                }
             }
         }
-        servers.truncate(4);
-        let mut this=Self{v4,v6,hosts:vec![],loopback,room_networks:vec![],policy:policy.cloned(),traffic:RefCell::new(Traffic::default()),#[cfg(test)] faults:None,servers,pending:HashMap::new(),pending_since:Instant::now(),mapped:HashMap::new()};
+        servers.retain(|a|if a.is_ipv6(){v6.is_some()}else{v4.is_some()});
+        let mut this=Self{v4,v6,hosts:vec![],loopback,room_networks:vec![],policy:policy.cloned(),traffic:RefCell::new(Traffic::default()),#[cfg(test)] faults:None,servers,pending:HashMap::new(),mapped:HashMap::new(),stun_timeouts:0,stun_responses:0};
         this.refresh_interfaces();this.refresh_stun();
         // 初次 gathering 在房间工作线程运行，不阻塞 GUI。
-        let deadline=Instant::now()+Duration::from_millis(1200);
+        let deadline=Instant::now()+STUN_DEADLINE;
         while !this.pending.is_empty() && Instant::now()<deadline {
             for (from,bytes) in this.receive(32){this.handle_stun(from,&bytes);}
+            this.expire_stun();
             std::thread::sleep(Duration::from_millis(5));
         }
+        this.expire_stun();
         Ok(this)
     }
     #[cfg(test)]
@@ -110,77 +126,113 @@ impl UdpPair {
         if self.loopback{
             if let Some(p)=p4{hosts.push(SocketAddr::new(Ipv4Addr::LOCALHOST.into(),p));}
             if let Some(p)=p6{hosts.push(SocketAddr::new(Ipv6Addr::LOCALHOST.into(),p));}
-        }else if self.policy.as_ref().is_some_and(|p|p.pin){
-            // Use only addresses belonging to the selected physical uplinks.
-            for &ip in &self.policy.as_ref().unwrap().allowed{
+        }else if let Some(policy)=&self.policy{
+            // The Windows snapshot knows adapter state and default route indexes.
+            // Avoid virtual switches and disconnected adapters with plausible-looking addresses.
+            for &ip in &policy.allowed{
                 if let Some(port)=if ip.is_ipv6(){p6}else{p4}{
                     let a=SocketAddr::new(ip,port);
-                    if valid_endpoint(&a)&&!self.excluded(a)&&!hosts.contains(&a){hosts.push(a);}
+                    if usable_endpoint(&a)&&!policy.excluded.contains(&ip)&&!self.excluded(a)&&!hosts.contains(&a){hosts.push(a);}
                 }
             }
         }else if let Ok(ifaces)=local_ip_address::list_afinet_netifas(){
             for (name,ip) in ifaces{
                 let name=name.to_lowercase();
-                if self.policy.as_ref().is_some_and(|p|p.excluded.contains(&ip)){continue;}
                 if name.contains("meshlink")||name.contains("wintun")||name.contains("loopback")||["v2ray","sing-box","mihomo","clash"].iter().any(|s|name.contains(s))||ip.is_loopback(){continue;}
                 // Do not feed the room's own overlay subnet back into its UDP transport.
                 if matches!(ip,IpAddr::V4(v) if self.room_networks.iter().any(|&(net,prefix)|super::wire::same_net(v,net,prefix))){continue;}
                 if let Some(port)=if ip.is_ipv6(){p6}else{p4}{
                     let a=SocketAddr::new(ip,port);
-                    if valid_endpoint(&a)&&!hosts.contains(&a){hosts.push(a);}
+                    if usable_endpoint(&a)&&!hosts.contains(&a){hosts.push(a);}
                 }
             }
         }else{return;}
         hosts.sort_by_key(|a|match a.ip(){IpAddr::V6(v) if (v.segments()[0]&0xe000)==0x2000=>0,IpAddr::V6(_)=>1,IpAddr::V4(_)=>2});
         self.hosts=hosts;
     }
-    pub fn has_v6(&self)->bool{self.v6.is_some()&&self.hosts.iter().any(SocketAddr::is_ipv6)}
+    pub fn has_v6(&self)->bool{self.v6.is_some()&&self.candidates().iter().any(SocketAddr::is_ipv6)}
     pub fn candidates(&self)->Vec<SocketAddr>{
-        let mut out:Vec<_>=self.hosts.iter().filter(|a|a.is_ipv6()).take(4).copied().collect();
+        // Prefer IPv6 addresses actually reflected by STUN over unverified IPv6
+        // privacy addresses; leave independent IPv4 and LAN candidate slots.
         let mut mapped:Vec<_>=self.mapped.values().copied().collect();mapped.sort();mapped.dedup();
-        out.extend(mapped.into_iter().take(4).map(SocketAddr::V4));
+        let mut v6:Vec<_>=mapped.iter().filter(|a|a.is_ipv6()).copied().collect();
+        v6.extend(self.hosts.iter().filter(|a|a.is_ipv6()).copied());v6=endpoints(v6);
+        let mut out:Vec<_>=v6.into_iter().take(4).collect();
+        out.extend(mapped.into_iter().filter(|a|a.is_ipv4()).take(4));
         out.extend(self.hosts.iter().filter(|a|a.is_ipv4()).take(4).copied());
         endpoints(out.into_iter().filter(|a|!self.excluded(*a)).collect())
     }
+    /// Retransmit the same transaction on the actual room socket. A single
+    /// lost datagram must not cause an otherwise usable mapping to be omitted.
     pub fn expire_stun(&mut self){
-        if self.pending_since.elapsed()>=Duration::from_secs(2) {
-            for (_,server) in self.pending.drain(){self.mapped.remove(&server);}
+        let now=Instant::now();
+        let mut expired=Vec::new();let mut retry=Vec::new();
+        for (&txid,pending) in &mut self.pending{
+            if now.saturating_duration_since(pending.started)>=STUN_DEADLINE{
+                expired.push((txid,pending.server));
+            }else if pending.attempts<3&&now>=pending.next{
+                pending.attempts+=1;
+                pending.next=now+Duration::from_millis(500u64*pending.attempts as u64);
+                retry.push((txid,pending.server));
+            }
         }
+        for (txid,server) in expired{self.pending.remove(&txid);self.mapped.remove(&server);self.stun_timeouts+=1;}
+        for (txid,server) in retry{let _=self.send(server,&StunMessage::binding_request(txid).encode());}
     }
     pub fn refresh_stun(&mut self){
-        self.expire_stun();self.pending.clear();self.pending_since=Instant::now();
+        self.expire_stun();
         for addr in self.servers.clone() {
+            if self.pending.values().any(|p|p.server==addr){continue;}
             let txid=new_txid();
             let req=StunMessage::binding_request(txid).encode();
-            if self.send(SocketAddr::V4(addr),&req).is_ok(){self.pending.insert(txid,addr);}else{self.mapped.remove(&addr);}
+            if self.send(addr,&req).is_ok(){
+                let now=Instant::now();self.pending.insert(txid,PendingStun{server:addr,started:now,next:now+Duration::from_millis(500),attempts:1});
+            }else{self.mapped.remove(&addr);}
         }
+    }
+    pub fn stun_interval(&self)->Duration{
+        if [false,true].into_iter().any(|v6|self.servers.iter().any(|s|s.is_ipv6()==v6)&&!self.mapped.keys().any(|s|s.is_ipv6()==v6)){
+            Duration::from_secs(5)
+        }else{Duration::from_secs(12)}
     }
     pub fn handle_stun(&mut self,from:SocketAddr,bytes:&[u8])->bool{
         let Ok(msg)=StunMessage::decode(bytes) else {return false;};
         if msg.msg_type==BINDING_RESPONSE{
-            if let Some(server)=self.pending.get(&msg.txid).copied(){
-                if from==SocketAddr::V4(server){
+            if let Some(pending)=self.pending.get(&msg.txid).copied(){
+                if from==pending.server{
                     self.pending.remove(&msg.txid);
-                    self.mapped.remove(&server);
-                    if let Some(mapped)=msg.get_xor_mapped().or_else(||msg.attrs.iter().find_map(|a|if let StunAttr::Mapped(m)=a{Some(*m)}else{None})){
-                        if valid_endpoint(&SocketAddr::V4(mapped)){self.mapped.insert(server,mapped);}
+                    self.mapped.remove(&from);
+                    if let Some(mapped)=msg.mapped_endpoint().filter(|a|a.is_ipv6()==from.is_ipv6()&&usable_endpoint(a)){
+                        self.mapped.insert(from,mapped);self.stun_responses+=1;
                     }
                 }
             }
         }
         true
     }
+    /// Keep critical counters at the beginning, so long IPv6 candidate arrays
+    /// cannot hide actual UDP receive statistics in the bounded trace.
     pub fn diagnostic(&self)->String{
-        let mut mapped:Vec<_>=self.mapped.iter().map(|(server,addr)|format!("{server} → {addr}")).collect();mapped.sort();
-        let c=self.candidates();
-        let global6=c.iter().any(|a|matches!(a.ip(),IpAddr::V6(ip) if ip.segments()[0]&0xe000==0x2000));
-        let distinct=self.mapped.values().collect::<std::collections::HashSet<_>>().len();
         let traffic=self.traffic.borrow();
-        format!("本地候选={:?}；STUN 服务器={:?} 映射={:?} 待响应={}；全局 IPv6 候选={}；STUN 映射端点差异={}（多映射仅提示可能受 NAT 限制）；UDP 成功发送 v4/v6={}/{} 收到 v4/v6={}/{} 发送错误={} 接收错误={} 路由排除={} 最近错误={:?}",
-            c,self.servers,mapped,self.pending.len(),global6,distinct,traffic.sent_v4,traffic.sent_v6,traffic.rx_v4,traffic.rx_v6,traffic.send_errors,traffic.receive_errors,traffic.excluded,traffic.last_error)
+        let v4=self.mapped.values().filter(|a|a.is_ipv4()).collect::<std::collections::HashSet<_>>().len();
+        let v6=self.mapped.values().filter(|a|a.is_ipv6()).collect::<std::collections::HashSet<_>>().len();
+        format!("UDP 成功发送 v4/v6={}/{} 收到 v4/v6={}/{} 非 STUN UDP 收到 v4/v6={}/{} 发送错误={} 接收错误={} 路由排除={}；STUN 已响应={} 超时={} 待响应={}；有效 IPv4/IPv6 反射候选={}/{}；最近错误={:?}",
+            traffic.sent_v4,traffic.sent_v6,traffic.rx_v4,traffic.rx_v6,traffic.peer_rx_v4,traffic.peer_rx_v6,traffic.send_errors,traffic.receive_errors,traffic.excluded,self.stun_responses,self.stun_timeouts,self.pending.len(),v4,v6,traffic.last_error)
+    }
+    pub fn no_peer_datagrams(&self)->bool{
+        let stats=self.traffic.borrow();stats.peer_rx_v4==0&&stats.peer_rx_v6==0
+    }
+    pub fn record_peer_receive(&self,from:SocketAddr){
+        let mut stats=self.traffic.borrow_mut();
+        if from.is_ipv6(){stats.peer_rx_v6+=1;}else{stats.peer_rx_v4+=1;}
+    }
+    pub fn candidate_diagnostic(&self)->String{
+        let mut mapped:Vec<_>=self.mapped.iter().map(|(server,addr)|format!("{server} → {addr}")).collect();mapped.sort();
+        format!("本地候选={:?}；STUN 服务={:?} 映射={:?}",self.candidates(),self.servers,mapped)
     }
     pub fn send(&self,to:SocketAddr,data:&[u8])->io::Result<usize>{
         let result=(||{
+            if !usable_endpoint(&to){return Err(io::Error::new(io::ErrorKind::InvalidInput,"底层 UDP 端点不是可用路由地址"));}
             if self.excluded(to){return Err(io::Error::new(io::ErrorKind::InvalidInput,"底层 UDP 端点与虚拟网段冲突"));}
             #[cfg(test)] if self.blocked(to.is_ipv6()){return Err(io::Error::new(io::ErrorKind::NetworkUnreachable,"simulated family outage"));}
             let socket=if to.is_ipv6(){self.v6.as_ref()}else{self.v4.as_ref()};
@@ -195,7 +247,7 @@ impl UdpPair {
     }
     pub fn send_all(&self,targets:&[SocketAddr],data:&[u8],v6_only:bool){
         for &a in targets.iter().filter(|a|!v6_only||a.is_ipv6()){
-            if valid_endpoint(&a){let _=self.send(a,data);}
+            if usable_endpoint(&a){let _=self.send(a,data);}
         }
     }
     pub fn receive(&self,per_socket:usize)->Vec<(SocketAddr,Vec<u8>)>{
@@ -233,21 +285,60 @@ mod tests{
     }
 
     #[test]
+    fn log_repro_filters_apipa_and_prioritizes_verified_ipv6(){
+        let mut net=UdpPair::bind(vec![],false,true).unwrap();
+        net.hosts=vec!["169.254.202.24:52448".parse().unwrap(),"192.168.10.147:49817".parse().unwrap(),"[2408:abcd::2]:49818".parse().unwrap()];
+        let server="[2001:db8::1]:3478".parse().unwrap();
+        let mapped="[2408:abcd::1]:49818".parse().unwrap();
+        net.mapped.insert(server,mapped);
+        let candidates=net.candidates();
+        assert_eq!(candidates.first(),Some(&mapped));assert!(!candidates.iter().any(|a|matches!(a.ip(),IpAddr::V4(v) if v.is_link_local())));
+        assert!(candidates.contains(&"192.168.10.147:49817".parse().unwrap()));
+    }
+    #[test]
+    fn stun_retries_lost_first_packet_using_same_transaction(){
+        let receiver=UdpSocket::bind("127.0.0.1:0").unwrap();
+        receiver.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let server=receiver.local_addr().unwrap();let mut net=UdpPair::bind(vec![],false,true).unwrap();
+        net.servers.push(server);net.refresh_stun();
+        let mut buf=[0u8;1024];let (n,_)=receiver.recv_from(&mut buf).unwrap();
+        let first=StunMessage::decode(&buf[..n]).unwrap();
+        net.pending.get_mut(&first.txid).unwrap().next=Instant::now();
+        net.expire_stun();
+        let (n,_)=receiver.recv_from(&mut buf).unwrap();
+        assert_eq!(StunMessage::decode(&buf[..n]).unwrap().txid,first.txid);
+        assert_eq!(net.pending.get(&first.txid).unwrap().attempts,2);
+    }
+    #[test]
+    fn accepts_ipv6_mapping_only_from_matching_stun_server(){
+        use directlink::ice::stun::StunAttr;
+        let mut net=UdpPair::bind(vec![],false,true).unwrap();
+        let server:SocketAddr="[2001:db8::1]:3478".parse().unwrap();
+        let mapped:SocketAddrV6="[2408:abcd::2]:52449".parse().unwrap();
+        let wrong:SocketAddr="[2001:db8::2]:3478".parse().unwrap();
+        let txid=[4;12];
+        net.pending.insert(txid,PendingStun{server,started:Instant::now(),next:Instant::now(),attempts:1});
+        let response=StunMessage{msg_type:BINDING_RESPONSE,txid,attrs:vec![StunAttr::XorMappedV6(mapped)]}.encode();
+        assert!(net.handle_stun(wrong,&response));assert!(net.mapped.is_empty());
+        assert!(net.handle_stun(server,&response));assert_eq!(net.mapped.get(&server),Some(&SocketAddr::V6(mapped)));
+        assert_eq!(net.stun_responses,1);assert!(net.no_peer_datagrams());
+    }
+    #[test]
     fn stun_failure_or_empty_response_invalidates_old_mapping(){
         let mut net=UdpPair::bind(vec![],false,true).unwrap();
-        let server:SocketAddrV4="127.0.0.1:12345".parse().unwrap();
-        let mapped:SocketAddrV4="203.0.113.8:4567".parse().unwrap();
+        let server:SocketAddr="127.0.0.1:12345".parse().unwrap();
+        let mapped:SocketAddr="203.0.113.8:4567".parse().unwrap();
         net.mapped.insert(server,mapped);
         let txid=[4;12];
-        net.pending.insert(txid,server);
+        net.pending.insert(txid,PendingStun{server,started:Instant::now(),next:Instant::now(),attempts:1});
         let response=StunMessage{msg_type:BINDING_RESPONSE,txid,attrs:vec![]}.encode();
-        assert!(net.handle_stun(SocketAddr::V4(server),&response));
+        assert!(net.handle_stun(server,&response));
         assert!(!net.mapped.contains_key(&server));
         net.mapped.insert(server,mapped);
         net.servers.push(server);
         net.exclude_room_network(Ipv4Addr::LOCALHOST,32);
         net.refresh_stun();
         assert!(!net.mapped.contains_key(&server));
-        assert!(!valid_endpoint(&"[::ffff:192.168.1.1]:1234".parse().unwrap()));
+        assert!(!usable_endpoint(&"[::ffff:192.168.1.1]:1234".parse().unwrap()));
     }
 }

@@ -36,8 +36,12 @@ struct State{phase:&'static str,events:VecDeque<Entry>,dropped:u64,throttle:Hash
 fn now_ms()->u64{SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64}
 fn clean(s:&str)->String{
     // Never print invite/link strings, even if a remotely supplied error accidentally contains one.
-    s.split_whitespace().map(|w|if w.contains("ML2-")||w.contains("meshlink://"){"[邀请链接已隐藏]"}else{w})
-        .collect::<Vec<_>>().join(" ").chars().filter(|c|!c.is_control()).take(MAX_MESSAGE_CHARS).collect()
+    let sanitized=s.split_whitespace().map(|w|if w.contains("ML2-")||w.contains("meshlink://"){"[邀请链接已隐藏]"}else{w})
+        .collect::<Vec<_>>().join(" ");
+    let mut chars=sanitized.chars().filter(|c|!c.is_control());
+    let mut result:String=chars.by_ref().take(MAX_MESSAGE_CHARS).collect();
+    if chars.next().is_some(){result.push_str("…[本条日志已截断]");}
+    result
 }
 impl Trace {
     pub fn new(role:&'static str)->Self{
