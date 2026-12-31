@@ -8,7 +8,7 @@ use smoltcp::{
     phy::{self, Device, DeviceCapabilities, Medium},
     socket::{tcp, udp},
     time::{Duration as StackDuration, Instant as StackInstant},
-    wire::{HardwareAddress, IpAddress, IpCidr, IpEndpoint, Ipv4Packet},
+    wire::{HardwareAddress, IpAddress, IpCidr, IpEndpoint, Ipv4Packet, TcpPacket},
 };
 use socket2::{Domain, Protocol, Socket, Type};
 use std::{
@@ -128,11 +128,16 @@ fn connect_pending(e: &io::Error) -> bool {
 }
 struct TcpFlow {
     handle: SocketHandle,
-    stream: Option<TcpStream>,
-    connected: bool,
+    stream: TcpStream,
     started: Instant,
     remote_eof: bool,
     write_closed: bool,
+}
+struct PendingTcp {
+    stream: TcpStream,
+    started: Instant,
+    syn: Vec<u8>,
+    ready: bool,
 }
 struct UdpFlow {
     socket: UdpSocket,
@@ -175,6 +180,7 @@ pub struct Gateway {
     iface: Interface,
     sockets: SocketSet<'static>,
     tcp: HashMap<Flow, TcpFlow>,
+    pending: HashMap<Flow, PendingTcp>,
     udp: HashMap<Flow, UdpFlow>,
     ports: HashMap<SocketAddrV4, UdpPort>,
     stats: Stats,
@@ -205,6 +211,7 @@ impl Gateway {
             iface,
             sockets: SocketSet::new(vec![]),
             tcp: HashMap::new(),
+            pending: HashMap::new(),
             udp: HashMap::new(),
             ports: HashMap::new(),
             stats: Stats::default(),
@@ -221,7 +228,7 @@ impl Gateway {
     }
     pub fn stats(&self) -> Stats {
         let mut s = self.stats.clone();
-        s.tcp_flows = self.tcp.len();
+        s.tcp_flows = self.tcp.len() + self.pending.len();
         s.udp_flows = self.udp.len();
         s
     }
@@ -251,9 +258,11 @@ impl Gateway {
             self.stats.dropped += 1;
             return;
         }
-        // The first fragment creates a dynamic listener; later fragments are
-        // reassembled by smoltcp. Out-of-order non-first fragments are accepted.
-        let mut inserted = None;
+        // Open native TCP before handing a SYN to smoltcp. Otherwise the virtual
+        // TCP handshake could succeed while the actual VM port is unreachable.
+        // UDP first fragments create dynamic listeners; the stack reassembles
+        // subsequent fragments. TCP SYNs are required to be unfragmented.
+
         if ip.frag_offset() == 0 {
             if payload.len() < if proto == 6 { 20 } else { 8 } {
                 self.stats.dropped += 1;
@@ -269,35 +278,55 @@ impl Gateway {
                 client: SocketAddrV4::new(src, sport),
                 target: SocketAddrV4::new(dst, dport),
             };
+            if proto == 6 && self.pending.contains_key(&key) {
+                // SYN retransmits wait for the real connect. An explicit reset
+                // cancels the pending native socket before the member can reuse it.
+                if payload[13] & 4 != 0 {
+                    self.pending.remove(&key);
+                }
+                return;
+            }
             if proto == 6 && payload[13] & 0x12 == 0x02 && !self.tcp.contains_key(&key) {
-                if self.tcp.len() >= LIMIT {
+                if self.tcp.len() + self.pending.len() >= LIMIT || ip.more_frags() {
                     self.stats.dropped += 1;
                     return;
                 }
-                let mut s = tcp::Socket::new(
-                    tcp::SocketBuffer::new(vec![0; TCP_BUFFER]),
-                    tcp::SocketBuffer::new(vec![0; TCP_BUFFER]),
-                );
-                s.set_timeout(Some(StackDuration::from_secs(300)));
-                s.set_keep_alive(Some(StackDuration::from_secs(30)));
-                s.set_nagle_enabled(false);
-                if s.listen(endpoint(key.target)).is_err() {
+                let Ok(tcp) = TcpPacket::new_checked(payload) else {
+                    self.stats.dropped += 1;
+                    return;
+                };
+                if !tcp.verify_checksum(&IpAddress::Ipv4(src), &IpAddress::Ipv4(dst)) {
                     self.stats.dropped += 1;
                     return;
                 }
-                let handle = self.sockets.add(s);
-                self.tcp.insert(
-                    key,
-                    TcpFlow {
-                        handle,
-                        stream: None,
-                        connected: false,
-                        started: Instant::now(),
-                        remote_eof: false,
-                        write_closed: false,
+                match bound_socket(self.source, self.index, Type::STREAM, Protocol::TCP).and_then(
+                    |sock| {
+                        sock.set_tcp_nodelay(true)?;
+                        let ready = match sock.connect(&key.target.into()) {
+                            Ok(()) => true,
+                            Err(e) if connect_pending(&e) => false,
+                            Err(e) => return Err(e),
+                        };
+                        Ok((TcpStream::from(sock), ready))
                     },
-                );
-                inserted = Some(key);
+                ) {
+                    Ok((stream, ready)) => {
+                        self.pending.insert(
+                            key,
+                            PendingTcp {
+                                stream,
+                                started: Instant::now(),
+                                syn: bytes.to_vec(),
+                                ready,
+                            },
+                        );
+                    }
+                    Err(e) => {
+                        self.stats.error(key.target, e);
+                        self.feed(bytes);
+                    }
+                }
+                return;
             } else if proto == 17 && !self.ports.contains_key(&key.target) {
                 if self.ports.len() >= LIMIT {
                     self.stats.dropped += 1;
@@ -324,25 +353,46 @@ impl Gateway {
                 );
             }
         }
+        self.feed(bytes);
+    }
+    fn feed(&mut self, bytes: &[u8]) {
         if self.device.rx.len() >= OUT_LIMIT {
             self.stats.dropped += 1;
-            if let Some(k) = inserted {
-                self.drop_tcp(k);
-            }
             return;
         }
         self.device.rx.push_back(bytes.to_vec());
         self.poll_stack();
-        // Do not keep unmatched listeners (invalid SYN, already-handled flow,
-        // or no queue space). Valid first TCP fragments are handled in order.
-        if let Some(k) = inserted {
-            if !ip.more_frags()
-                && self.sockets.get::<tcp::Socket>(self.tcp[&k].handle).state()
-                    == tcp::State::Listen
-            {
-                self.drop_tcp(k);
-            }
+    }
+    fn open_connected(&mut self, key: Flow, p: PendingTcp) {
+        let mut s = tcp::Socket::new(
+            tcp::SocketBuffer::new(vec![0; TCP_BUFFER]),
+            tcp::SocketBuffer::new(vec![0; TCP_BUFFER]),
+        );
+        s.set_timeout(Some(StackDuration::from_secs(300)));
+        s.set_keep_alive(Some(StackDuration::from_secs(30)));
+        s.set_nagle_enabled(false);
+        if s.listen(endpoint(key.target)).is_err() {
+            self.stats.dropped += 1;
+            return;
         }
+        let handle = self.sockets.add(s);
+        self.tcp.insert(
+            key,
+            TcpFlow {
+                handle,
+                stream: p.stream,
+                started: Instant::now(),
+                remote_eof: false,
+                write_closed: false,
+            },
+        );
+        self.feed(&p.syn);
+        if self.sockets.get::<tcp::Socket>(handle).state() == tcp::State::Listen {
+            self.drop_tcp(key);
+            return;
+        }
+        self.stats.tcp_connected += 1;
+        self.stats.last_success = Some(*key.target.ip());
     }
     fn drop_tcp(&mut self, key: Flow) {
         if let Some(f) = self.tcp.remove(&key) {
@@ -359,6 +409,7 @@ impl Gateway {
         for k in doomed {
             self.drop_tcp(k);
         }
+        self.pending.retain(|k, _| *k.client.ip() != client);
         self.udp.retain(|k, _| *k.client.ip() != client);
         self.device
             .rx
@@ -377,6 +428,39 @@ impl Gateway {
     pub fn tick(&mut self) {
         self.poll_stack();
         let now = Instant::now();
+        let mut pending_done = Vec::new();
+        for (key, p) in &mut self.pending {
+            let result = if p.ready {
+                Some(Ok(()))
+            } else {
+                match p.stream.take_error() {
+                    Ok(Some(e)) | Err(e) => Some(Err(e)),
+                    Ok(None) if p.stream.peer_addr().is_ok() => Some(Ok(())),
+                    Ok(None) if p.started.elapsed() > CONNECT_TIMEOUT => Some(Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "TCP connect timed out",
+                    ))),
+                    Ok(None) => None,
+                }
+            };
+            if let Some(result) = result {
+                pending_done.push((*key, result));
+            }
+        }
+        for (key, result) in pending_done {
+            // Avoid leaving an unmatched listen socket in a backed-up queue.
+            if self.device.tx.len() >= OUT_LIMIT || !self.device.rx.is_empty() {
+                break;
+            }
+            let p = self.pending.remove(&key).unwrap();
+            match result {
+                Ok(()) => self.open_connected(key, p),
+                Err(e) => {
+                    self.stats.error(key.target, e);
+                    self.feed(&p.syn);
+                }
+            }
+        }
         let mut remove = Vec::new();
         for (key, f) in &mut self.tcp {
             let s = self.sockets.get_mut::<tcp::Socket>(f.handle);
@@ -390,55 +474,7 @@ impl Gateway {
                 }
                 continue;
             }
-            if f.stream.is_none() {
-                match bound_socket(self.source, self.index, Type::STREAM, Protocol::TCP).and_then(
-                    |sock| {
-                        sock.set_tcp_nodelay(true)?;
-                        let connected = match sock.connect(&key.target.into()) {
-                            Ok(()) => true,
-                            Err(e) if connect_pending(&e) => false,
-                            Err(e) => return Err(e),
-                        };
-                        Ok((TcpStream::from(sock), connected))
-                    },
-                ) {
-                    Ok((stream, connected)) => {
-                        f.stream = Some(stream);
-                        f.connected = connected;
-                        if connected {
-                            self.stats.tcp_connected += 1;
-                            self.stats.last_success = Some(*key.target.ip());
-                        }
-                    }
-                    Err(e) => {
-                        self.stats.error(key.target, e);
-                        s.abort();
-                        continue;
-                    }
-                }
-            }
-            let stream = f.stream.as_mut().unwrap();
-            if !f.connected {
-                match stream.take_error() {
-                    Ok(Some(e)) | Err(e) => {
-                        self.stats.error(key.target, e);
-                        s.abort();
-                        continue;
-                    }
-                    Ok(None) => {}
-                }
-                if stream.peer_addr().is_ok() {
-                    f.connected = true;
-                    self.stats.tcp_connected += 1;
-                    self.stats.last_success = Some(*key.target.ip());
-                } else if f.started.elapsed() > CONNECT_TIMEOUT {
-                    self.stats.error(key.target, "TCP connect timed out");
-                    s.abort();
-                    continue;
-                } else {
-                    continue;
-                }
-            }
+            let stream = &mut f.stream;
             if s.can_recv() {
                 let r = s.recv(|buf| {
                     let r = stream.write(buf);
@@ -822,6 +858,11 @@ mod tests {
         let start = Instant::now();
         while start.elapsed() < Duration::from_secs(5) {
             cycle(&mut g, &mut clients);
+            assert_ne!(
+                clients[0].sockets.get::<tcp::Socket>(h).state(),
+                tcp::State::Established,
+                "closed real port must never complete handshake"
+            );
             if g.stats().failures > 0
                 && clients[0].sockets.get::<tcp::Socket>(h).state() == tcp::State::Closed
             {
