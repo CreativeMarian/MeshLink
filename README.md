@@ -37,7 +37,7 @@ MeshLink 的房主程序运行在 Windows 宿主机，远程成员运行 Windows
 
 ## 软件界面
 
-以下为 v0.4.0 正式构建中使用 Windows Edge 渲染的真实客户端界面；示例房间数据仅用于展示界面，不代表实时网络状态。
+以下为 v0.5.0 正式构建中使用 Windows Edge 渲染的真实客户端界面；示例房间与二层诊断数据仅用于展示界面，不代表实时网络状态。
 
 ### 首页 · 创建与加入
 
@@ -54,6 +54,13 @@ MeshLink 的房主程序运行在 Windows 宿主机，远程成员运行 Windows
 <summary>查看房间仪表盘</summary>
 
 ![MeshLink 房间、成员 IP 及连接路径](docs/images/room.png)
+
+</details>
+
+<details>
+<summary>查看完整二层网桥诊断（可选实验功能）</summary>
+
+![完整二层网桥、广播统计、MAC 交换表、DHCP 服务发现及 IPv6 冲突检测](docs/images/ethernet-room.png)
 
 </details>
 
