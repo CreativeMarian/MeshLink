@@ -18,4 +18,5 @@ jobs:
       - run: cargo +stable test --locked -p mesh-l2
       - run: cargo +stable check --locked -p mesh-l2 --all-targets
       - if: runner.os == 'Windows'
-        run: cargo +stable test --locked -p mesh-agent --lib room:: -- --test-threads=1
+        run: |
+          cargo +stable test --locked -p mesh-agent --lib room:: -- --test-threads=1
