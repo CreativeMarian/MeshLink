@@ -13,15 +13,18 @@ get("host-portmap").checked=true;get("guest-portmap").checked=true;get("guest-re
 let room={active:false,state:"IDLE",signal_pool:[{address:"slow.example:8883",rtt_ms:91},{address:"fast.example:8883",rtt_ms:12}]},calls=[],ticks=[],copied=[];
 const savedPrefs=new Map([["meshlink.relay", ""]]);
 const storage={getItem:k=>savedPrefs.has(k)?savedPrefs.get(k):null,setItem:(k,v)=>savedPrefs.set(k,v)};
+let ethernetInventory={bridge_state_ok:true,bridge_count:1,bridge_members:["01234567-89ab-cdef-0123-456789abcdef","21234567-89ab-cdef-0123-456789abcdef"],vm_lan:{guid:"21234567-89ab-cdef-0123-456789abcdef",name:"MeshLink VM LAN",bridge_member:true},tap:{guid:"01234567-89ab-cdef-0123-456789abcdef",description:"TAP-Windows Adapter V9",bridge_member:true},bridge:{guid:"11234567-89ab-cdef-0123-456789abcdef",ipv4:[{ip:"192.168.10.147",prefix:24}]}};
 const hook={};const win={confirm:()=>true,localStorage:storage,__MESHLINK_TEST__:hook,__TAURI__:{core:{invoke:async(name,args)=>{
   calls.push([name,args]);if(name==="ensure_agent_running")return {ok:true,data:{state:"READY"}};if(name==="take_pending_invite")return null;
+  if(name==="prepare_ethernet_driver")return "TAP prepared";
+  if(name==="prepare_ethernet_bridge"){ethernetInventory={...ethernetInventory,bridge_count:1,bridge_members:[ethernetInventory.tap.guid,ethernetInventory.vm_lan.guid],vm_lan:{...ethernetInventory.vm_lan,bridge_member:true},tap:{...ethernetInventory.tap,bridge_member:true},bridge:{guid:"11234567-89ab-cdef-0123-456789abcdef",ipv4:[{ip:"192.168.10.147",prefix:24}]}};return "bridge prepared";}
   if(name==="probe_game_route")return {interface_alias:"sing-box",description:"Wintun",destination_prefix:"192.168.1.0/24",source_ip:"172.19.0.1",suspected_proxy_route:true,tun_adapters:["sing-box"],proxy_processes:["v2rayN"]};
   if(name==="check_update")return {current:"0.4.0",latest:"v0.5.0",available:true};
   if(name==="probe_managed_relay")return {protocol:"MLR1-WSS",version:1,elapsed_ms:45};
   if(name==="probe_game_tcp")return {reachable:true,elapsed_ms:3,local_ip:"192.168.10.200"};
   if(name==="export_connection_log")return "logs/connection.txt";if(name!=="ipc_request")return {lines:[]};
   if(args.cmd==="GetRoomStatus")return {ok:true,data:room};
-  if(args.cmd==="GetEthernetAdapters")return {ok:true,data:{tap:{guid:"01234567-89ab-cdef-0123-456789abcdef",description:"TAP-Windows Adapter V9",bridge_member:true},bridge:{ipv4:[{ip:"192.168.10.147",prefix:24}]}}};
+  if(args.cmd==="GetEthernetAdapters")return {ok:true,data:ethernetInventory};
   if(args.cmd==="CreateEthernetRoom"){room={active:true,state:"WAITING",role:"host",ethernet:true,short_code:"00123456",code:"ML2-test",members:[]};return {ok:true,data:room};}
   if(args.cmd==="CreateRoomAdvanced"){room={active:true,state:"WAITING",role:"host",short_code:"00012345",code:"ML2-test",same_lan:true,network_cidr:"192.168.10.0/24",host_ip:"192.168.10.147",local_ip:"192.168.10.147",members:[]};return {ok:true,data:room};}
   if(args.cmd==="KickRoomMember"){room={...room,members:room.members.filter(m=>m.id!==args.payload.member_id),blocked_members:1};return {ok:true,data:room};}
@@ -53,6 +56,21 @@ vm.createContext(context);vm.runInContext(app,context);
   get("guide-join").handlers.click();assert.equal(hook.S.guideTopic,"overview");
   get("guide-create-current").handlers.click();assert.equal(hook.S.guideTopic,"same");
   hook.show("create");assert(get("view-create").classList.contains("active"));assert(!get("view-join").classList.contains("active"));
+  // Driver preparation is explicit. Cancelling must not invoke any native setup.
+  const beforeSetup=calls.filter(([n])=>n==="prepare_ethernet_driver").length;
+  win.confirm=()=>false;await hook.prepareEthernet("guest");
+  assert.equal(calls.filter(([n])=>n==="prepare_ethernet_driver").length,beforeSetup);
+  win.confirm=()=>true;
+  ethernetInventory={bridge_state_ok:true,bridge_count:0,bridge_members:[],tap:{guid:"01234567-89ab-cdef-0123-456789abcdef",description:"TAP-Windows Adapter V9",bridge_member:false},bridge:null,vm_lan:{guid:"21234567-89ab-cdef-0123-456789abcdef",name:"MeshLink VM LAN",description:"VM-only NIC"}};
+  await hook.prepareEthernet("host");
+  assert.equal(calls.filter(([n])=>n==="prepare_ethernet_driver").length,beforeSetup+1);
+  get("ethernet-cidr").value="192.168.10.0/24";get("ethernet-host").value="192.168.10.147";
+  ethernetInventory.vm_lan.default_route=true;
+  await hook.prepareEthernet("host",true);
+  assert(!calls.some(([n])=>n==="prepare_ethernet_bridge"));
+  ethernetInventory.vm_lan.default_route=false;
+  await hook.prepareEthernet("host",true);
+  assert(calls.some(([n,a])=>n==="prepare_ethernet_bridge"&&a.vmGuid===ethernetInventory.vm_lan.guid&&a.hostIp==="192.168.10.147"));
   get("same-cidr").value="192.168.10.0/24";get("same-host").value="192.168.10.147";get("same-pool-start").value="192.168.10.200";get("same-pool-end").value="192.168.10.230";
   get("same-discovery-ports").value="27015,27016";hook.saveProfile();get("same-discovery-ports").value="";get("same-cidr").value="10.99.0.0/24";hook.loadProfile();assert.equal(get("same-cidr").value,"192.168.10.0/24");
   await hook.startRoom("host");

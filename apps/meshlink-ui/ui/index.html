@@ -79,13 +79,15 @@
         <label>房主虚拟 IP<input id="room-host-ip" class="room-input" value="10.77.0.1" spellcheck="false"></label>
       </div>
       <div id="room-ethernet-fields" class="room-settings hidden">
-        <p class="field-help">实验模式：需要预先安装专用 TAP，并将房主 TAP 与独立 VM 网卡组成专用 Windows 网桥。不会自动把 Wi-Fi、代理或上网网卡加入网桥。</p>
+        <p class="field-help">实验模式：先准备专用 TAP，再将独立 VM 网卡（命名为 MeshLink VM LAN）组成 Windows 网桥。不会自动把 Wi-Fi、代理或上网网卡加入网桥。</p>
         <label>专用网桥实际网段<input id="ethernet-cidr" class="room-input" placeholder="192.168.10.0/24" spellcheck="false"></label>
         <label>房主网桥现有 IPv4<input id="ethernet-host" class="room-input" placeholder="192.168.10.147" spellcheck="false"></label>
         <label>成员预留地址池起始<input id="ethernet-pool-start" class="room-input" placeholder="192.168.10.200"></label>
         <label>成员预留地址池结束<input id="ethernet-pool-end" class="room-input" placeholder="192.168.10.230"></label>
         <p class="field-help">必须提前预留空闲地址，避开 DHCP 池、宿主和 VM 地址。成员可在此范围自动分配或指定 IP。</p>
+        <div class="action-row"><button id="ethernet-prepare-host" class="btn btn-secondary" type="button">准备专用 TAP</button><button id="ethernet-create-bridge" class="btn btn-secondary" type="button">配置专用网桥</button></div>
         <button id="ethernet-check-host" class="btn btn-secondary" type="button">检测专用 TAP 与网桥</button>
+        <p id="ethernet-setup-host" class="field-help" role="status">仅在点击准备时请求管理员权限。</p>
         <p id="ethernet-host-result" class="muted" role="status">尚未检测</p>
       </div>
       <div id="room-lan-fields" class="room-settings hidden">
@@ -119,7 +121,7 @@
         <label class="room-check"><input id="guest-portmap" type="checkbox" checked> 自动映射 UDP 端口（PCP / NAT-PMP / UPnP）</label>
         <label class="room-check"><input id="guest-relay" type="checkbox" checked> 允许房主配置的备用加密中继</label>
         <p>不改变系统代理；连接优先使用直连。二层房间根据连接码自动识别，需提前准备专用 TAP。</p>
-        <button id="ethernet-check-guest" type="button" class="btn btn-secondary">检测二层专用网卡</button><p id="ethernet-guest-result" class="muted" role="status"></p>
+        <div class="action-row"><button id="ethernet-prepare-guest" type="button" class="btn btn-secondary">准备二层专用网卡</button><button id="ethernet-check-guest" type="button" class="btn btn-secondary">检测二层专用网卡</button></div><p id="ethernet-setup-guest" class="field-help" role="status"></p><p id="ethernet-guest-result" class="muted" role="status"></p>
       </div></details>
       <button id="room-join" type="button" class="btn btn-primary">加入房间</button>
     </article>
@@ -343,10 +345,10 @@
     <h2>完整二层 Ethernet 网桥（开发测试）</h2>
     <p>仅用于拥有专用虚拟交换机或独立有线网段的测试环境。原有 Wi-Fi、上网网卡、代理 TUN 绝不参与桥接。</p>
     <div class="guide-columns">
-      <section><h3>房主一次性准备</h3><ol><li>使用 OpenVPN 官方签名 TAP-Windows6 驱动及 tapctl 创建名为 MeshLink Ethernet 的独立 TAP。不要重用其他 VPN 网卡。</li><li>将 TAP 与独立 VM 网卡在 Windows 网络连接面板中建立桥接，命名 MeshLink Bridge。开发包还附带实验性 prepare-ethernet-bridge.ps1，可在支持 netsh bridge 的 Windows 中按文档预检后创建。不可选实际默认上网网卡。</li><li>专用桥接接口设置现有房主 IPv4 / 前缀，不填默认网关与 DNS，禁用 DHCP 和 IPv6 RouterDiscovery；TAP 成员不设置额外 IPv4。</li><li>为成员预留空闲地址池，排除 DHCP。检测专用网卡，创建房间。</li></ol></section>
-      <section><h3>成员一次性准备</h3><ol><li>创建独立 MeshLink Ethernet TAP，不加入 Windows 网桥。禁用 IPv4 DHCP、IPv6 RouterDiscovery，不填地址、默认网关与 DNS。</li><li>确保房主网段不与本地网卡重叠。输入八位码，自动识别房间类型并获取同网段地址；也可指定房主预留池内地址。</li><li>退出正常回收本次配置的 IPv4 地址和 TAP 会话，保留专用网卡。</li></ol></section>
+      <section><h3>房主一次性准备</h3><ol><li>在创建页点击「准备专用 TAP」，确认管理员弹窗。软件使用官方签名 TAP-Windows6 驱动及 tapctl 创建独立 MeshLink Ethernet；不重用其他 VPN 网卡。</li><li>将独立且无网关/DNS/DHCP 的 VM 专用宿主网卡命名为 MeshLink VM LAN，填写实际网段和房主 IP，点击「配置专用网桥」。仅支持指定专用网卡，不能选择实际默认上网网卡。也可使用 Windows 网络连接面板或附带脚本配置。</li><li>专用桥接接口设置现有房主 IPv4 / 前缀，不填默认网关与 DNS，禁用 DHCP 和 IPv6 RouterDiscovery；TAP 成员不设置额外 IPv4。</li><li>为成员预留空闲地址池，排除 DHCP。检测专用网卡，创建房间。</li></ol></section>
+      <section><h3>成员一次性准备</h3><ol><li>在加入页智能连接选项点击「准备二层专用网卡」，按提示确认管理员请求。客户端独立 TAP 不加入 Windows 网桥，无默认网关、DNS 或固定 IPv4。</li><li>确保房主网段不与本地网卡重叠。输入八位码，自动识别房间类型并获取同网段地址；也可指定房主预留池内地址。</li><li>退出正常回收本次配置的 IPv4 地址和 TAP 会话，保留专用网卡。</li></ol></section>
     </div>
-    <div class="guide-note"><strong>验证范围</strong><p>数据面支持标准 Ethernet 帧、MAC 学习、ARP 与广播；当前 IP 获取是 MeshLink IPAM（非 DHCP），原始转发不代表所有实际 LAN 设备都已实测。虚拟机不安装客户端。签名驱动自动部署、自动创建物理网桥、现场双端测试仍待完成。</p></div>
+    <div class="guide-note"><strong>验证范围</strong><p>数据面支持标准 Ethernet 帧、MAC 学习、ARP 与广播；当前 IP 获取是 MeshLink IPAM（非 DHCP），原始转发不代表所有实际 LAN 设备都已实测。虚拟机不安装客户端。签名驱动与网桥准备功能仍属实验，现场双端及不同虚拟机厂商的验收尚未完成。</p></div>
     <button class="btn btn-primary select-mode" data-mode="ethernet">前往创建二层实验房间</button>
   </article>
   <article id="guide-page-troubleshoot" class="guide-page glass-panel hidden">

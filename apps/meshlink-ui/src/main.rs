@@ -14,6 +14,7 @@ mod supervisor;
 mod invite;
 mod diagnostics;
 mod update;
+mod ethernet_setup;
 
 use tauri::Manager;
 
@@ -38,6 +39,8 @@ fn main() {
             update::check_update,
             update::probe_managed_relay,
             update::install_update,
+            ethernet_setup::prepare_ethernet_driver,
+            ethernet_setup::prepare_ethernet_bridge,
             diagnostics::probe_game_tcp,
             diagnostics::probe_game_route,
             ipc::read_log_files,

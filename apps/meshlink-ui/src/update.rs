@@ -78,6 +78,7 @@ pub async fn install_update(app:tauri::AppHandle,version:String)->Result<(),Stri
     if !newer(&version){return Err("只允许安装较新的正式版本".into());}
     if INSTALLING.swap(true,Ordering::AcqRel){return Err("已有更新任务".into());}
     let _guard=InstallGuard;
+    if crate::ethernet_setup::busy(){return Err("网卡准备期间不能安装更新".into());}
     ensure_idle(&app).await?;
     let tag=format!("v{}",version.trim_start_matches('v'));
     let result=tauri::async_runtime::spawn_blocking(move||shell(&format!(r#"{FETCH}

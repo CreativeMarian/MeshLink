@@ -17,7 +17,7 @@ pub(crate) struct AdapterInfo{
 #[derive(Debug,Clone,Serialize,Deserialize)]
 pub(crate) struct Address{pub ip:Ipv4Addr,pub prefix:u8}
 #[derive(Debug,Clone,Serialize,Deserialize)]
-pub(crate) struct Inventory{pub tap:Option<AdapterInfo>,pub bridge:Option<AdapterInfo>}
+pub(crate) struct Inventory{pub tap:Option<AdapterInfo>,pub bridge:Option<AdapterInfo>,#[serde(default)] pub vm_lan:Option<AdapterInfo>,#[serde(default)] pub bridge_members:Vec<String>,#[serde(default)] pub bridge_count:usize,#[serde(default)] pub bridge_state_ok:bool}
 
 pub(crate) fn normalized_guid(raw:&str)->Result<String,String>{
     let s=raw.strip_prefix('{').and_then(|v|v.strip_suffix('}')).unwrap_or(raw);
@@ -43,6 +43,7 @@ impl Inventory{
     }
     pub(crate) fn guest(&self)->Result<&AdapterInfo,String>{
         let a=self.tap()?;
+        if !self.bridge_state_ok{return Err("不能确认 Windows 二层网桥绑定状态；请使用支持 netsh bridge 的 Windows 版本".into());}
         if a.bridge_member||self.bridge.is_some(){
             return Err("加入二层房间的专用 TAP 不得加入 Windows 网桥".into());
         }
@@ -54,6 +55,14 @@ impl Inventory{
     pub(crate) fn host(&self,network:RoomNetwork)->Result<&AdapterInfo,String>{
         let a=self.tap()?;
         let b=self.bridge.as_ref().ok_or("缺少专用 Windows 网桥 MeshLink Bridge；请按教程连接专用 VM 网卡与 TAP")?;
+        let vm=self.vm_lan.as_ref().ok_or("缺少专用 VM 网卡 MeshLink VM LAN")?;
+        if !self.bridge_state_ok||self.bridge_count!=1||self.bridge_members.len()!=2||!vm.bridge_member
+            || vm.index==b.index||vm.index==a.index||vm.default_route||vm.dhcp||vm.router_discovery||!vm.dns.is_empty(){
+            return Err("无法确认网桥仅包含 TAP 与专用 VM 网卡，拒绝使用其他网卡".into());
+        }
+        let expected=[normalized_guid(&a.guid)?,normalized_guid(&vm.guid)?];
+        let members=self.bridge_members.iter().map(|g|normalized_guid(g)).collect::<Result<Vec<_>,_>>()?;
+        if expected[0]==expected[1]||!expected.iter().all(|g|members.contains(g)){return Err("网桥成员 GUID 与专用网卡不匹配".into());}
         let desc=b.description.to_ascii_lowercase();
         if b.name!=BRIDGE_NAME||b.index==a.index||normalized_guid(&b.guid).is_err()
             || !(desc.contains("bridge")||desc.contains("multiplexor"))||!a.bridge_member{
@@ -77,7 +86,14 @@ pub(crate) fn guest_overlap(network:RoomNetwork,addresses:impl IntoIterator<Item
 #[cfg(windows)]
 pub(crate) fn inventory()->Result<Inventory,String>{
     // Exact names, no caller-controlled shell interpolation.
-    let raw=super::bridge::powershell(r#"
+    let script=format!("{}\n{}",include_str!("../../../../scripts/ethernet-bridge-state.ps1"),r#"
+$bridgeStateOk=$false
+$ports=@();$bridgeGuids=@()
+try{
+  $ports=@(Get-MeshLinkBridgePorts)
+  $bridgeGuids=@(Get-MeshLinkBridgeGuids)
+  $bridgeStateOk=$true
+}catch{}
 function Read-Adapter([string]$name) {
   $a=@(Get-NetAdapter -IncludeHidden | Where-Object { $_.Name -ceq $name })
   if ($a.Count -eq 0) { return $null }
@@ -85,13 +101,18 @@ function Read-Adapter([string]$name) {
   $a=$a[0]; $idx=$a.InterfaceIndex
   $ipif=@(Get-NetIPInterface -InterfaceIndex $idx -PolicyStore ActiveStore -ErrorAction SilentlyContinue)
   $bind=@(Get-NetAdapterBinding -Name $name -IncludeHidden -AllBindings -ErrorAction Stop)
+  $port=@($ports | Where-Object {([Guid]$_.guid) -eq ([Guid]$a.InterfaceGuid)})
+  $member=($port.Count -eq 1 -and $port[0].member)
+  $v4bound=[bool](@($bind | Where-Object { $_.ComponentID -eq 'ms_tcpip' -and $_.Enabled }).Count)
+  $v6bound=[bool](@($bind | Where-Object { $_.ComponentID -eq 'ms_tcpip6' -and $_.Enabled }).Count)
   $ips=@(Get-NetIPAddress -InterfaceIndex $idx -AddressFamily IPv4 -PolicyStore ActiveStore -ErrorAction SilentlyContinue | ForEach-Object { @{ip=[string]$_.IPAddress; prefix=[int]$_.PrefixLength} })
   $routes=@(Get-NetRoute -InterfaceIndex $idx -PolicyStore ActiveStore -ErrorAction SilentlyContinue | Where-Object { $_.DestinationPrefix -in @('0.0.0.0/0','0.0.0.0/1','128.0.0.0/1','::/0','::/1','8000::/1') })
   $dns=@(Get-DnsClientServerAddress -InterfaceIndex $idx -ErrorAction SilentlyContinue | ForEach-Object { $_.ServerAddresses } | Where-Object { $_ -and $_ -notlike 'fec0:0:0:ffff::*' })
-  [PSCustomObject]@{name=[string]$a.Name;guid=[string]$a.InterfaceGuid;index=[int]$idx;description=[string]$a.InterfaceDescription;status=[string]$a.Status;bridge_member=[bool](@($bind | Where-Object { $_.ComponentID -eq 'ms_bridge' -and $_.Enabled }).Count);dhcp=[bool](@($ipif | Where-Object { $_.AddressFamily -eq 'IPv4' -and $_.Dhcp -eq 'Enabled' }).Count);router_discovery=[bool](@($ipif | Where-Object { $_.AddressFamily -eq 'IPv6' -and $_.RouterDiscovery -ne 'Disabled' }).Count);default_route=[bool]$routes.Count;dns=[string[]]$dns;ipv4=$ips}
+  [PSCustomObject]@{name=[string]$a.Name;guid=[string]$a.InterfaceGuid;index=[int]$idx;description=[string]$a.InterfaceDescription;status=[string]$a.Status;bridge_member=[bool]$member;dhcp=[bool]((!$member -or $v4bound) -and @($ipif | Where-Object { $_.AddressFamily -eq 'IPv4' -and $_.Dhcp -eq 'Enabled' }).Count);router_discovery=[bool]((!$member -or $v6bound) -and @($ipif | Where-Object { $_.AddressFamily -eq 'IPv6' -and $_.RouterDiscovery -ne 'Disabled' }).Count);default_route=[bool]$routes.Count;dns=[string[]]$dns;ipv4=$ips}
 }
-[PSCustomObject]@{tap=(Read-Adapter 'MeshLink Ethernet');bridge=(Read-Adapter 'MeshLink Bridge')} | ConvertTo-Json -Depth 6 -Compress
-"#)?;
+[PSCustomObject]@{tap=(Read-Adapter 'MeshLink Ethernet');bridge=(Read-Adapter 'MeshLink Bridge');vm_lan=(Read-Adapter 'MeshLink VM LAN');bridge_state_ok=$bridgeStateOk;bridge_count=$bridgeGuids.Count;bridge_members=[string[]]@($ports | Where-Object member | ForEach-Object {$_.guid})} | ConvertTo-Json -Depth 6 -Compress
+"#);
+    let raw=super::bridge::powershell(&script)?;
     serde_json::from_str(&raw).map_err(|e|format!("无法读取 TAP 网卡配置：{e}"))
 }
 #[cfg(not(windows))]
@@ -147,7 +168,7 @@ mod tests{
     }
     fn network()->RoomNetwork{RoomNetwork::from_cidr("192.168.10.0/24","192.168.10.147".parse().unwrap(),None).unwrap()}
     #[test]fn dedicated_tap_guest_and_host_validation(){
-        let mut i=Inventory{tap:Some(adapter(TAP_NAME,3,"TAP-Windows Adapter V9")),bridge:None};
+        let mut i=Inventory{tap:Some(adapter(TAP_NAME,3,"TAP-Windows Adapter V9")),bridge:None,vm_lan:None,bridge_members:vec![],bridge_count:0,bridge_state_ok:true};
         assert!(i.guest().is_ok());assert!(i.host(network()).is_err());
         i.tap.as_mut().unwrap().dhcp=true;assert!(i.guest().is_err());i.tap.as_mut().unwrap().dhcp=false;
         i.tap.as_mut().unwrap().router_discovery=true;assert!(i.guest().is_err());i.tap.as_mut().unwrap().router_discovery=false;
@@ -155,7 +176,11 @@ mod tests{
         i.tap.as_mut().unwrap().ipv4.push(Address{ip:network().host,prefix:24});assert!(i.guest().is_err());i.tap.as_mut().unwrap().ipv4.clear();
         i.tap.as_mut().unwrap().bridge_member=true;
         let mut b=adapter(BRIDGE_NAME,4,"Microsoft MAC Bridge Miniport");b.ipv4.push(Address{ip:network().host,prefix:24});
-        i.bridge=Some(b);assert!(i.host(network()).is_ok());assert!(i.guest().is_err());
+        i.bridge=Some(b);
+        let mut vm=adapter("MeshLink VM LAN",5,"Virtual VM LAN");vm.bridge_member=true;
+        i.bridge_members=vec![i.tap.as_ref().unwrap().guid.clone(),vm.guid.clone()];
+        i.vm_lan=Some(vm);i.bridge_count=1;assert!(i.host(network()).is_ok());assert!(i.guest().is_err());
+        i.bridge_members.push("01234567-89ab-cdef-0123-000000000006".into());assert!(i.host(network()).is_err());i.bridge_members.pop();
         i.bridge.as_mut().unwrap().default_route=true;assert!(i.host(network()).is_err());
         i.tap.as_mut().unwrap().description="Intel Wi-Fi".into();assert!(i.tap().is_err());
     }

@@ -6,12 +6,17 @@
 param(
     [Parameter(Mandatory)][Guid]$VmAdapterGuid,
     [Parameter(Mandatory)][System.Net.IPAddress]$HostIPv4,
-    [Parameter(Mandatory)][ValidateRange(16,30)][int]$PrefixLength
+    [Parameter(Mandatory)][ValidateRange(16,30)][int]$PrefixLength,
+    [scriptblock]$BridgeStateScript
 )
 $ErrorActionPreference='Stop'
 $tapName='MeshLink Ethernet'; $vmName='MeshLink VM LAN'; $bridgeName='MeshLink Bridge'
 $principal=[Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())
 if(-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)){throw 'Run in elevated PowerShell.'}
+if(-not $BridgeStateScript){
+    $BridgeStateScript=[scriptblock]::Create([IO.File]::ReadAllText((Join-Path $PSScriptRoot 'ethernet-bridge-state.ps1')))
+}
+. $BridgeStateScript
 function IPNumber([System.Net.IPAddress]$ip){
     $b=$ip.GetAddressBytes()
     if($b.Length -ne 4){throw 'Use IPv4 only.'}
@@ -21,9 +26,7 @@ function SameNet([uint64]$a,[uint64]$b,[int]$p){
     $size=[Math]::Pow(2,32-$p); [Math]::Floor($a/$size) -eq [Math]::Floor($b/$size)
 }
 function Read-BridgeGuids {
-    $out=@(& netsh.exe bridge list 2>&1)
-    if($LASTEXITCODE -ne 0){throw 'This Windows build does not expose netsh bridge list. Use the manual GUI workflow.'}
-    @([regex]::Matches(($out -join "`n"),'\{[0-9a-fA-F-]{36}\}') | ForEach-Object {$_.Value.ToLowerInvariant()} | Select-Object -Unique)
+    @(Get-MeshLinkBridgeGuids | ForEach-Object {([Guid]$_).ToString('B')})
 }
 function Exact-Nic([string]$name) {
     $list=@(Get-NetAdapter -IncludeHidden | Where-Object Name -ceq $name)
@@ -38,22 +41,16 @@ function Assert-Isolated($a,[bool]$allowHostIP){
     if($unexpected.Count){$detail=($unexpected | Select-Object AddressFamily,Dhcp,RouterDiscovery | ConvertTo-Json -Compress);throw "DHCP or IPv6 RouterDiscovery enabled on $($a.Name): $detail"}
     if(Get-NetRoute -InterfaceIndex $idx -PolicyStore ActiveStore -ErrorAction SilentlyContinue | Where-Object DestinationPrefix -in @('0.0.0.0/0','0.0.0.0/1','128.0.0.0/1','::/0','::/1','8000::/1')){throw "Default/split route on $($a.Name); refusing to bridge"}
     if(Get-DnsClientServerAddress -InterfaceIndex $idx -ErrorAction SilentlyContinue | ForEach-Object {$_.ServerAddresses} | Where-Object {$_ -and $_ -notlike 'fec0:0:0:ffff::*'}){throw "DNS configured on $($a.Name); refusing to bridge"}
-    if(Get-NetAdapterBinding -Name $a.Name -IncludeHidden -AllBindings | Where-Object { $_.ComponentID -eq 'ms_bridge' -and $_.Enabled }){throw "Already bridged: $($a.Name)"}
+    $ports=@(Get-MeshLinkBridgePorts | Where-Object {([Guid]$_.guid) -eq ([Guid]$a.InterfaceGuid)})
+    if($ports.Count -ne 1 -or $ports[0].name -cne $a.Name -or $ports[0].member -or -not $ports[0].eligible){throw "Adapter is already bridged or not eligible: $($a.Name)"}
     $addresses=@(Get-NetIPAddress -InterfaceIndex $idx -AddressFamily IPv4 -PolicyStore ActiveStore -ErrorAction SilentlyContinue | Where-Object {$_.IPAddress -notlike '169.254.*'})
     if($addresses | Where-Object { -not $allowHostIP -or $_.IPAddress -ne $HostIPv4.IPAddressToString -or $_.PrefixLength -ne $PrefixLength }){throw "Unexpected static IPv4 on $($a.Name); existing addresses will not be overwritten"}
     $addresses
 }
 function Adapter-BridgeID($adapter,$rows){
-    # Modern netsh outputs IfIndex, GUID, Adapter Name, and bridge flags.
-    # Require the GUID AND exact reserved alias; never guess on legacy output.
-    $escaped=[regex]::Escape([string]$adapter.Name)
-    $found=@($rows | ForEach-Object {
-        if(([string]$_) -match "^\s*(\d+)\s+(\{[0-9a-fA-F-]{36}\})\s+`"?$escaped`"?(?:\s{2,}|\s*$)"){
-            if(([Guid]$Matches[2]) -eq ([Guid]$adapter.InterfaceGuid)){[int]$Matches[1]}
-        }
-    } | Select-Object -Unique)
-    if($found.Count -ne 1){throw "Cannot determine netsh bridge adapter ID for $($adapter.Name); use Windows Network Connections manually."}
-    $found[0]
+    $found=@($rows | Where-Object {([Guid]$_.guid) -eq ([Guid]$adapter.InterfaceGuid) -and $_.name -ceq $adapter.Name -and -not $_.member -and $_.eligible})
+    if($found.Count -ne 1){throw "Cannot determine eligible bridge adapter ID for $($adapter.Name)"}
+    $found[0].id
 }
 $hostNumber=IPNumber $HostIPv4
 $size=[uint64][Math]::Pow(2,32-$PrefixLength)
@@ -71,8 +68,7 @@ $prior=@(Assert-Isolated $vm $true)
 # A different local interface may not already claim this subnet.
 $other=@(Get-NetIPAddress -AddressFamily IPv4 -PolicyStore ActiveStore | Where-Object { $_.InterfaceIndex -notin @($tap.InterfaceIndex,$vm.InterfaceIndex) -and $_.IPAddress -notlike '127.*' -and $_.IPAddress -notlike '169.254.*' })
 foreach($a in $other){if(SameNet (IPNumber ([System.Net.IPAddress]$a.IPAddress)) $hostNumber ([Math]::Min([int]$a.PrefixLength,$PrefixLength))){throw "Overlapping IPv4 network on another interface ($($a.InterfaceAlias)); refusing to create bridge."}}
-$rows=@(& netsh.exe bridge show adapter 2>&1)
-if($LASTEXITCODE -ne 0){throw 'netsh bridge show adapter is unsupported. Use the manual GUI workflow.'}
+$rows=@(Get-MeshLinkBridgePorts)
 $idTap=Adapter-BridgeID $tap $rows; $idVm=Adapter-BridgeID $vm $rows
 if($idTap -eq $idVm){throw 'Bridge adapter IDs are not unique.'}
 if(-not $PSCmdlet.ShouldProcess("$tapName + $vmName","Create dedicated Windows Ethernet bridge for $HostIPv4/$PrefixLength")){return}
@@ -81,8 +77,8 @@ $tap2=Exact-Nic $tapName;$vm2=Exact-Nic $vmName
 if($tap2.InterfaceGuid -ne $tap.InterfaceGuid -or $vm2.InterfaceGuid -ne $vm.InterfaceGuid){throw 'Adapter identity changed.'}
 $null=Assert-Isolated $tap2 $false;$null=Assert-Isolated $vm2 $true
 if(@(Read-BridgeGuids).Count -ne 0){throw 'Bridge created by another process; refusing to continue'}
-$rows=@(& netsh.exe bridge show adapter 2>&1)
-if($LASTEXITCODE -ne 0 -or (Adapter-BridgeID $tap $rows) -ne $idTap -or (Adapter-BridgeID $vm $rows) -ne $idVm){throw 'Adapter list changed.'}
+$rows=@(Get-MeshLinkBridgePorts)
+if((Adapter-BridgeID $tap $rows) -ne $idTap -or (Adapter-BridgeID $vm $rows) -ne $idVm){throw 'Adapter list changed.'}
 $before=@(Get-NetAdapter -IncludeHidden | ForEach-Object { [string]$_.InterfaceGuid })
 $created=$null;$attempted=$false
 try {
@@ -105,10 +101,16 @@ try {
         Get-NetAdapter -IncludeHidden | Select-Object Name,InterfaceDescription,InterfaceGuid,Status | Format-Table | Out-Host
         throw 'Cannot uniquely identify the new Windows bridge.'
     }
-    # Require both originally selected ports to be bridge members.
-    foreach($n in @($tapName,$vmName)){
-      if(-not(Get-NetAdapterBinding -Name $n -AllBindings -IncludeHidden | Where-Object { $_.ComponentID -eq 'ms_bridge' -and $_.Enabled })){throw "Bridge membership not confirmed: $n"}
+    # Verify exactly the two chosen ports using the system bridge inventory,
+    # not a guessed NDIS binding component ID. No uplink may be a member.
+    $expected=@(([Guid]$tap.InterfaceGuid).ToString('D'),([Guid]$vm.InterfaceGuid).ToString('D'))
+    $members=@()
+    for($i=0;$i -lt 20;$i++){
+        $members=@(Get-MeshLinkBridgePorts | Where-Object member)
+        if($members.Count -eq 2 -and @($members | Where-Object {$_.guid -notin $expected}).Count -eq 0){break}
+        Start-Sleep -Milliseconds 500
     }
+    if($members.Count -ne 2 -or @($members | Where-Object {$_.guid -notin $expected}).Count){throw 'Unexpected Windows bridge membership'}
     $new=$new[0];Rename-NetAdapter -InputObject $new -NewName $bridgeName
     $bridge=Exact-Nic $bridgeName
     if($bridge.InterfaceGuid -ne $new.InterfaceGuid){throw 'Bridge adapter identity changed.'}
@@ -127,8 +129,9 @@ try {
     if($attempted -and -not $created){
         try {
             $fresh=@(Read-BridgeGuids)
-            $bound=@($tapName,$vmName | Where-Object {Get-NetAdapterBinding -Name $_ -AllBindings -IncludeHidden -ErrorAction SilentlyContinue | Where-Object {$_.ComponentID -eq 'ms_bridge' -and $_.Enabled}})
-            if($fresh.Count -eq 1 -and $bound.Count -eq 2){$created=$fresh[0]}
+            $expected=@(([Guid]$tap.InterfaceGuid).ToString('D'),([Guid]$vm.InterfaceGuid).ToString('D'))
+            $bound=@(Get-MeshLinkBridgePorts | Where-Object member)
+            if($fresh.Count -eq 1 -and $bound.Count -eq 2 -and @($bound | Where-Object {$_.guid -notin $expected}).Count -eq 0){$created=$fresh[0]}
         }catch{}
     }
     if($created){

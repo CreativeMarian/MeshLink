@@ -9,7 +9,7 @@ const MODES={
   same:{title:"同网段 IPv4 桥接",fit:"适合游戏服务端在房主桥接虚拟机或真实局域网设备。玩家在相同网段内拥有独立 IP，直接使用游戏服务端真实地址。",nodes:["远程玩家","同网段 IP","房主","免配置转发","真实 LAN / 虚拟机","实际 IP"],limit:"物理网卡须实际连接该网段。客户端本地物理网段若重叠，请改用路由模式。免配置模式支持主动发起的 TCP/UDP 与 Ping；需要虚拟机主动访问成员时选保留原始 IP。"},
   room:{title:"独立虚拟局域网",fit:"适合所有游戏参与者均运行 MeshLink，例如房主直接启动游戏服务端，或成员之间互联。",nodes:["远程玩家","虚拟 IP","房主","房间转发","房间成员","虚拟 IP"],limit:"房间与物理 LAN 独立，不能访问房主物理 LAN 的其他设备。"},
   lan:{title:"真实 LAN 路由",fit:"适合游戏服务端位于房主的实际 LAN，而玩家无需使用同网段虚拟 IP；适用于仅路由一个服务器 IP 或指定真实 LAN 网段。",nodes:["远程玩家","独立虚拟 IP","房主","免配置转发","实际服务器","原始 IP"],limit:"默认免配置，保留原始成员 IP 时需配置回程路由。若整个 LAN 与客户端实际网段冲突，请仅路由服务器 IP。"},
-  ethernet:{title:"完整二层网桥（实验）",fit:"保留原始 Ethernet 帧，适合 ARP、局域网广播或虚拟机主动访问成员的开发验证。",nodes:["远程成员","专用 TAP","房主","MAC 学习交换机","独立 VM 网络","实际 Ethernet"],limit:"需要预配置专用 TAP 和独立 Windows 网桥。禁止桥接 Wi-Fi、TUN 或上网网卡；客户端地址自动分配，退出后回收。真实物理网桥验收尚未完成。"}
+  ethernet:{title:"完整二层网桥（实验）",fit:"保留原始 Ethernet 帧，适合 ARP、局域网广播或虚拟机主动访问成员的开发验证。",nodes:["远程成员","专用 TAP","房主","MAC 学习交换机","独立 VM 网络","实际 Ethernet"],limit:"可在界面准备专用 TAP 和独立 Windows 网桥。禁止桥接 Wi-Fi、TUN 或上网网卡；客户端地址自动分配，退出后回收。真实物理网桥验收尚未完成。"}
 };
 function formatError(e){return typeof e==="string"&&e.trim()?e:typeof e?.message==="string"&&e.message.trim()?e.message:typeof e?.code==="string"?e.code:"未知错误";}
 function roomEl(id,text){const el=$(id);if(el)el.textContent=String(text??"");}
@@ -236,13 +236,48 @@ async function checkEthernet(role){
   roomEl(result,"正在只读检测…");
   try{
     const i=await send("GetEthernetAdapters");const t=i?.tap,b=i?.bridge;
-    if(!t?.guid)throw Error("未找到 MeshLink Ethernet 专用 TAP，请查看二层教程。");
+    if(!t?.guid)throw Error("未找到 MeshLink Ethernet 专用 TAP，请先准备网卡。");
+    if(i.bridge_state_ok!==true)throw Error("无法确认 Windows 网桥成员状态，请检查系统版本。");
     if(!/tap-windows/i.test(t.description||"")||t.default_route||t.dhcp||t.router_discovery||t.dns?.length)throw Error("TAP 驱动或网络配置不符合专用无网关模式。");
-    if(role==="host"&&(!b||!t.bridge_member||b.default_route||b.dhcp||b.router_discovery||b.dns?.length))throw Error("未找到符合条件的 MeshLink Bridge；不可桥接上网网卡。");
+    if(role==="host"&&(!b||!t.bridge_member||!i.vm_lan?.bridge_member||i.bridge_count!==1||i.bridge_members?.length!==2||b.default_route||b.dhcp||b.router_discovery||b.dns?.length))throw Error("未找到符合条件的 MeshLink Bridge；不可桥接上网网卡。");
     if(role==="guest"&&(t.bridge_member||b||t.ipv4?.some(a=>!a.ip.startsWith("169.254."))))throw Error("客户端 TAP 必须独立且无残留 IPv4。");
     roomEl(result,role==="host"?"已检测专用 TAP 与网桥："+(b.ipv4||[]).map(a=>a.ip+"/"+a.prefix).join("，")+"；创建时再次核对。":"已检测专用 TAP；房主分配地址后才启用。");
     return i;
   }catch(e){roomEl(result,"检测未通过："+formatError(e));throw e;}
+}
+// Setup is separate from room creation and never triggered by an invite.
+async function prepareEthernet(role,bridge=false){
+  const result=role==="host"?"ethernet-setup-host":"ethernet-setup-guest";
+  if(S.busy||S.roomStatus?.active){roomEl(result,"请先退出活动房间或等待当前任务完成。");return;}
+  S.busy=true;S.sequence++;
+  const buttons=["ethernet-prepare-host","ethernet-prepare-guest","ethernet-create-bridge","room-create","room-join"];
+  for(const id of buttons)if($(id))$(id).disabled=true;
+  try{
+    let msg,opts;
+    if(bridge){
+      const cidr=value("ethernet-cidr"),hostIp=value("ethernet-host");
+      if(!cidr||!ipv4(hostIp))throw Error("请先填写正确的实际网段及房主网桥 IPv4。");
+      const i=await send("GetEthernetAdapters"),vm=i?.vm_lan;
+      if(!i?.tap?.guid)throw Error("请先准备专用 TAP。");
+      if(i?.bridge)throw Error("已有专用网桥，请直接检测。不会覆盖已有网桥。");
+      if(!vm?.guid)throw Error("未找到 MeshLink VM LAN。请先将独立 VM 专用宿主网卡命名为 MeshLink VM LAN，不能选择上网网卡。");
+      if(vm.default_route||vm.dhcp||vm.router_discovery||vm.dns?.length||vm.bridge_member)throw Error("VM 专用网卡仍有默认路由、DHCP、IPv6 路由器发现、DNS 或已桥接，请先按教程配置。");
+      opts={vmGuid:vm.guid,cidr,hostIp};
+      if(!window.confirm("将专用 TAP 与以下 VM 网卡桥接：\n"+vm.name+" · "+vm.description+"\n房主地址："+hostIp+"（"+cidr+"）\n请确认该网卡是独立 VM 网络，未承担上网或代理。此配置在退出房间后保留。继续？")){roomEl(result,"已取消。");return;}
+      roomEl(result,"正在请求管理员权限并配置专用网桥，请等待…");
+      msg=await invoke("prepare_ethernet_bridge",opts);
+    }else{
+      if(!window.confirm("准备独立 MeshLink Ethernet TAP。若未安装驱动，将从 OpenVPN 官方下载签名包并准备 TAP 驱动，不安装 OpenVPN 服务。需要管理员权限。继续？")){roomEl(result,"已取消。");return;}
+      roomEl(result,"正在准备专用驱动和网卡，请确认 UAC 并等待…");
+      msg=await invoke("prepare_ethernet_driver");
+    }
+    const i=await send("GetEthernetAdapters");
+    if(!i?.tap?.guid||(bridge&&!i?.bridge?.guid))throw Error("准备命令已结束，但未检测到预期网卡。"+msg);
+    roomEl(result,msg||"准备完成。");
+    if(bridge||role==="guest"){try{await checkEthernet(role);}catch{}}
+    else roomEl("ethernet-host-result","专用 TAP 已出现，请配置或检测专用网桥。");
+  }catch(e){roomEl(result,"准备未完成："+formatError(e));}
+  finally{S.busy=false;for(const id of buttons)if($(id))$(id).disabled=false;void refreshRoom();}
 }
 async function startRoom(mode){
   if(S.busy)return;if(S.roomStatus?.active){show("room");error("已有活动房间，请先退出。");return;}
@@ -318,6 +353,7 @@ for(const id of ["btn-enter-room","idle-join"])bind(id,()=>openRoom("join"));
 for(const topic of GUIDE_TOPICS)bind("guide-tab-"+topic,()=>showGuide(topic));
 for(const topic of ["same","room","lan","ethernet"])for(const prefix of ["guide-mode-","guide-overview-"])bind(prefix+topic,()=>showGuide(topic));
 for(const id of ["settings-guide","guide-join"])bind(id,()=>showGuide("overview"));
+bind("ethernet-prepare-host",()=>prepareEthernet("host"));bind("ethernet-prepare-guest",()=>prepareEthernet("guest"));bind("ethernet-create-bridge",()=>prepareEthernet("host",true));
 bind("ethernet-check-host",()=>checkEthernet("host").catch(()=>{}));bind("ethernet-check-guest",()=>checkEthernet("guest").catch(()=>{}));
 bind("guide-create-current",()=>showGuide(value("room-route-mode")));
 bind("guide-diag",()=>showGuide("troubleshoot"));
@@ -342,4 +378,4 @@ async function boot(){
   if(listen){try{await listen("meshlink-invite",e=>void applyInvite(e.payload?.value));}catch{}}
 }
 boot();
-if(window.__MESHLINK_TEST__)Object.assign(window.__MESHLINK_TEST__,{S,MODES,DEFAULT_RELAY,readRelayPrefs,selectedRelay,sameReturnRoutes,show,showGuide,chooseMode,startRoom,refreshRoom,leaveRoom,runProbe,runRouteProbe,roomJoinCode,renderRoom,formatError,connectionReport,exportConnectionLog,loadLogs,saveProfile,loadProfile,renderQuality,kickMember,checkUpdate});
+if(window.__MESHLINK_TEST__)Object.assign(window.__MESHLINK_TEST__,{S,MODES,DEFAULT_RELAY,prepareEthernet,readRelayPrefs,selectedRelay,sameReturnRoutes,show,showGuide,chooseMode,startRoom,refreshRoom,leaveRoom,runProbe,runRouteProbe,roomJoinCode,renderRoom,formatError,connectionReport,exportConnectionLog,loadLogs,saveProfile,loadProfile,renderQuality,kickMember,checkUpdate});

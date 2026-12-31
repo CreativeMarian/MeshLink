@@ -2,10 +2,10 @@
 # tapctl. Never modifies/reuses any existing adapter or installs a VPN service.
 # Run once from elevated Windows PowerShell. No host bridge is created here.
 [CmdletBinding(SupportsShouldProcess=$true)]
-param()
+param([string]$TapctlPath = (Join-Path $env:ProgramFiles 'OpenVPN\bin\tapctl.exe'))
 $ErrorActionPreference='Stop'
 $name='MeshLink Ethernet'
-$tapctl=Join-Path $env:ProgramFiles 'OpenVPN\bin\tapctl.exe'
+$tapctl=$TapctlPath
 $principal=[Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())
 if(-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)){throw 'Run in elevated PowerShell.'}
 if(-not(Test-Path -LiteralPath $tapctl -PathType Leaf)){throw 'Install the official OpenVPN TAP-Windows6 driver and tapctl first: https://openvpn.net/community-downloads/'}

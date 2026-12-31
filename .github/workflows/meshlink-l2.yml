@@ -27,6 +27,9 @@ jobs:
           node apps/meshlink-ui/tests/room_ui_contract.test.js
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo +stable check --locked -p meshlink-ui --all-targets
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo +stable test --locked -p meshlink-ui --bin MeshLink ethernet_setup::tests
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - if: runner.os == 'Windows'
         name: Build Ethernet development preview (not a release)
         shell: pwsh
@@ -108,4 +111,50 @@ jobs:
             $tool=Join-Path $env:ProgramFiles 'OpenVPN\bin\tapctl.exe'
             & $tool delete $env:MESHLINK_TAP_TEST_GUID
             if($LASTEXITCODE -ne 0){throw 'Dedicated TAP cleanup failed'}
+          }
+  native-driver-only:
+    # Validate exactly the desktop preparation path without installing the
+    # OpenVPN service, GUI, Wintun or DCO package on this ephemeral runner.
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal
+      - name: Prepare signed TAP driver without installing OpenVPN
+        shell: pwsh
+        run: |
+          $before=@(Get-Service -Name 'OpenVPN*' -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Name)
+          $beforeNic=@(Get-NetAdapter -IncludeHidden | ForEach-Object {[string]$_.InterfaceGuid})
+          ./scripts/install-ethernet-driver.ps1 -Confirm:$false
+          $after=@(Get-Service -Name 'OpenVPN*' -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Name)
+          if(@($after | Where-Object {$_ -notin $before}).Count){throw 'Unexpected OpenVPN service installed'}
+          $a=Get-NetAdapter -Name 'MeshLink Ethernet'
+          $new=@(Get-NetAdapter -IncludeHidden | Where-Object {[string]$_.InterfaceGuid -notin $beforeNic})
+          if($new.Count -ne 1 -or $new[0].InterfaceGuid -ne $a.InterfaceGuid){throw 'Unexpected additional network adapter installed'}
+          "MESHLINK_TAP_TEST_GUID=$($a.InterfaceGuid)" >> $env:GITHUB_ENV
+          # Repeated preparation must not create another adapter.
+          ./scripts/install-ethernet-driver.ps1 -Confirm:$false
+          if((Get-NetAdapter -Name 'MeshLink Ethernet').InterfaceGuid -ne $a.InterfaceGuid){throw 'Adapter identity changed'}
+      - name: Real driver-only TAP open and temporary IPv4 lifecycle
+        shell: pwsh
+        run: |
+          cargo +stable test --locked -p mesh-l2 native_open_disconnect -- --ignored --nocapture
+          if($LASTEXITCODE -ne 0){exit $LASTEXITCODE}
+          cargo +stable test --locked -p mesh-agent --lib room::tap_config::native_managed_guest_address_lifecycle -- --ignored --nocapture
+          if($LASTEXITCODE -ne 0){exit $LASTEXITCODE}
+      - name: Verify native desktop preparation command result
+        shell: pwsh
+        run: |
+          cargo +stable test --locked -p meshlink-ui --bin MeshLink ethernet_setup::tests::native_setup_command_roundtrip -- --ignored --nocapture
+          if($LASTEXITCODE -ne 0){exit $LASTEXITCODE}
+      - name: Remove only the test adapter
+        if: always()
+        shell: pwsh
+        run: |
+          if($env:MESHLINK_TAP_TEST_GUID){
+            $guid=[Guid]$env:MESHLINK_TAP_TEST_GUID
+            $a=@(Get-CimInstance Win32_NetworkAdapter | Where-Object {$_.GUID -and ([Guid]$_.GUID) -eq $guid})
+            if($a.Count -ne 1 -or $a[0].PNPDeviceID -notmatch '^ROOT\\'){throw 'Test TAP PnP identity not confirmed'}
+            pnputil.exe /remove-device $a[0].PNPDeviceID
+            if($LASTEXITCODE -ne 0){throw 'Test TAP cleanup failed'}
           }
