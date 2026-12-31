@@ -23,7 +23,7 @@ try {
     New-Item -ItemType Directory -Force $output | Out-Null
     $stage = Join-Path $output ('MeshLink-' + [Guid]::NewGuid().ToString('N'))
     New-Item -ItemType Directory $stage | Out-Null
-    Copy-Item (Join-Path $release 'MeshLink.exe'),(Join-Path $release 'mesh-agent.exe') $stage
+    Copy-Item (Join-Path $release 'MeshLink.exe'),(Join-Path $release 'mesh-agent.exe'),(Join-Path $release 'mesh-relay.exe') $stage
     $archive = Join-Path $root 'third_party\wintun\wintun-0.14.1.zip'
     $zipHash = (Get-FileHash $archive -Algorithm SHA256).Hash.ToLowerInvariant()
     if ($zipHash -ne '07c256185d6ee3652e09fa55c0b673e2624b565e02c4b9091c79ca7d2f24ef51') { throw 'Wintun archive hash mismatch.' }

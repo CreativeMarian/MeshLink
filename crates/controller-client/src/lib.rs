@@ -915,6 +915,15 @@ impl Client {
     }
 }
 
+/// Open a configured system proxy CONNECT tunnel for opaque TCP room relay.
+pub fn connect_room_relay_via_proxy(target:&str)->ApiResult<TcpStream>{
+    let p=resolve_proxy().ok_or_else(||ApiError::transport("未配置 HTTP CONNECT 代理"))?;
+    let mut stream=connect_with_timeout(&format!("{}:{}",p.host,p.port),Duration::from_secs(3))?;
+    stream.set_read_timeout(Some(Duration::from_secs(3))).and_then(|_|stream.set_write_timeout(Some(Duration::from_secs(3)))).map_err(|e|ApiError::transport(e.to_string()))?;
+    connect_proxy(&mut stream,target)?;
+    Ok(stream)
+}
+
 /// HTTP CONNECT 隧道（TLS 前置）：向代理请求建立到 `target`（host:port）的隧道，
 /// 读到 200 即建立；非 200 / 代理无响应 → transport 错误。
 fn connect_proxy(stream: &mut TcpStream, target: &str) -> ApiResult<()> {

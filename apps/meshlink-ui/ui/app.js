@@ -75,7 +75,7 @@ function logLine(e){
   return `${time} +${Math.floor((e.elapsed_ms||0)/1000)}s [${e.level||"INFO"}] ${e.code||""} · ${e.message||""}`;
 }
 function diagnosticSummary(v){
-  return {状态:STATES[v.state]||v.state||"未连接",角色:v.role,本机房间IP:v.local_ip,房主IP:v.host_ip,网段:v.network_cidr,连接路径:v.path,IPv6候选:v.ipv6_available,模式:!v.active?"未加入房间":v.same_lan?"同网段 IPv4 桥接":v.lan_route?"真实 LAN 路由":"独立虚拟局域网",成员数:v.members?.length||0,公共信令:v.signals||[],错误:v.error};
+  return {状态:STATES[v.state]||v.state||"未连接",角色:v.role,本机房间IP:v.local_ip,房主IP:v.host_ip,网段:v.network_cidr,连接路径:v.path,端口映射:v.port_mapping,备用中继:v.relay_enabled? (v.relay_online?"就绪":"不可达"):"关闭",IPv6候选:v.ipv6_available,模式:!v.active?"未加入房间":v.same_lan?"同网段 IPv4 桥接":v.lan_route?"真实 LAN 路由":"独立虚拟局域网",成员数:v.members?.length||0,公共信令:v.signals||[],错误:v.error};
 }
 function renderConnectionLog(v){
   const log=v?.connection_log,events=Array.isArray(log?.events)?log.events:[];
@@ -123,6 +123,7 @@ function renderRoom(v){
   roomEl("room-member-count",members.length);roomEl("room-capacity","最多 "+(v.max_members||32)+" 人");roomEl("room-local-ip",v.local_ip||"--");
   roomEl("room-role",host?"房主 · 服务端":v.role==="client"?"成员 · 客户端":"--");
   roomEl("room-path",v.path||"检测中");roomEl("room-ipv6",v.ipv6_available?"IPv6 候选可用":"未检测到 IPv6 候选");
+  roomEl("room-portmap-status","端口映射："+(v.port_mapping||"检测中"));roomEl("room-relay-status","备用中继："+(v.relay_enabled?(v.relay_online?"已就绪（仅在需要时使用）":"正在连接 / 不可达"):"未启用"));
   roomEl("room-path-health",(Number.isFinite(v.rtt_ms)?"RTT "+Math.round(v.rtt_ms)+" ms · ":"")+"切换 "+(v.path_switches||0)+" 次");
   const code=v.short_code||"";$("room-code").value=/^[0-9]{8}$/.test(code)?code:"";
   roomEl("room-directory-status",v.directory_signals?.length?"数字码公网查询就绪 · "+v.directory_signals.length+" 个公共服务":"等待公共信令，局域网查询或备用邀请链接可用");
@@ -169,13 +170,12 @@ async function startRoom(mode){
           lan={target_ip:value("room-lan-target"),gateway_ip:value("room-lan-gateway")||null,whole_lan:$("room-lan-whole").checked,cidr:value("room-lan-cidr")||null,auto_nat:$("room-lan-nat").checked};
         }
       }
-      status=await send("CreateRoomAdvanced",{options:{network,lan,same_lan}});
+      status=await send("CreateRoomAdvanced",{options:{network,lan,same_lan,auto_port_mapping:$("host-portmap").checked,relay:value("room-relay-address")||null}});
     }else{
       const code=roomJoinCode(value("room-join-code"));if(!code)throw Error("请输入完整的 8 位数字连接码或备用邀请链接。");
-      if(value("guest-ip-mode")==="manual"){
-        const local_ip=value("room-preferred-ip");if(!ipv4(local_ip))throw Error("请输入有效的客户端虚拟 IPv4。");
-        status=await send("JoinRoomConfigured",{code,local_ip});
-      }else status=await send("JoinRoom",{code});
+      const local_ip=value("guest-ip-mode")==="manual"?value("room-preferred-ip"):null;
+      if(value("guest-ip-mode")==="manual"&&!ipv4(local_ip))throw Error("请输入有效的客户端虚拟 IPv4。");
+      status=await send("JoinRoomSmart",{code,local_ip,auto_port_mapping:$("guest-portmap").checked,allow_relay:$("guest-relay").checked});
     }
     renderRoom(status);show("room");
   }catch(e){error(formatError(e));}finally{S.busy=false;$("room-create").disabled=false;$("room-join").disabled=false;roomEl("room-create","创建并生成连接码 ↗");roomEl("room-join","加入房间");void refreshRoom();}

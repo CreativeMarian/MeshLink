@@ -118,6 +118,7 @@ pub(crate) enum CommandKind {
     CreateRoomAdvanced { options:mesh_ipc::proto::RoomCreateOptions },
     JoinRoom { code: String },
     JoinRoomConfigured { code:String, local_ip:Ipv4Addr },
+    JoinRoomSmart { code:String, local_ip:Option<Ipv4Addr>, auto_port_mapping:bool, allow_relay:bool },
     LeaveRoom,
     CancelSession,
     DisconnectPeer { peer: String },
@@ -590,13 +591,13 @@ impl AgentCore {
         let AgentCommand { id, kind, reply } = cmd;
         let ok = |data: serde_json::Value| Response { id, ok: true, data: Some(data), error: None };
         // 房间与旧双端会话共享同一虚拟网卡，串行化所有启动/退出入口。
-        let _start_guard = if matches!(&kind, CommandKind::CreateRoom | CommandKind::CreateRoomConfigured { .. } | CommandKind::CreateRoomAdvanced { .. } | CommandKind::JoinRoom { .. } | CommandKind::JoinRoomConfigured { .. } | CommandKind::LeaveRoom
+        let _start_guard = if matches!(&kind, CommandKind::CreateRoom | CommandKind::CreateRoomConfigured { .. } | CommandKind::CreateRoomAdvanced { .. } | CommandKind::JoinRoom { .. } | CommandKind::JoinRoomConfigured { .. } | CommandKind::JoinRoomSmart { .. } | CommandKind::LeaveRoom
                 | CommandKind::CreateQuickSession | CommandKind::JoinQuickSession { .. } | CommandKind::ConnectFriend { .. }
                 | CommandKind::AcceptConnectionRequest { .. } | CommandKind::CancelSession | CommandKind::Shutdown) {
             Some(self.room_gate.lock().await)
         } else { None };
         match kind {
-            room_cmd @ (CommandKind::CreateRoom | CommandKind::CreateRoomConfigured { .. } | CommandKind::CreateRoomAdvanced { .. } | CommandKind::JoinRoom { .. } | CommandKind::JoinRoomConfigured { .. }) => {
+            room_cmd @ (CommandKind::CreateRoom | CommandKind::CreateRoomConfigured { .. } | CommandKind::CreateRoomAdvanced { .. } | CommandKind::JoinRoom { .. } | CommandKind::JoinRoomConfigured { .. } | CommandKind::JoinRoomSmart { .. }) => {
                 // 房间 v2 不依赖 Controller READY。旧双端会话尚在创建/连接时不抢占网卡。
                 let legacy_session = self.session.lock().unwrap().is_some();
                 let legacy_state = self.snapshot().state;
@@ -616,6 +617,7 @@ impl AgentCore {
                     CommandKind::CreateRoom => self.room.create(self.identity.clone(), overlay, self.cfg.adapter_name.clone(), stun, public, loopback),
                     CommandKind::CreateRoomAdvanced{options}=>self.room.create_advanced(options,self.identity.clone(),overlay,self.cfg.adapter_name.clone(),stun,public,loopback),
                     CommandKind::CreateRoomConfigured{network}=>self.room.create_configured(network,self.identity.clone(),overlay,self.cfg.adapter_name.clone(),stun,public,loopback),
+                    CommandKind::JoinRoomSmart{code,local_ip,auto_port_mapping,allow_relay}=>self.room.join_smart(&code,local_ip,auto_port_mapping,allow_relay,self.identity.clone(),overlay,self.cfg.adapter_name.clone(),stun,public,loopback),
                     CommandKind::JoinRoomConfigured{code,local_ip}=>self.room.join_configured(&code,Some(local_ip),self.identity.clone(),overlay,self.cfg.adapter_name.clone(),stun,public,loopback),
                     CommandKind::JoinRoom { code } => self.room.join(&code, self.identity.clone(), overlay, self.cfg.adapter_name.clone(), stun, public, loopback),
                     _ => unreachable!(),
@@ -1440,7 +1442,7 @@ impl AgentHandle {
     /// 处理一条 IPC 请求（同步：查询直读共享状态，动作经命令通道）。
     pub fn request(&self, req: Request) -> Response {
         let Request { id, command } = req;
-        if room_only()&&!matches!(&command,Command::GetStatus|Command::GetDiagnostics|Command::GetRoomStatus|Command::GetSignalServices|Command::CreateRoom|Command::CreateRoomConfigured{..}|Command::CreateRoomAdvanced{..}|Command::JoinRoom{..}|Command::JoinRoomConfigured{..}|Command::LeaveRoom|Command::Shutdown){
+        if room_only()&&!matches!(&command,Command::GetStatus|Command::GetDiagnostics|Command::GetRoomStatus|Command::GetSignalServices|Command::CreateRoom|Command::CreateRoomConfigured{..}|Command::CreateRoomAdvanced{..}|Command::JoinRoom{..}|Command::JoinRoomConfigured{..}|Command::JoinRoomSmart{..}|Command::LeaveRoom|Command::Shutdown){
             return error_response(id,"ROOM_ONLY","桌面版仅支持多人房间");
         }
         match command {
@@ -1455,6 +1457,7 @@ impl AgentHandle {
             Command::CreateRoom => self.dispatch(id, CommandKind::CreateRoom),
             Command::CreateRoomAdvanced { mut options } =>{if room_only(){options.short_code.clear();}self.dispatch(id,CommandKind::CreateRoomAdvanced{options})},
             Command::CreateRoomConfigured { network } => self.dispatch(id,CommandKind::CreateRoomConfigured{network}),
+            Command::JoinRoomSmart {code,local_ip,auto_port_mapping,allow_relay}=>self.dispatch(id,CommandKind::JoinRoomSmart{code,local_ip,auto_port_mapping,allow_relay}),
             Command::JoinRoomConfigured {code,local_ip}=>self.dispatch(id,CommandKind::JoinRoomConfigured{code,local_ip}),
             Command::JoinRoom { code } => self.dispatch(id, CommandKind::JoinRoom { code }),
             Command::LeaveRoom => self.dispatch(id, CommandKind::LeaveRoom),

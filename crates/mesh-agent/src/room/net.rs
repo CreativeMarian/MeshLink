@@ -1,6 +1,7 @@
 //! IPv4/IPv6 双 socket 同时打洞；双栈 STUN 使用实际房间数据 socket 取得反射候选。
 use super::wire::{endpoints, usable_endpoint};
-use super::{network_guard::UplinkPolicy,Trace};
+use super::{network_guard::UplinkPolicy,Trace,portmap};
+use crate::relay;
 use std::cell::RefCell;
 use directlink::ice::stun::{new_txid, StunMessage, BINDING_RESPONSE};
 use std::collections::HashMap;
@@ -9,7 +10,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV
 use std::time::{Duration, Instant};
 
 #[derive(Default,Debug)]
-struct Traffic{sent_v4:u64,sent_v6:u64,rx_v4:u64,rx_v6:u64,peer_rx_v4:u64,peer_rx_v6:u64,send_errors:u64,receive_errors:u64,excluded:u64,last_error:Option<String>}
+struct Traffic{sent_v4:u64,sent_v6:u64,rx_v4:u64,rx_v6:u64,peer_rx_v4:u64,peer_rx_v6:u64,relay_rx:u64,send_errors:u64,receive_errors:u64,excluded:u64,last_error:Option<String>}
 #[derive(Clone,Copy)]
 struct PendingStun { server:SocketAddr, started:Instant, next:Instant, attempts:u8 }
 const STUN_DEADLINE:Duration=Duration::from_secs(3);
@@ -31,6 +32,9 @@ pub(super) fn pin_socket(socket:&UdpSocket,index:u32,v6:bool)->io::Result<()>{
 pub(super) fn pin_socket(_socket:&UdpSocket,_index:u32,_v6:bool)->io::Result<()>{Err(io::Error::new(io::ErrorKind::Unsupported,"Windows only"))}
 
 pub struct UdpPair {
+    relay:Option<relay::Client>,
+    mapping:Option<portmap::Worker>,
+    mapping_enabled:bool,
     v4: Option<UdpSocket>,
     v6: Option<UdpSocket>,
     hosts: Vec<SocketAddr>,
@@ -48,9 +52,9 @@ pub struct UdpPair {
 impl UdpPair {
     #[cfg(test)]
     pub fn bind(servers:Vec<SocketAddrV4>, public:bool, loopback:bool)->io::Result<Self>{
-        Self::bind_with_policy(servers,public,loopback,None,None)
+        Self::bind_with_policy(servers,public,loopback,None,None,false)
     }
-    pub fn bind_with_policy(servers:Vec<SocketAddrV4>,public:bool,loopback:bool,policy:Option<&UplinkPolicy>,trace:Option<&Trace>)->io::Result<Self>{
+    pub fn bind_with_policy(servers:Vec<SocketAddrV4>,public:bool,loopback:bool,policy:Option<&UplinkPolicy>,trace:Option<&Trace>,allow_relay:bool)->io::Result<Self>{
         let bind_family=|v6:bool|->io::Result<UdpSocket>{
             let socket=if v6{
                 let s=socket2::Socket::new(socket2::Domain::IPV6,socket2::Type::DGRAM,Some(socket2::Protocol::UDP))?;
@@ -77,7 +81,7 @@ impl UdpPair {
             }
         }
         let v4=v4.ok();let v6=v6.ok();
-        if v4.is_none()&&v6.is_none(){return Err(io::Error::new(io::ErrorKind::AddrNotAvailable,"无法建立房间 UDP socket；查看 UDP_BIND_FAILED 和代理出口检测日志"));}
+        if v4.is_none()&&v6.is_none()&&!allow_relay{return Err(io::Error::new(io::ErrorKind::AddrNotAvailable,"无法建立房间 UDP socket；查看 UDP_BIND_FAILED 和代理出口检测日志"));}
         let mut servers:Vec<SocketAddr>=endpoints(servers.into_iter().map(SocketAddr::V4).collect()).into_iter().take(if public{2}else{4}).collect();
         // Keep ranked IPv4 services and fill the remaining slots by provider;
         // discover IPv6 endpoints as well instead of assuming a global address is reachable.
@@ -93,7 +97,7 @@ impl UdpPair {
             }
         }
         servers.retain(|a|if a.is_ipv6(){v6.is_some()}else{v4.is_some()});
-        let mut this=Self{v4,v6,hosts:vec![],loopback,room_networks:vec![],policy:policy.cloned(),traffic:RefCell::new(Traffic::default()),#[cfg(test)] faults:None,servers,pending:HashMap::new(),mapped:HashMap::new(),stun_timeouts:0,stun_responses:0};
+        let mut this=Self{relay:None,mapping:None,mapping_enabled:false,v4,v6,hosts:vec![],loopback,room_networks:vec![],policy:policy.cloned(),traffic:RefCell::new(Traffic::default()),#[cfg(test)] faults:None,servers,pending:HashMap::new(),mapped:HashMap::new(),stun_timeouts:0,stun_responses:0};
         this.refresh_interfaces();this.refresh_stun();
         // 初次 gathering 在房间工作线程运行，不阻塞 GUI。
         let deadline=Instant::now()+STUN_DEADLINE;
@@ -150,14 +154,30 @@ impl UdpPair {
         hosts.sort_by_key(|a|match a.ip(){IpAddr::V6(v) if (v.segments()[0]&0xe000)==0x2000=>0,IpAddr::V6(_)=>1,IpAddr::V4(_)=>2});
         self.hosts=hosts;
     }
-    pub fn has_v6(&self)->bool{self.v6.is_some()&&self.candidates().iter().any(SocketAddr::is_ipv6)}
+    pub fn start_mapping(&mut self,enabled:bool,trace:&Trace){
+        self.mapping_enabled=enabled;
+        if enabled{if let (Some(policy),Some(socket))=(&self.policy,&self.v4){if let Ok(a)=socket.local_addr(){self.mapping=portmap::Worker::start(policy,a.port(),trace.clone());}}}
+        trace.info("PORT_MAPPING_START",self.mapping_status());
+    }
+    pub fn mapping_status(&self)->String{self.mapping.as_ref().map(|m|m.status()).unwrap_or_else(||if self.mapping_enabled{"未检测到可用 IPv4 网关".into()}else{"已关闭".into()})}
+    pub fn start_relay(&mut self,address:&str,secret:[u8;32],id:&str,trace:&Trace){
+        trace.info("RELAY_START",format!("已启用备用 TCP 中继 {address}"));
+        self.relay=Some(relay::Client::start(address.into(),secret,id));
+    }
+    pub fn relay_enabled(&self)->bool{self.relay.is_some()}
+    pub fn relay_online(&self)->bool{self.relay.as_ref().is_some_and(|r|r.online())}
+    pub fn has_v6(&self)->bool{self.v6.is_some()&&self.candidates().iter().any(|a|a.is_ipv6()&&!relay::is_relay(*a))}
     pub fn candidates(&self)->Vec<SocketAddr>{
         // Prefer IPv6 addresses actually reflected by STUN over unverified IPv6
         // privacy addresses; leave independent IPv4 and LAN candidate slots.
         let mut mapped:Vec<_>=self.mapped.values().copied().collect();mapped.sort();mapped.dedup();
         let mut v6:Vec<_>=mapped.iter().filter(|a|a.is_ipv6()).copied().collect();
         v6.extend(self.hosts.iter().filter(|a|a.is_ipv6()).copied());v6=endpoints(v6);
-        let mut out:Vec<_>=v6.into_iter().take(4).collect();
+        let mut out=Vec::new();
+        // Keep relay and explicit router mapping inside the bounded candidate list.
+        if let Some(r)=&self.relay{out.push(r.own());}
+        if let Some(a)=self.mapping.as_ref().and_then(|m|m.candidate()){out.push(a);}
+        out.extend(v6.into_iter().take(4));
         out.extend(mapped.into_iter().filter(|a|a.is_ipv4()).take(4));
         out.extend(self.hosts.iter().filter(|a|a.is_ipv4()).take(4).copied());
         endpoints(out.into_iter().filter(|a|!self.excluded(*a)).collect())
@@ -220,17 +240,18 @@ impl UdpPair {
             traffic.sent_v4,traffic.sent_v6,traffic.rx_v4,traffic.rx_v6,traffic.peer_rx_v4,traffic.peer_rx_v6,traffic.send_errors,traffic.receive_errors,traffic.excluded,self.stun_responses,self.stun_timeouts,self.pending.len(),v4,v6,traffic.last_error)
     }
     pub fn no_peer_datagrams(&self)->bool{
-        let stats=self.traffic.borrow();stats.peer_rx_v4==0&&stats.peer_rx_v6==0
+        let stats=self.traffic.borrow();stats.peer_rx_v4==0&&stats.peer_rx_v6==0&&stats.relay_rx==0
     }
     pub fn record_peer_receive(&self,from:SocketAddr){
         let mut stats=self.traffic.borrow_mut();
-        if from.is_ipv6(){stats.peer_rx_v6+=1;}else{stats.peer_rx_v4+=1;}
+        if relay::is_relay(from){stats.relay_rx+=1;}else if from.is_ipv6(){stats.peer_rx_v6+=1;}else{stats.peer_rx_v4+=1;}
     }
     pub fn candidate_diagnostic(&self)->String{
         let mut mapped:Vec<_>=self.mapped.iter().map(|(server,addr)|format!("{server} → {addr}")).collect();mapped.sort();
-        format!("本地候选={:?}；STUN 服务={:?} 映射={:?}",self.candidates(),self.servers,mapped)
+        format!("本地候选={:?}；STUN 服务={:?} 映射={:?}；端口映射={}；备用中继启用={} 在线={} 收到={}",self.candidates(),self.servers,mapped,self.mapping_status(),self.relay_enabled(),self.relay_online(),self.traffic.borrow().relay_rx)
     }
     pub fn send(&self,to:SocketAddr,data:&[u8])->io::Result<usize>{
+        if relay::is_relay(to){return self.relay.as_ref().ok_or_else(||io::Error::new(io::ErrorKind::NotConnected,"relay disabled"))?.send(to,data);}
         let result=(||{
             if !usable_endpoint(&to){return Err(io::Error::new(io::ErrorKind::InvalidInput,"底层 UDP 端点不是可用路由地址"));}
             if self.excluded(to){return Err(io::Error::new(io::ErrorKind::InvalidInput,"底层 UDP 端点与虚拟网段冲突"));}
@@ -265,6 +286,7 @@ impl UdpPair {
                 }
             }
         }
+        if let Some(r)=&self.relay{for _ in 0..per_socket{if let Some(frame)=r.receive(){out.push(frame);}else{break;}}}
         out
     }
 }

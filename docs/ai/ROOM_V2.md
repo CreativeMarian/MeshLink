@@ -72,3 +72,12 @@ cargo test -p meshlink-ui --bin MeshLink --locked
 Get-ChildItem apps/meshlink-ui/tests/*.test.js | ForEach-Object { node $_.FullName; if ($LASTEXITCODE -ne 0) { throw "UI test failed" } }
 ```
 本次新增同网段原始地址双向转发、重复 IP、自动 IP、路由回收和真实 Windows Wintun 同前缀转发测试；实际物理网卡的代理 ARP 响应、DHCP 地址池、v2rayN TUN 并存和远程游戏登录仍需真实用户设备验证。完成构建后，至少使用三台设备测试同 LAN、跨运营商 IPv6 及纯 IPv4 CGNAT。
+
+## 智能连接、自动端口映射和可选备用中继
+
+- 房主仍负责八位随机码、地址池、重复 IP 检测、加密会话及成员之间业务数据转发。
+- IPv6 UDP 优先、IPv4 UDP 次之；通过认证探测确认真实双向可达，直连不可用时才通过自己配置的 TCP 中继发送业务数据。稳定直连恢复后自动切回，保留虚拟 IP。
+- 默认双方在物理出口的 IPv4 路由器上尝试 PCP / NAT-PMP 短期 UDP 端口映射，可在建房/加入时关闭。映射到私网或 CGNAT 地址也不能当作公网可达，不会宣传此类地址作为公网映射候选。
+- 无默认公共游戏中继。可选择在能被双方访问的公网主机运行随 Windows 包提供的 `mesh-relay.exe --listen 0.0.0.0:34443`，开放 TCP 34443；建房选择智能连接，填写实际公网域名或 IP:34443。IPv6 地址使用方括号。中继是原始 TCP 协议，不是 HTTPS 网站。运营者负责带宽及运行环境，游戏服务器继续运行在房主 LAN / 虚拟机。中继不解密业务数据、不分配 IP、不代理任意目标地址。
+- 远程玩家仍填八位码，允许备用中继或关闭该选项。若系统直连 TCP 失败，自动尝试已配置的 HTTP CONNECT 代理，失败则重新尝试；不修改 v2rayN 或 Windows 的全局代理设置。SOCKS/PAC 自动发现暂不支持，UDP 仍遵循物理出口保护。
+- 如果房主和客户端均处于 CGNAT 且无法直连，必须有双方都能访问的备用中继才能保证存在第三条连接路径；未配置时请先检查 IPv6 / 防火墙 / 实际网络出口。

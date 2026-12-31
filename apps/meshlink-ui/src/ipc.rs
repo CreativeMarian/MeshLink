@@ -645,7 +645,7 @@ pub async fn ipc_request(
     cmd: String,
     payload: Option<serde_json::Value>,
 ) -> Result<IpcReply, String> {
-    if !matches!(cmd.as_str(),"GetRoomStatus"|"GetStatus"|"GetSignalServices"|"GetDiagnostics"|"CreateRoomAdvanced"|"JoinRoom"|"JoinRoomConfigured"|"LeaveRoom"){
+    if !matches!(cmd.as_str(),"GetRoomStatus"|"GetStatus"|"GetSignalServices"|"GetDiagnostics"|"CreateRoomAdvanced"|"JoinRoom"|"JoinRoomConfigured"|"JoinRoomSmart"|"LeaveRoom"){
         return Ok(IpcReply::err("ROOM_ONLY","桌面版仅支持多人房间"));
     }
     let tx = state.job_tx.lock().unwrap().clone();

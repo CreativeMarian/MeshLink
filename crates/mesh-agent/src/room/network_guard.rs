@@ -24,6 +24,7 @@ pub(super) struct UplinkPolicy{
     // Strict bypass when a foreign TUN is active; otherwise a missing family may use local automatic routing.
     pub pin:bool,
     pub v4:Option<u32>,
+    pub gateway_v4:Option<std::net::Ipv4Addr>,
     pub v6:Option<u32>,
     pub allowed:Vec<IpAddr>,
     pub excluded:Vec<IpAddr>,
@@ -106,7 +107,10 @@ fn uplink_policy(snapshot:&Snapshot,adapter:&str)->UplinkPolicy{
     let allowed=snapshot.addresses.iter().filter(|a|allowed_for(a,v4))
         .chain(snapshot.ipv6_addresses.iter().filter(|a|allowed_for(a,v6)))
         .filter_map(|a|a.ip.parse().ok()).collect();
-    UplinkPolicy{pin,v4,v6,allowed,excluded}
+    let gateway_v4=snapshot.routes.iter().filter(|r|Some(r.index)==v4&&r.prefix=="0.0.0.0/0")
+        .filter_map(|r|r.next.parse::<std::net::Ipv4Addr>().ok().filter(|ip|!ip.is_unspecified()&&!ip.is_loopback()&&!ip.is_multicast()).map(|ip|(r.metric,ip)))
+        .min_by_key(|(metric,_)|*metric).map(|(_,ip)|ip);
+    UplinkPolicy{pin,v4,v6,allowed,excluded,gateway_v4}
 }
 
 #[derive(Clone)]
@@ -118,7 +122,7 @@ impl NetworkGuard {
     pub(super) fn begin(adapter:&str)->Result<Self,String>{
         Self::from_snapshot(adapter,snapshot()?)
     }
-    pub(super) fn begin_logged(adapter:&str,trace:&Trace)->Result<Self,String>{
+    pub(super) fn begin_logged(adapter:&str,trace:&Trace,allow_relay:bool)->Result<Self,String>{
         let original=snapshot()?;
         let tun:Vec<_>=original.adapters.iter().filter(|a|a.up&&!owned(a,adapter)&&looks_tun(a)).map(|a|format!("{} (#{} / {})",a.name,a.index,a.description)).collect();
         trace.info("PROXY_DETECTED",format!("系统代理/PAC={}；环境代理={}；代理进程={:?}；活动 TUN/VPN={:?}",original.system_proxy,original.env_proxy,original.proxy_processes,tun));
@@ -133,10 +137,11 @@ impl NetworkGuard {
                 trace.info("UDP_UPLINK",format!("{family} 实际出口 {name} (#{index})"));
             }else{trace.warn("UDP_UPLINK",format!("{family} 无非 TUN 默认路由，{}",if policy.pin{"禁用该地址族"}else{"仅尝试 Windows 自动局域网选路"}));}
         }
-        Self::from_snapshot(adapter,original)
+        Self::from_snapshot_with_relay(adapter,original,allow_relay)
     }
     pub(super) fn uplink_policy(&self)->UplinkPolicy{uplink_policy(&self.original,&self.adapter)}
-    fn from_snapshot(adapter:&str,original:Snapshot)->Result<Self,String>{
+    fn from_snapshot(adapter:&str,original:Snapshot)->Result<Self,String>{Self::from_snapshot_with_relay(adapter,original,false)}
+    fn from_snapshot_with_relay(adapter:&str,original:Snapshot,allow_relay:bool)->Result<Self,String>{
         for a in &original.adapters {
             if owned(a,adapter) {
                 let d=a.description.to_ascii_lowercase();
@@ -147,7 +152,7 @@ impl NetworkGuard {
             }
         }
         let policy=uplink_policy(&original,adapter);
-        if policy.pin&&policy.v4.is_none()&&policy.v6.is_none(){
+        if !allow_relay&&policy.pin&&policy.v4.is_none()&&policy.v6.is_none(){
             return Err("检测到活动 TUN/VPN，但没有可用的非 TUN 默认出口。为避免断网，本次未创建虚拟网卡；请关闭 TUN 或在代理软件中恢复实际网卡的默认出口后重试。".into());
         }
         if original.routes.iter().any(|r|r.alias.eq_ignore_ascii_case(adapter)){

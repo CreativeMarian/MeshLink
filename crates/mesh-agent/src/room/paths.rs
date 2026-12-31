@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::time::{Duration,Instant};
+use crate::relay::rank;
 use super::wire::{valid_endpoint,MAX_CANDIDATES};
 
 const DEAD:Duration=Duration::from_secs(6);
@@ -57,7 +58,7 @@ impl DirectPaths{
     pub fn probes(&mut self,candidates:&[SocketAddr],now:Instant)->Vec<(SocketAddr,[u8;8])>{
         for &a in candidates {self.learn(a);}
         let mut targets:Vec<_>=self.paths.keys().copied().collect();
-        targets.sort_by_key(|a| (Some(*a)!=self.active,!a.is_ipv6(),*a));
+        targets.sort_by_key(|a| (Some(*a)!=self.active,rank(*a),*a));
         let mut out=Vec::with_capacity(targets.len());
         for a in targets {
             self.serial=self.serial.wrapping_add(1);
@@ -80,12 +81,12 @@ impl DirectPaths{
     pub fn choose(&mut self,now:Instant)->Option<SocketAddr>{
         let current=self.active.and_then(|a|self.paths.get(&a).map(|h|(a,h))).filter(|(_,h)|h.fresh(now));
         let best=self.paths.iter().filter(|(_,h)|h.fresh(now))
-            .min_by(|(a,x),(b,y)|(!a.is_ipv6()).cmp(&(!b.is_ipv6())).then(x.rtt_ms.total_cmp(&y.rtt_ms)).then(a.cmp(b)))
+            .min_by(|(a,x),(b,y)|rank(**a).cmp(&rank(**b)).then(x.rtt_ms.total_cmp(&y.rtt_ms)).then(a.cmp(b)))
             .map(|(a,h)|(*a,h));
         let selected=match (current,best){
             (Some((a,old)),Some((b,new))) if a!=b=>{
                 let stable=new.good_since.is_some_and(|t|now.saturating_duration_since(t)>=STABLE);
-                let preferred=b.is_ipv6()&&!a.is_ipv6() || (a.is_ipv6()==b.is_ipv6() && new.rtt_ms+20.0<old.rtt_ms && new.rtt_ms<old.rtt_ms*0.7);
+                let preferred=rank(b)<rank(a) || (rank(a)==rank(b) && new.rtt_ms+20.0<old.rtt_ms && new.rtt_ms<old.rtt_ms*0.7);
                 if stable&&preferred{Some(b)}else{Some(a)}
             }
             (Some((a,_)),_)=>Some(a),

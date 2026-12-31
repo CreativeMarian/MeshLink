@@ -9,7 +9,7 @@ addEventListener(k,f){this.handlers[k]=f;}appendChild(e){this.children.push(e)}a
 for(const m of html.matchAll(/id="([^"]+)"/g))elements.set(m[1],new Elem(m[1]));
 const get=id=>elements.get(id);const views=[...elements.values()].filter(e=>e.id.startsWith("view-"));
 const nav=[...html.matchAll(/data-view="([^"]+)"/g)].map(m=>{const e=new Elem();e.dataset.view=m[1];return e;});
-get("room-route-mode").value="same";get("guest-ip-mode").value="auto";
+get("host-portmap").checked=true;get("guest-portmap").checked=true;get("guest-relay").checked=true;get("room-route-mode").value="same";get("guest-ip-mode").value="auto";
 let room={active:false,state:"IDLE",signal_pool:[{address:"slow.example:8883",rtt_ms:91},{address:"fast.example:8883",rtt_ms:12}]},calls=[],ticks=[],copied=[];
 const hook={};const win={__MESHLINK_TEST__:hook,__TAURI__:{core:{invoke:async(name,args)=>{
   calls.push([name,args]);if(name==="ensure_agent_running")return {ok:true,data:{state:"READY"}};if(name==="take_pending_invite")return null;
@@ -19,7 +19,7 @@ const hook={};const win={__MESHLINK_TEST__:hook,__TAURI__:{core:{invoke:async(na
   if(args.cmd==="GetRoomStatus")return {ok:true,data:room};
   if(args.cmd==="CreateRoomAdvanced"){room={active:true,state:"WAITING",role:"host",short_code:"00012345",code:"ML2-test",same_lan:true,network_cidr:"192.168.10.0/24",host_ip:"192.168.10.147",local_ip:"192.168.10.147",members:[]};return {ok:true,data:room};}
   if(args.cmd==="LeaveRoom"){room={active:false,state:"CLOSED"};return {ok:true,data:room};}
-  if(args.cmd==="JoinRoom"||args.cmd==="JoinRoomConfigured"){room={active:true,state:"JOINING",role:"client",members:[]};return {ok:true,data:room};}
+  if(args.cmd==="JoinRoomSmart"){room={active:true,state:"JOINING",role:"client",members:[]};return {ok:true,data:room};}
   return {ok:false,error:{message:"unexpected command"}};
 }},event:{listen:async()=>{throw Error("unavailable");}}}};
 const context={window:win,document:{getElementById:get,querySelectorAll:s=>s===".view"?views:s===".nav-btn"?nav:[],createElement:()=>new Elem(),body:{appendChild:()=>{}},execCommand:()=>true},navigator:{clipboard:{writeText:async content=>{copied.push(content);}}},setInterval:f=>ticks.push(f),Date,console};
@@ -49,15 +49,15 @@ vm.createContext(context);vm.runInContext(app,context);
   get("same-cidr").value="192.168.10.0/24";get("same-host").value="192.168.10.147";get("same-pool-start").value="192.168.10.200";get("same-pool-end").value="192.168.10.230";
   await hook.startRoom("host");
   const opts=calls.find(([n,a])=>n==="ipc_request"&&a.cmd==="CreateRoomAdvanced")[1].payload.options;
-  assert.equal(opts.same_lan.cidr,"192.168.10.0/24");assert.equal(opts.same_lan.host_lan_ip,"192.168.10.147");assert(!("short_code" in opts));assert.equal(get("room-code").value,"00012345");
+  assert.equal(opts.same_lan.cidr,"192.168.10.0/24");assert.equal(opts.same_lan.host_lan_ip,"192.168.10.147");assert(!("short_code" in opts));assert(opts.auto_port_mapping);assert.equal(opts.relay,null);assert.equal(get("room-code").value,"00012345");
   assert(!get("room-leave").classList.contains("hidden"));assert(get("room-status-pill").classList.contains("mode-warning"));
   await get("room-copy").handlers.click();assert.equal(copied[0],"00012345");assert.equal(get("ui-toast").textContent,"已复制到剪贴板");
   hook.showGuide("same");assert(get("view-guide").classList.contains("active"));
   assert(hook.S.roomStatus.active);assert.equal(get("room-code").value,"00012345");
   await hook.leaveRoom();assert(get("room-leave").classList.contains("hidden"));hook.show("join");assert(get("view-join").classList.contains("active"));assert(!get("view-create").classList.contains("active"));
   get("room-join-code").value="00012345";get("guest-ip-mode").value="manual";get("room-preferred-ip").value="192.168.10.201";
-  await hook.startRoom("join");assert(calls.some(([n,a])=>n==="ipc_request"&&a.cmd==="JoinRoomConfigured"&&a.payload.local_ip==="192.168.10.201"&&a.payload.code==="00012345"));
-  await hook.leaveRoom();get("guest-ip-mode").value="auto";await hook.startRoom("join");assert(calls.some(([n,a])=>n==="ipc_request"&&a.cmd==="JoinRoom"));
+  await hook.startRoom("join");assert(calls.some(([n,a])=>n==="ipc_request"&&a.cmd==="JoinRoomSmart"&&a.payload.local_ip==="192.168.10.201"&&a.payload.code==="00012345"));
+  await hook.leaveRoom();get("guest-ip-mode").value="auto";await hook.startRoom("join");assert(calls.some(([n,a])=>n==="ipc_request"&&a.cmd==="JoinRoomSmart"&&a.payload.local_ip===null));
   await hook.leaveRoom();hook.chooseMode("lan");assert(get("room-lan-fields").classList.contains("hidden")===false);hook.chooseMode("room");assert(get("room-same-fields").classList.contains("hidden"));
   get("probe-address").value="192.168.1.25";get("probe-port").value="10000";await hook.runProbe();assert(get("probe-result").textContent.includes("TCP 端口可达"));await hook.runRouteProbe();assert(get("route-probe-result").textContent.includes("疑似 TUN/代理网卡"));assert(get("route-probe-result").textContent.includes("sing-box"));
   assert.equal(hook.roomJoinCode("00123456"),"00123456");assert.equal(hook.roomJoinCode("123456"),null);assert(hook.formatError(null));

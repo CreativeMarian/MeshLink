@@ -42,7 +42,10 @@ pub struct RoomCreateOptions {
     #[serde(default)] pub network:Option<RoomNetworkOptions>,
     #[serde(default)] pub lan:Option<LanRouteOptions>,
     #[serde(default)] pub same_lan:Option<SameLanOptions>,
+    #[serde(default="default_true")] pub auto_port_mapping:bool,
+    #[serde(default)] pub relay:Option<String>,
 }
+
 
 /// UI → Agent 命令（M1-1：好友/设备/直连/Controller 配置）。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -60,6 +63,7 @@ pub enum Command {
     CreateRoomAdvanced { options:RoomCreateOptions },
     JoinRoom { code: String },
     JoinRoomConfigured { code:String, local_ip:Ipv4Addr },
+    JoinRoomSmart { code:String, local_ip:Option<Ipv4Addr>, #[serde(default="default_true")] auto_port_mapping:bool, #[serde(default="default_true")] allow_relay:bool },
     GetRoomStatus,
     LeaveRoom,
     GetSignalServices,
