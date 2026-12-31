@@ -219,6 +219,14 @@ flowchart TD
 
 **它是唯一能够访问异地虚拟机内网 IP 的工具吗？** 不是。Tailscale 的 [Subnet routers](https://tailscale.com/kb/1019/subnets) 和 SoftEther 的 [Local Bridges](https://www.softether.org/4-docs/1-manual/3/3.6_Local_Bridges) 等方案也具有访问实际 LAN 或桥接网络的能力。Tailscale 的子网路由同样允许在目标虚拟机不安装客户端的情况下访问其内网 IP。MeshLink 的差异化定位不是独占这种网络技术，而是将组网收敛到 Windows 宿主建房、八位随机码加入、自定义同网段 IP 与目标设备默认免配置的操作流程，面向游戏、小型团队及临时项目演示。
 
+## 完整 Ethernet 二层网桥（v0.5.0 开发预览）
+
+二层模式独立于已验证的 v0.4.0 三层免配置转发。房主使用专用 TAP 和独立 VM 网络的 Windows 网桥，作为学习型交换机，成员通过随机八位码加入，保留原始 Ethernet 帧和实际设备 IP。可传输 ARP、局域网广播、组播以及标准 MTU 的非 IP 帧；无需为每个业务端口建立映射。
+
+原生 Windows 自动化已通过两块真实 TAP 网桥的双向帧转发、加密房间、VM 原地址 UDP/广播/ICMP、ARP 重复 IP 拒绝及显式拆桥恢复。不能把此结果等同于实际两台 Windows 电脑、物理 Wi-Fi/TUN 和虚拟机的跨网络验收。房主需准备独立 VM 宿主网络，禁止直接桥接默认上网网卡或代理 TUN。此模式暂时保留实验标记；常规游戏仍可用 v0.4.0.
+
+详细 [二层部署教程与测试记录](docs/ai/L2_BRIDGE.md) · [Windows 原生验收日志](https://github.com/CreativeMarian/MeshLink/actions/runs/53005067705)
+
 ## 开发与构建
 
 | 目录 | 职责 |
@@ -227,6 +235,7 @@ flowchart TD
 | `crates/mesh-agent/` | 房间、加密会话、路径选择、成员转发 |
 | `crates/mesh-lan-gateway/` | 无需 VM 回程配置的原生 TCP / UDP / ICMP 网关 |
 | `crates/mesh-vnic/` | Wintun 虚拟网卡及 Windows 网络配置 |
+| `crates/mesh-l2/` | Ethernet 帧、MAC 学习交换、ARP、TAP 与分片重组（实验） |
 | `server/managed-relay/` | 可独立部署的托管 WSS 数据中继 |
 | `scripts/` | Windows 打包、真实驱动与 UI 验证 |
 | [docs/ai/ROOM_V2.md](docs/ai/ROOM_V2.md) | 完整使用及技术说明 |
