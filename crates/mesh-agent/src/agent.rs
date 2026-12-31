@@ -1479,7 +1479,7 @@ impl AgentHandle {
             Command::GetRoomStatus => Response { id, ok: true, data: Some(serde_json::to_value(self.core.room.status()).unwrap_or_default()), error: None },
             Command::GetSignalServices => Response { id, ok: true, data: Some(serde_json::json!({"services":self.core.room.pool.ranked()})), error: None },
             Command::GetEthernetAdapters => match crate::room::tap_config::inventory(){
-                Ok(i)=>Response{id,ok:true,data:Some(serde_json::to_value(i).unwrap_or_default()),error:None},
+                Ok(i)=>{let mut data=serde_json::to_value(&i).unwrap_or_default();data["vm_platform"]=serde_json::json!(i.vm_lan.as_ref().map(|a|crate::room::tap_config::adapter_family(&a.description)));Response{id,ok:true,data:Some(data),error:None}},
                 Err(e)=>error_response(id,"TAP_DETECTION_FAILED",e),
             },
             Command::CreateEthernetRoom{options}=>self.dispatch(id,CommandKind::CreateEthernetRoom{options}),

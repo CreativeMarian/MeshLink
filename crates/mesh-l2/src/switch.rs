@@ -5,6 +5,36 @@ use std::collections::{BTreeSet, HashMap};
 use std::time::{Duration, Instant};
 pub type PortId = u32;
 pub const HOST: PortId = 0;
+// Flood budgets count ingress frames, not fragments/copies. Known unicast
+// is not rate-limited. Address control has its own bounded allowance.
+pub const FLOOD_PER_PORT:u32=128;
+pub const FLOOD_TOTAL:u32=1024;
+pub const CONTROL_PER_PORT:u32=64;
+pub const CONTROL_TOTAL:u32=512;
+#[derive(Debug,Clone,Default)]
+pub struct FloodStats{
+    pub broadcast:u64,pub multicast:u64,pub unknown_unicast:u64,pub flood_bytes:u64,
+    pub forwarded:u64,pub copies:u64,pub dropped:u64,pub control_dropped:u64,pub known_unicast:u64,
+}
+#[derive(Debug,Clone)]
+pub struct LearnedMac{pub vlans:[Option<u16>;2],pub mac:Mac,pub port:PortId,pub last:Instant}
+#[derive(Clone,Copy)]
+struct Bucket{tokens:f64,last:Instant}
+impl Bucket{
+    fn new(rate:u32,now:Instant)->Self{Self{tokens:f64::from(rate)*2.0,last:now}}
+    fn refill(&mut self,rate:u32,now:Instant){self.tokens=(self.tokens+now.saturating_duration_since(self.last).as_secs_f64()*f64::from(rate)).min(f64::from(rate)*2.0);self.last=now;}
+}
+#[derive(Default)]
+struct FloodControl{ports:HashMap<(PortId,bool),Bucket>,global:HashMap<bool,Bucket>,stats:FloodStats}
+impl FloodControl{
+    fn allow(&mut self,port:PortId,control:bool,now:Instant)->bool{
+        let pr=if control{CONTROL_PER_PORT}else{FLOOD_PER_PORT};let gr=if control{CONTROL_TOTAL}else{FLOOD_TOTAL};
+        let p=self.ports.entry((port,control)).or_insert_with(||Bucket::new(pr,now));p.refill(pr,now);
+        let g=self.global.entry(control).or_insert_with(||Bucket::new(gr,now));g.refill(gr,now);
+        if p.tokens<1.0||g.tokens<1.0{return false;}p.tokens-=1.0;g.tokens-=1.0;true
+    }
+}
+
 const MAX_PORTS: usize = 32;
 const MAX_LEARNED: usize = 2048;
 const MAC_TTL: Duration = Duration::from_secs(300);
@@ -27,10 +57,11 @@ pub struct Switch {
     // Guests have a single pinned NIC MAC, across VLANs, until leaving.
     guests: HashMap<PortId, Mac>,
     last_expire: Option<Instant>,
+    flood: FloodControl,
 }
 impl Default for Switch {
     fn default() -> Self {
-        Self { ports: BTreeSet::from([HOST]), learned: HashMap::new(), guests: HashMap::new(), last_expire: None }
+        Self { ports: BTreeSet::from([HOST]), learned: HashMap::new(), guests: HashMap::new(), last_expire: None, flood:FloodControl::default() }
     }
 }
 impl Switch {
@@ -45,12 +76,15 @@ impl Switch {
         if port == HOST { return; }
         self.ports.remove(&port);
         self.guests.remove(&port);
+        self.flood.ports.retain(|(p,_),_|*p!=port);
         self.learned.retain(|_, entry| entry.port != port);
     }
     pub fn expire(&mut self, now: Instant) {
         self.learned.retain(|_, entry| now.saturating_duration_since(entry.last) < MAC_TTL);
         self.last_expire=Some(now);
     }
+    pub fn flood_stats(&self)->FloodStats{self.flood.stats.clone()}
+    pub fn learned(&self)->Vec<LearnedMac>{let mut out:Vec<_>=self.learned.iter().map(|(&(vlans,mac),e)|LearnedMac{vlans,mac,port:e.port,last:e.last}).collect();out.sort_by_key(|e|(std::cmp::Reverse(e.last),e.port,e.vlans,e.mac));out}
     /// Return output port IDs; application forwards the original bytes unchanged.
     /// No forwarding back to ingress. Block STP/EAPOL/LLDP control MACs.
     pub fn ingress(&mut self, port: PortId, bytes: &[u8], now: Instant)
@@ -78,10 +112,18 @@ impl Switch {
         if port != HOST { self.guests.entry(port).or_insert(frame.source); }
         if !frame::group(frame.destination) {
             if let Some(entry) = self.learned.get(&(frame.vlans, frame.destination)) {
+                self.flood.stats.known_unicast+=1;
                 return Ok(if entry.port == port { vec![] } else { vec![entry.port] });
             }
-        }
-        Ok(self.ports.iter().copied().filter(|&p| p != port).collect())
+            self.flood.stats.unknown_unicast+=1;
+        }else if frame.destination==[255;6]{self.flood.stats.broadcast+=1;}else{self.flood.stats.multicast+=1;}
+        self.flood.stats.flood_bytes+=bytes.len() as u64;
+        if self.ports.len()<=1{return Ok(vec![]);}
+        let control=crate::control::address_control(&frame);
+        if !self.flood.allow(port,control,now){self.flood.stats.dropped+=1;if control{self.flood.stats.control_dropped+=1;}return Ok(vec![]);}
+        let targets:Vec<_>=self.ports.iter().copied().filter(|&p| p != port).collect();
+        self.flood.stats.forwarded+=1;self.flood.stats.copies+=targets.len() as u64;
+        Ok(targets)
     }
 }
 #[cfg(test)]
@@ -102,6 +144,32 @@ mod tests {
         assert_eq!(s.ingress(0, &sample(C, B, 0x88b5, b"non-IP"), t), Ok(vec![2]));
         s.remove_member(2);
         assert_eq!(s.ingress(0, &sample(C, B, 0x88b5, b"non-IP"), t), Ok(vec![1]));
+    }
+    #[test]
+    fn flood_budgets_are_bounded_and_do_not_throttle_known_unicast(){
+        let mut s=Switch::default();for p in 1..=2{s.add_member(p).unwrap();}let t=Instant::now();
+        s.ingress(0,&sample(A,B,0x88b5,&[0;46]),t).unwrap();
+        let flood=sample([255;6],A,0x88b5,&[0;46]);
+        for _ in 0..FLOOD_PER_PORT*2{assert_eq!(s.ingress(1,&flood,t),Ok(vec![0,2]));}
+        assert_eq!(s.ingress(1,&flood,t),Ok(vec![]));
+        assert_eq!(s.ingress(1,&sample(B,A,0x88b5,&[0;46]),t),Ok(vec![0]));
+        let arp=crate::arp::probe(A,"10.0.0.2".parse().unwrap()).unwrap();assert_eq!(s.ingress(1,&arp,t),Ok(vec![0,2]));
+        assert_eq!(s.ingress(1,&flood,t+Duration::from_secs(1)),Ok(vec![0,2]));
+        let stats=s.flood_stats();assert_eq!(stats.dropped,1);assert_eq!(stats.known_unicast,1);assert_eq!(stats.broadcast,FLOOD_PER_PORT as u64*2+3);
+        assert_eq!(s.learned().len(),2);s.remove_member(1);assert_eq!(s.learned().len(),1);s.expire(t+MAC_TTL+Duration::from_secs(2));assert!(s.learned().is_empty());
+    }
+    #[test]
+    fn aggregate_flood_budget_caps_many_ports(){
+        let mut s=Switch::default();let t=Instant::now();
+        for p in 1..=9{s.add_member(p).unwrap();}
+        for p in 1..=9{
+            let frame=sample([255;6],[2,0,0,0,0,p as u8],0x88b5,&[0;46]);
+            for _ in 0..FLOOD_PER_PORT*2{s.ingress(p,&frame,t).unwrap();}
+        }
+        let stats=s.flood_stats();
+        assert_eq!(stats.forwarded,u64::from(FLOOD_TOTAL)*2);
+        assert_eq!(stats.dropped,u64::from(FLOOD_PER_PORT)*2*9-u64::from(FLOOD_TOTAL)*2);
+        assert_eq!(stats.copies,stats.forwarded*9);
     }
     #[test]
     fn spoof_and_control() {

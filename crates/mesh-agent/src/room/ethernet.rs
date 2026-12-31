@@ -7,6 +7,7 @@ use directlink::crypto::{self, NoiseChannel, RecvOutcome};
 use mesh_l2::{plane::{GuestPlane,HostPlane,Output,PlaneError}, switch::PortId};
 use std::collections::HashMap;
 use std::time::Instant;
+use mesh_l2::{frame::Mac,switch::{self,FloodStats}};
 
 pub const ETHERNET_FRAGMENT:u8=10;
 #[derive(Debug,PartialEq,Eq)]
@@ -37,6 +38,8 @@ pub struct HostEthernet {
     plane:HostPlane,
     sessions:HashMap<Session,(String,PortId)>,
     next_port:PortId,
+    previous:Option<(Instant,FloodStats)>,
+    probe_failures:u64,
 }
 #[derive(Debug,PartialEq,Eq)]
 pub enum Delivery {
@@ -72,6 +75,23 @@ impl HostEthernet {
     pub fn from_tap(&mut self,frame:&[u8],now:Instant)->Result<Vec<Delivery>,EthernetError>{
         let out=self.plane.from_local(frame,now)?;
         self.deliveries(out)
+    }
+    pub fn record_probe(&mut self,mac:Mac,xid:u32,now:Instant,local_ok:bool){
+        self.plane.record_probe(mac,xid,now);if !local_ok{self.probe_failures+=1;}
+    }
+    /// A bounded metadata-only snapshot for the room UI. No frame payload,
+    /// DHCP client identity, invitation, or session key is exported.
+    pub fn snapshot(&mut self,now:Instant)->serde_json::Value{
+        let owner=|p:PortId|if p==switch::HOST{"房主 / VM LAN".into()}else{self.sessions.values().find(|(_,id)|*id==p).map(|(name,_)|name.clone()).unwrap_or_else(||format!("端口 {p}"))};
+        let mac=|m:Mac|m.iter().map(|b|format!("{b:02X}")).collect::<Vec<_>>().join(":");
+        let (table,stats,monitor)=self.plane.snapshot(now);
+        let elapsed=|t:Instant|now.saturating_duration_since(t).as_secs();
+        let table_count=table.len();let rows:Vec<_>=table.into_iter().take(256).map(|e|serde_json::json!({"mac":mac(e.mac),"vlans":e.vlans,"port":e.port,"owner":owner(e.port),"age_secs":elapsed(e.last)})).collect();
+        let servers:Vec<_>=monitor.servers().into_iter().map(|s|serde_json::json!({"ip":s.ip,"mac":mac(s.mac),"port":s.port,"owner":owner(s.port),"vlans":s.vlans,"offered":s.offered,"offers":s.offers,"acks":s.acks,"naks":s.naks,"matched_probe":s.matched_probe,"age_secs":elapsed(s.last)})).collect();
+        let conflicts:Vec<_>=monitor.conflicts().into_iter().map(|c|serde_json::json!({"address":c.address,"vlans":c.vlans,"first_mac":mac(c.first_mac),"first_owner":owner(c.first_port),"second_mac":mac(c.second_mac),"second_owner":owner(c.second_port),"age_secs":elapsed(c.last)})).collect();
+        let (fps,bps)=self.previous.as_ref().map(|(at,old)|{let dt=now.saturating_duration_since(*at).as_secs_f64().max(0.001);let n=stats.broadcast+stats.multicast+stats.unknown_unicast;let prev=old.broadcast+old.multicast+old.unknown_unicast;(n.saturating_sub(prev) as f64/dt,stats.flood_bytes.saturating_sub(old.flood_bytes) as f64/dt)}).unwrap_or_default();
+        let data=serde_json::json!({"mac_count":table_count,"mac_table":rows,"dhcp_servers":servers,"dhcp_multiple":monitor.duplicate_server_vlan(),"dhcp_probes":monitor.probes,"dhcp_probe_failures":self.probe_failures,"dad_probes":monitor.dad_probes,"dad_claims":monitor.dad_claims,"dad_conflict_events":monitor.conflict_events,"dad_conflicts":conflicts,"monitor_overflow":monitor.overflow,"flood":{"broadcast":stats.broadcast,"multicast":stats.multicast,"unknown_unicast":stats.unknown_unicast,"forwarded":stats.forwarded,"copies":stats.copies,"dropped":stats.dropped,"control_dropped":stats.control_dropped,"known_unicast":stats.known_unicast,"bytes":stats.flood_bytes,"fps":fps,"bytes_per_sec":bps,"per_port_limit":switch::FLOOD_PER_PORT,"room_limit":switch::FLOOD_TOTAL,"control_per_port_limit":switch::CONTROL_PER_PORT,"control_room_limit":switch::CONTROL_TOTAL}});
+        self.previous=Some((now,stats));data
     }
     fn deliveries(&self,out:Vec<Output>)->Result<Vec<Delivery>,EthernetError>{
         out.into_iter().map(|output|match output{

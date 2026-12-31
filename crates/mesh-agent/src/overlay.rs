@@ -35,6 +35,7 @@ pub trait OverlayBackend: Send {
     fn is_ethernet(&self)->bool{false}
     fn tap_guid(&self)->Option<&str>{None}
     fn ethernet_mac(&self)->Option<mesh_l2::frame::Mac>{None}
+    fn ethernet_ipv6_addresses(&self)->Result<Vec<std::net::Ipv6Addr>,String>{Ok(vec![])}
     /// 创建/配置 Overlay 接口 + 本机 IP（幂等：已 up 时返回 Ok）。
     fn bring_up(&mut self, cfg: OverlayConfig) -> Result<(), MeshError>;
     /// Room-specific group traffic policy. Mock and custom backends can keep their existing behavior.
@@ -503,11 +504,12 @@ pub(crate) struct ManagedTapOverlay {
     host:bool,
     inner:Option<ManualTapOverlay>,
     lease:Option<crate::room::tap_config::AddressLease>,
+    ipv6_addresses:Result<Vec<std::net::Ipv6Addr>,String>,
 }
 #[cfg(windows)]
 impl ManagedTapOverlay {
     pub(crate) fn new(guid:String,host:bool)->Result<Self,String>{
-        Ok(Self{guid:crate::room::tap_config::normalized_guid(&guid)?,host,inner:None,lease:None})
+        Ok(Self{guid:crate::room::tap_config::normalized_guid(&guid)?,host,inner:None,lease:None,ipv6_addresses:Ok(vec![])})
     }
 }
 #[cfg(windows)]
@@ -515,6 +517,7 @@ impl OverlayBackend for ManagedTapOverlay {
     fn is_ethernet(&self)->bool{true}
     fn tap_guid(&self)->Option<&str>{Some(&self.guid)}
     fn ethernet_mac(&self)->Option<mesh_l2::frame::Mac>{self.inner.as_ref().and_then(|i|i.ethernet_mac())}
+    fn ethernet_ipv6_addresses(&self)->Result<Vec<std::net::Ipv6Addr>,String>{self.ipv6_addresses.clone()}
     fn bring_up(&mut self,cfg:OverlayConfig)->Result<(),MeshError>{
         use crate::room::tap_config::{self,TAP_NAME};
         if let Some(inner)=&self.inner{
@@ -574,6 +577,7 @@ impl OverlayBackend for ManagedTapOverlay {
                 Err(e)=>{let _=inner.teardown();return Err(overlay_err("TAP",e));}
             }
         }
+        if !self.host{self.ipv6_addresses=tap_config::guest_ipv6_addresses(&self.guid);}
         self.inner=Some(inner);Ok(())
     }
     fn send_packet(&self,pkt:&[u8])->Result<(),MeshError>{self.inner.as_ref().ok_or_else(||overlay_err("TAP","未启动"))?.send_packet(pkt)}
@@ -583,6 +587,7 @@ impl OverlayBackend for ManagedTapOverlay {
     fn routes_installed(&self)->Vec<Ipv4Addr>{vec![]}
     fn local_ip(&self)->Option<Ipv4Addr>{self.inner.as_ref().and_then(|i|i.local_ip())}
     fn teardown(&mut self)->Result<(),MeshError>{
+        self.ipv6_addresses=Ok(vec![]);
         let address=self.lease.take().map(|mut l|l.release()).transpose();
         let device=self.inner.take().map(|mut i|i.teardown()).transpose();
         address.map_err(|e|overlay_err("TAP IPv4 回收",e))?;

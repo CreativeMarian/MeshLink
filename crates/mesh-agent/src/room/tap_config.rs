@@ -7,6 +7,13 @@ use super::wire::{RoomNetwork,same_net};
 
 pub(crate) const TAP_NAME:&str="MeshLink Ethernet";
 pub(crate) const BRIDGE_NAME:&str="MeshLink Bridge";
+/// Classification is advisory only. Driver descriptions cannot prove a VM
+/// or hypervisor's virtual switch forwards downstream Ethernet MACs.
+pub(crate) fn adapter_family(description:&str)->&'static str{
+    let d=description.to_ascii_lowercase();
+    if d.contains("vmware"){"VMware"}else if d.contains("hyper-v")||d.contains("hyper v"){"Hyper-V"}else if d.contains("virtualbox"){"VirtualBox"}else if d.contains("tap-windows"){"TAP 实验端口"}else{"其他专用网卡"}
+}
+
 
 #[derive(Debug,Clone,Serialize,Deserialize)]
 pub(crate) struct AdapterInfo{
@@ -143,6 +150,17 @@ function Read-Adapter([string]$name) {
 }
 #[cfg(not(windows))]
 pub(crate) fn inventory()->Result<Inventory,String>{Err("二层 TAP 实验模式目前仅支持 Windows".into())}
+
+// Read only the reserved TAP by its GUID; never enumerate or change a VM's addresses.
+#[cfg(windows)]
+pub(crate) fn guest_ipv6_addresses(guid:&str)->Result<Vec<std::net::Ipv6Addr>,String>{
+    let guid=normalized_guid(guid)?;
+    let script=format!(r#"$a=@(Get-NetAdapter -IncludeHidden | Where-Object {{ $_.Name -ceq 'MeshLink Ethernet' -and ([Guid]$_.InterfaceGuid) -eq ([Guid]'{guid}') }});if($a.Count -ne 1){{throw 'TAP identity changed'}}
+$ips=@(Get-NetIPAddress -InterfaceIndex $a[0].InterfaceIndex -AddressFamily IPv6 -PolicyStore ActiveStore -ErrorAction SilentlyContinue | Where-Object {{ $_.AddressState -in @('Preferred','Tentative','Deprecated') }} | Select-Object -ExpandProperty IPAddress)
+ConvertTo-Json -InputObject $ips -Compress"#);
+    let raw=super::bridge::powershell(&script)?;let ips:Vec<String>=serde_json::from_str(&raw).map_err(|e|format!("IPv6 地址读取失败：{e}"))?;
+    let mut out:Vec<std::net::Ipv6Addr>=ips.iter().filter_map(|s|s.split('%').next()?.parse().ok()).filter(|ip:&std::net::Ipv6Addr|!ip.is_unspecified()&&!ip.is_multicast()&&!ip.is_loopback()).collect();out.sort();out.dedup();out.truncate(16);Ok(out)
+}
 
 // Only the IP that MeshLink added to this exact interface is removed.
 // DHCP is already disabled, so New-NetIPAddress cannot implicitly change it.
@@ -383,6 +401,20 @@ fn native_host_bridge_room_round_trip(){
         std::thread::sleep(Duration::from_millis(100));
     };
     assert_eq!(code.len(),8);
+    // Observe the actual active DHCPDISCOVER emitted through the real bridge.
+    // Emulate two distinct DHCP servers on the isolated VM TAP, but never
+    // accept a lease or change the Windows adapter's static IPv4 policy.
+    let deadline=Instant::now()+Duration::from_secs(20);
+    let bootp=loop{
+        if let Some(raw)=vm.read_frame(Duration::from_millis(300)).expect("native DHCP discovery RX"){
+            if raw.len()>=292&&raw[12..14]==[8,0]&&raw[34..38]==[0,68,0,67]&&raw[42]==1&&raw[278..282]==[99,130,83,99]&&raw[282..285]==[53,1,1]{break raw[42..].to_vec();}
+        }
+        assert!(Instant::now()<deadline,"DHCPDISCOVER did not reach actual VM port");
+    };
+    let mut offers=Vec::new();for i in 1..=2u8{let server=Ipv4Addr::new(172,30,251,160+i);let mac=[2,0x4d,0x4c,0x44,0,i];let mut b=bootp.clone();b[0]=2;b[16..20].copy_from_slice(&[172,30,251,180+i]);b[240..250].copy_from_slice(&[53,1,2,54,4,172,30,251,160+i,255]);offers.push(native_udp_frame(mac,[255;6],server,Ipv4Addr::BROADCAST,67,68,&b));}
+    let deadline=Instant::now()+Duration::from_secs(10);loop{for f in &offers{vm.write_frame(f,Duration::from_secs(1)).expect("native DHCP offer injection");}
+        let d=host.status().ethernet_diagnostics.unwrap_or_default();if d["dhcp_multiple"].as_bool()==Some(true)&&d["dhcp_servers"].as_array().is_some_and(|s|s.iter().filter(|v|v["matched_probe"].as_bool()==Some(true)).count()==2){break;}
+        assert!(Instant::now()<deadline,"native DHCP multi-server detection failed: {d}");std::thread::sleep(Duration::from_millis(100));}
     guest.join(&code,gen("native-bridge-guest"),g_backend,"Mock".into(),vec![],false,true).expect("join actual encrypted UDP room by code");
     let deadline=Instant::now()+Duration::from_secs(60);
     let guest_ip=loop{
@@ -441,6 +473,12 @@ fn native_host_bridge_room_round_trip(){
             std::thread::sleep(Duration::from_millis(50));
         }
     }
+    // A guest and the VM-facing port simultaneously probe the same IPv6
+    // address. Verify the real bridge transports the actual DAD NS frame and
+    // the host's address competition detector names its two MACs.
+    let target:std::net::Ipv6Addr="fe80::dead:beef".parse().unwrap();let probe=mesh_l2::control::dad_probe(guest_mac,target).unwrap();
+    let deadline=Instant::now()+Duration::from_secs(10);loop{g.outgoing(probe.clone());if vm.read_frame(Duration::from_millis(300)).expect("native DAD RX").is_some_and(|f|f==probe){break;}assert!(Instant::now()<deadline,"guest DAD did not reach real VM port");}
+    let other=mesh_l2::control::dad_probe(vm_mac,target).unwrap();let deadline=Instant::now()+Duration::from_secs(8);loop{vm.write_frame(&other,Duration::from_secs(1)).expect("inject competing VM DAD");let d=host.status().ethernet_diagnostics.unwrap_or_default();if d["dad_conflicts"].as_array().is_some_and(|a|a.iter().any(|c|c["address"].as_str()==Some(target.to_string().as_str()))){assert!(d["mac_count"].as_u64().unwrap_or(0)>=3);break;}assert!(Instant::now()<deadline,"native DAD competition not detected: {d}");std::thread::sleep(Duration::from_millis(100));}
     // A real VM port answers a conflict probe with a unicast ARP claim.
     // The address is within the pool but distinct from the admitted guest.
     let occupied=if guest_ip==Ipv4Addr::new(172,30,251,209){Ipv4Addr::new(172,30,251,208)}else{Ipv4Addr::new(172,30,251,209)};
@@ -468,7 +506,7 @@ fn native_host_bridge_room_round_trip(){
     assert!(!host.status().active && !guest.status().active);
     assert_eq!(host.status().state,"CLOSED","{:?}",host.status().error);
     vm.disconnect().expect("disconnect isolated VM TAP");
-    println!("Actual UDP/Noise room, eight-digit join, ARP reply, original VM IP UDP, UDP discovery broadcast, ICMP, full-MTU Ethernet and unicast duplicate-IP ARP response crossed the real Windows bridge");
+    println!("Actual UDP/Noise room, eight-digit join, ARP reply, original VM IP UDP, UDP discovery broadcast, ICMP, full-MTU Ethernet unicast duplicate-IP ARP response, active dual DHCP discovery and IPv6 DAD competition crossed the real Windows bridge");
 }
 
 #[cfg(all(test,windows))]
@@ -511,3 +549,7 @@ if(($before -join '|') -ne ($after -join '|')){throw 'Removal changed unrelated 
     vm.disconnect().expect("close VM TAP");
     host.disconnect().expect("close host TAP");
 }
+
+#[cfg(test)]
+#[test]
+fn vm_adapter_family_classification_is_advisory(){assert_eq!(adapter_family("VMware Virtual Ethernet Adapter for VMnet1"),"VMware");assert_eq!(adapter_family("Hyper-V Virtual Ethernet Adapter"),"Hyper-V");assert_eq!(adapter_family("VirtualBox Host-Only Ethernet Adapter"),"VirtualBox");assert_eq!(adapter_family("Intel Wi-Fi"),"其他专用网卡");}

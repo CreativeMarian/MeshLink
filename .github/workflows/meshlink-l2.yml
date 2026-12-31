@@ -23,6 +23,19 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo +stable test --locked -p mesh-agent --lib room:: -- --test-threads=1
       - if: runner.os == 'Windows'
+        name: Validate field diagnostics script
+        shell: pwsh
+        run: |
+          $tokens=$null; $errors=$null
+          [void][System.Management.Automation.Language.Parser]::ParseFile((Join-Path $PWD 'scripts/check-ethernet-field.ps1'),[ref]$tokens,[ref]$errors)
+          if($errors.Count){$errors | Format-List;throw 'Invalid field diagnostics script'}
+      - if: runner.os == 'Windows'
+        name: Four-member Ethernet endurance and reconnect
+        run: |
+          $env:MESHLINK_L2_SOAK_SECONDS = '120'
+          cargo +stable test --locked -p mesh-agent --lib room::tests::ethernet_room_traffic_soak -- --ignored --test-threads=1 --nocapture
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - if: runner.os == 'Windows'
         run: |
           node apps/meshlink-ui/tests/room_ui_contract.test.js
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

@@ -205,7 +205,22 @@
               </div>
             </div>
           </article>
-          <article id="room-ethernet-panel" class="glass-panel hidden"><div class="panel-title-row"><h2>Ethernet 二层网桥</h2><span class="mode-pill">实验</span></div><p>实际帧收发不等于虚拟机业务已可达，请使用目标原始地址测试 TCP、UDP 或 Ping。</p><p id="room-ethernet-traffic" class="muted">等待帧统计</p></article>
+          <article id="room-ethernet-panel" class="glass-panel hidden">
+            <div class="panel-title-row"><h2>Ethernet 二层网桥</h2><span class="mode-pill">实验</span></div>
+            <p id="room-ethernet-traffic" class="muted">等待帧统计</p>
+            <div id="room-l2-details" class="hidden">
+              <div class="l2-metrics"><div><span>学习 MAC</span><strong id="room-l2-mac-count">0</strong></div><div><span>泛洪速率</span><strong id="room-l2-rate">0 帧/s</strong></div><div><span>限速丢弃</span><strong id="room-l2-dropped">0</strong></div></div>
+              <div class="room-network-row"><span>广播 / 组播 / 未知单播</span><strong id="room-l2-flood">--</strong></div>
+              <div class="room-network-row"><span>泛洪转发 / 出口副本</span><strong id="room-l2-forwarded">--</strong></div>
+              <p id="room-l2-limit" class="muted"></p>
+              <details class="room-advanced"><summary>MAC 交换表</summary><p id="room-l2-mac-meta" class="muted"></p><div class="l2-table-wrap"><table class="l2-table"><thead><tr><th>MAC 地址</th><th>VLAN</th><th>来源</th><th>空闲</th></tr></thead><tbody id="room-l2-mac-body"></tbody></table></div></details>
+              <details class="room-advanced" open><summary>DHCP 服务发现</summary><p id="room-l2-dhcp-status" class="muted"></p><p id="room-l2-dhcp-warning" class="l2-alert hidden" role="status"></p><div id="room-l2-dhcp-list"></div></details>
+              <details class="room-advanced" open><summary>IPv6 地址冲突检测</summary><p id="room-l2-dad-status" class="muted"></p><div id="room-l2-dad-list"></div></details>
+              <p id="room-l2-overflow" class="muted hidden"></p>
+            </div>
+            <p class="muted">实际帧收发不等于虚拟机业务已可达，请使用目标原始地址测试 TCP、UDP 或 Ping。</p>
+          </article>
+          <article id="room-uplink-panel" class="glass-panel hidden"><div class="panel-title-row"><h2>网络出口与兼容性</h2><span id="room-uplink-mode" class="path-tag">检测中</span></div><div class="room-network-row"><span>IPv4 UDP 出口</span><strong id="room-uplink-v4">--</strong></div><div class="room-network-row"><span>IPv6 UDP 出口</span><strong id="room-uplink-v6">--</strong></div><div class="room-network-row"><span>活动 TUN / VPN</span><strong id="room-uplink-tun">--</strong></div><div class="room-network-row"><span>代理进程 / 系统代理</span><strong id="room-uplink-proxy">--</strong></div><p id="room-uplink-compat" class="muted"></p><p class="muted">显示房间启动时只读出口快照；UDP 使用非 TUN 出口，中继仍依赖实际网络可达性。不会修改代理或系统默认路由。</p></article>
           <article id="room-gateway-panel" class="glass-panel hidden">
             <div class="panel-title-row"><div><h2>虚拟机通信验证</h2><p>房间已连接不代表游戏端口已打通，以下为宿主机实际访问结果。</p></div><span id="room-gateway-state" class="path-tag">待验证</span></div>
             <div class="room-network-row"><span>已建立 TCP 连接 / UDP 响应</span><strong id="room-gateway-flows">0 / 0</strong></div>
@@ -349,7 +364,8 @@
       <section><h3>房主一次性准备</h3><ol><li>在创建页点击「准备专用 TAP」，确认管理员弹窗。软件使用官方签名 TAP-Windows6 驱动及 tapctl 创建独立 MeshLink Ethernet；不重用其他 VPN 网卡。</li><li>将独立且无网关/DNS/DHCP 的 VM 专用宿主网卡命名为 MeshLink VM LAN，填写实际网段和房主 IP，点击「配置专用网桥」。退出房间后网桥保留；若不再使用，可点击「拆除专用网桥」，将桥接 IPv4 迁回独立 VM 网卡。仅支持指定专用网卡，不能选择实际默认上网网卡。也可使用 Windows 网络连接面板或附带脚本配置。</li><li>专用桥接接口设置现有房主 IPv4 / 前缀，不填默认网关与 DNS，禁用 DHCP 和 IPv6 RouterDiscovery；TAP 成员不设置额外 IPv4。</li><li>为成员预留空闲地址池，排除 DHCP。检测专用网卡，创建房间。</li></ol></section>
       <section><h3>成员一次性准备</h3><ol><li>在加入页智能连接选项点击「准备二层专用网卡」，按提示确认管理员请求。客户端独立 TAP 不加入 Windows 网桥，无默认网关、DNS 或固定 IPv4。</li><li>确保房主网段不与本地网卡重叠。输入八位码，自动识别房间类型并获取同网段地址；也可指定房主预留池内地址。</li><li>退出正常回收本次配置的 IPv4 地址和 TAP 会话，保留专用网卡。</li></ol></section>
     </div>
-    <div class="guide-note"><strong>验证范围</strong><p>数据面支持标准 Ethernet 帧、MAC 学习、ARP 与广播；当前 IP 获取是 MeshLink IPAM（非 DHCP），原始转发不代表所有实际 LAN 设备都已实测。虚拟机不安装客户端。签名驱动与网桥准备功能仍属实验，现场双端及不同虚拟机厂商的验收尚未完成。</p></div>
+    <div class="guide-note"><strong>二层观测与流量控制</strong><p>房主页显示最近学习的 MAC/VLAN、广播/组播/未知单播速率与限速丢弃。泛洪自动限速；ARP、DHCP、IPv6 邻居发现有独立限额，已知单播不受该限速影响。每 60 秒发送一次 DHCPDISCOVER（不接受租约），并观察 DHCP 回复；同一 VLAN 检出多个服务时提示检查地址池。成员仍由 MeshLink IPAM 分配 IPv4。成员就绪后重新探测专用 TAP 上的 IPv6 地址并观察 DAD 竞争；只提示，不擅自删除地址。静默设备不代表地址空闲。</p></div>
+    <div class="guide-note"><strong>VMware / Hyper-V / VirtualBox</strong><p>使用独立 Host-only / Internal 虚拟交换网络，不能将共享上网物理网卡作为桥接端口。检查页识别专用网卡驱动类型；网桥连接正常不保证虚拟机交换机允许不同来源 MAC。将游戏 VM 接入该网络，先从宿主机和成员测试其原 IP，再测试 TCP、UDP、广播搜房及 VM 主动回连。启用/关闭 TUN 分别重新建房检查。签名 TAP 和真实 Windows 双 TAP 已通过自动化验收；实际虚拟机平台和跨运营商现场测试仍须用户验证。</p></div>
     <button class="btn btn-primary select-mode" data-mode="ethernet">前往创建二层实验房间</button>
   </article>
   <article id="guide-page-troubleshoot" class="guide-page glass-panel hidden">

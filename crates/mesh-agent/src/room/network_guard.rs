@@ -233,6 +233,12 @@ impl NetworkGuard {
         Ok(Self{original,adapter:adapter.into(),scope})
     }
     pub(super) fn uplink_policy(&self)->UplinkPolicy{uplink_policy_scoped(&self.original,&self.adapter,self.scope.as_ref())}
+    pub(super) fn diagnostics(&self)->serde_json::Value{
+        let policy=self.uplink_policy();let s=&self.original;
+        let describe=|idx:Option<u32>|idx.and_then(|i|s.adapters.iter().find(|a|a.index==i)).map(|a|serde_json::json!({"index":a.index,"name":a.name}));
+        let foreign:Vec<_>=s.adapters.iter().filter(|a|a.up&&!owned(a,&self.adapter)&&!self.scope.as_ref().is_some_and(|x|x.matches(a))&&looks_tun(a)).map(|a|a.name.clone()).collect();
+        serde_json::json!({"tun_active":policy.pin,"tun_adapters":foreign,"proxy_processes":s.proxy_processes,"system_proxy":s.system_proxy,"env_proxy":s.env_proxy,"ipv4":describe(policy.v4),"ipv6":describe(policy.v6),"dedicated_bridge":self.scope.is_some(),"policy":"non_tun_udp","bridge_platform":self.scope.as_ref().map(|x|super::tap_config::adapter_family(&x.vm.description))})
+    }
     fn from_snapshot(adapter:&str,original:Snapshot)->Result<Self,String>{Self::from_snapshot_with_relay(adapter,original,false)}
     fn from_snapshot_with_relay(adapter:&str,original:Snapshot,allow_relay:bool)->Result<Self,String>{
         for a in &original.adapters {
@@ -381,6 +387,29 @@ mod tests{
         let mut changed=next.clone();changed.addresses.push(Address{index:22,ip:"172.30.251.99".into(),prefix:24});assert!(guard.compare(&changed).is_err());
         let mut changed=next.clone();changed.routes.push(Route{index:22,alias:bridge.name,prefix:"0.0.0.0/0".into(),next:"172.30.251.1".into(),metric:0});assert!(guard.compare(&changed).is_err());
         let mut changed=next;changed.dns.push(Dns{index:21,family:"IPv4".into(),servers:vec!["192.168.10.1".into()]});assert!(guard.compare(&changed).is_err());
+    }
+    #[test]fn scoped_ethernet_uplink_pins_foreign_tun_not_vm_or_tap(){
+        for description in ["VMware Virtual Ethernet Adapter for VMnet1","Hyper-V Virtual Ethernet Adapter"]{
+            let mut s=baseline();
+            let tap=adapter(20,"MeshLink Ethernet","TAP-Windows Adapter V9");
+            let vm=adapter(21,"MeshLink VM LAN",description);
+            let bridge=adapter(22,"MeshLink Bridge","Microsoft Network Adapter Multiplexor Driver");
+            s.adapters.extend([tap.clone(),vm.clone(),bridge.clone(),adapter(44,"singbox_tun","Wintun Userspace Tunnel")]);
+            s.addresses.extend([Address{index:22,ip:"172.30.251.147".into(),prefix:24},Address{index:44,ip:"172.18.0.1".into(),prefix:30}]);
+            s.ip_interfaces.push(IpInterface{index:22,family:"IPv4".into(),metric:75,dhcp:"Disabled".into(),automatic_metric:"Enabled".into()});
+            for prefix in ["0.0.0.0/1","128.0.0.0/1"]{s.routes.push(Route{index:44,alias:"singbox_tun".into(),prefix:prefix.into(),next:"172.18.0.2".into(),metric:0});}
+            s.proxy_processes.push("v2rayN".into());s.system_proxy=true;
+            let network=super::super::wire::RoomNetwork::from_cidr("172.30.251.0/24","172.30.251.147".parse().unwrap(),None).unwrap();
+            let scope=BridgeScope{tap:tap.clone(),vm,bridge,network,active:true};
+            let guard=NetworkGuard::from_tap_snapshot_scoped(&tap.name,&tap.guid,s.clone(),false,Some(scope)).unwrap();
+            let policy=guard.uplink_policy();
+            assert!(policy.pin);assert_eq!(policy.v4,Some(4));
+            assert!(policy.excluded.contains(&"172.18.0.1".parse().unwrap()));assert!(policy.excluded.contains(&IpAddr::V4(network.host)));
+            let d=guard.diagnostics();assert_eq!(d["tun_active"].as_bool(),Some(true));assert_eq!(d["ipv4"]["index"].as_u64(),Some(4));
+            assert_eq!(d["bridge_platform"].as_str(),Some(super::super::tap_config::adapter_family(description)));
+            assert!(guard.compare(&s).is_ok());
+            s.routes.retain(|r|r.index!=4);assert!(guard.compare(&s).is_err());
+        }
     }
     #[test]fn network_guard_allows_only_room_additions(){
         let prev=baseline();let guard=NetworkGuard::from_snapshot("MeshLink",prev.clone()).unwrap();

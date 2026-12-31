@@ -147,8 +147,30 @@ function sameReturnRoutes(v){
   const mask=p=>numberIP(2**32-2**(32-p));
   return {win:entries.map(x=>`route add ${x.ip} mask ${mask(x.prefix)} ${host}`).join("\n"),linux:entries.map(x=>`sudo ip route add ${x.ip}/${x.prefix} via ${host}`).join("\n"),cleanWin:entries.map(x=>`route delete ${x.ip} mask ${mask(x.prefix)} ${host}`).join("\n"),cleanLinux:entries.map(x=>`sudo ip route del ${x.ip}/${x.prefix} via ${host}`).join("\n")};
 }
+function renderEthernetDiagnostics(v){
+  const d=v.ethernet_diagnostics,f=d?.flood,u=v.uplink_diagnostics;
+  roomVisible("room-l2-details",!!v.active&&!!v.ethernet&&v.role==="host"&&!!d);
+  roomVisible("room-uplink-panel",!!v.active&&!!u);
+  if(u){const iface=a=>a?`${a.name} (#${a.index})`:"无独立出口 / 自动选路";
+    roomEl("room-uplink-mode",u.tun_active?"TUN 共存 · UDP 独立出口":"普通网络");roomEl("room-uplink-v4",iface(u.ipv4));roomEl("room-uplink-v6",iface(u.ipv6));roomEl("room-uplink-tun",u.tun_adapters?.join("、")||"未检测到活动 TUN");roomEl("room-uplink-proxy",`${u.proxy_processes?.join("、")||"未检测到代理进程"} · 系统代理 ${u.system_proxy?"开启":"关闭"}${u.env_proxy?" · 环境代理":""}`);roomEl("room-uplink-compat",u.bridge_platform?`VM 专用网卡类型：${u.bridge_platform} · 业务兼容性须实测`:"");}
+  if(!d)return;
+  roomEl("room-l2-mac-count",d.mac_count||0);roomEl("room-l2-rate",`${Math.round(f?.fps||0)} 帧/s · ${byteSize(f?.bytes_per_sec||0)}/s`);roomEl("room-l2-dropped",f?.dropped||0);
+  roomEl("room-l2-flood",`${f?.broadcast||0} / ${f?.multicast||0} / ${f?.unknown_unicast||0}`);roomEl("room-l2-forwarded",`${f?.forwarded||0} / ${f?.copies||0}`);roomEl("room-l2-limit",`自动限速：普通泛洪 ${f?.per_port_limit||0} 帧/s/端口，房间 ${f?.room_limit||0} 帧/s；地址发现独立 ${f?.control_per_port_limit||0}/${f?.control_room_limit||0} 帧/s（控制帧限速 ${f?.control_dropped||0}）。允许 2 秒突发，已知单播不受此限速。`);
+  const vlan=a=>(a||[]).filter(x=>x!=null).join(" / ")||"无标签";const rows=d.mac_table||[];
+  roomEl("room-l2-mac-meta",`当前 ${d.mac_count||0} 条 · 显示最近 ${rows.length} 条，离开或 300 秒空闲后清除。`);
+  const sig=JSON.stringify(d);if(S.l2Signature!==sig){S.l2Signature=sig;
+    const body=$("room-l2-mac-body");if(body){body.replaceChildren();for(const r of rows){const tr=document.createElement("tr");for(const value of [r.mac,vlan(r.vlans),r.owner,`${r.age_secs||0}s`]){const td=document.createElement("td");td.textContent=value||"--";tr.appendChild(td);}body.appendChild(tr);}}
+    const observation=(title,desc)=>{const el=document.createElement("div"),a=document.createElement("strong"),b=document.createElement("small");el.className="l2-observation";a.textContent=title;b.textContent=desc;el.append(a,b);return el;};
+    const ds=d.dhcp_servers||[];roomEl("room-l2-dhcp-status",`已探测 ${d.dhcp_probes||0} 次 · 本地注入失败 ${d.dhcp_probe_failures||0} 次 · 最近 5 分钟发现 ${ds.length} 个服务。仅观察，不申请租约。`);
+    roomVisible("room-l2-dhcp-warning",!!d.dhcp_multiple);roomEl("room-l2-dhcp-warning","同一 VLAN 检测到多个 DHCP 服务标识，请确认各服务的地址池没有重叠。");
+    roomList("room-l2-dhcp-list",ds,r=>observation(`${r.ip} · ${r.matched_probe?"主动探测响应":"观察到回复"}`,`${r.owner} · VLAN ${vlan(r.vlans)} · ${r.mac} · Offer/ACK/NAK ${r.offers}/${r.acks}/${r.naks} · ${r.age_secs}s 前`),"尚未发现 DHCP 服务（不代表网段没有 DHCP）。");
+    roomEl("room-l2-dad-status",`DAD 探测 ${d.dad_probes||0} · NA 声明 ${d.dad_claims||0} · 累计竞争 ${d.dad_conflict_events||0}。IPv6 地址是否可用由系统决定。`);
+    roomList("room-l2-dad-list",d.dad_conflicts||[],r=>observation(`地址竞争：${r.address}`,`${r.first_owner} (${r.first_mac}) ↔ ${r.second_owner} (${r.second_mac}) · VLAN ${vlan(r.vlans)} · ${r.age_secs}s 前`),"未观察到 DAD 竞争（不代表离线设备地址未占用）。");
+    roomVisible("room-l2-overflow",!!d.monitor_overflow);roomEl("room-l2-overflow",`诊断记录容量达到上限，省略 ${d.monitor_overflow||0} 条观测。`);
+  }
+}
 function diagnosticSummary(v){
-  return {状态:STATES[v.state]||v.state||"未连接",角色:v.role,本机房间IP:v.local_ip,房主IP:v.host_ip,网段:v.network_cidr,连接路径:v.path,端口映射:v.port_mapping,备用中继:v.relay_enabled? (v.relay_online?"就绪":"不可达"):"关闭",IPv6候选:v.ipv6_available,IPv6出口STUN:v.ipv6_stun_verified,IPv4映射数量:v.nat_v4_mappings,中继错误:v.relay_error,模式:!v.active?"未加入房间":v.ethernet?"完整二层网桥（实验）":v.same_lan?"同网段 IPv4 桥接":v.lan_route?"真实 LAN 路由":"独立虚拟局域网",成员数:v.members?.length||0,成员IP:(v.members||[]).map(m=>({ip:m.ip,path:m.path})),桥接:v.bridge_status,数据通道:v.data_flow,LAN业务转发:v.lan_gateway,公共信令:v.signals||[],错误:v.error};
+  return {状态:STATES[v.state]||v.state||"未连接",角色:v.role,本机房间IP:v.local_ip,房主IP:v.host_ip,网段:v.network_cidr,连接路径:v.path,端口映射:v.port_mapping,备用中继:v.relay_enabled? (v.relay_online?"就绪":"不可达"):"关闭",IPv6候选:v.ipv6_available,IPv6出口STUN:v.ipv6_stun_verified,IPv4映射数量:v.nat_v4_mappings,中继错误:v.relay_error,模式:!v.active?"未加入房间":v.ethernet?"完整二层网桥（实验）":v.same_lan?"同网段 IPv4 桥接":v.lan_route?"真实 LAN 路由":"独立虚拟局域网",成员数:v.members?.length||0,成员IP:(v.members||[]).map(m=>({ip:m.ip,path:m.path})),桥接:v.bridge_status,二层观测:v.ethernet_diagnostics,网络出口:v.uplink_diagnostics,数据通道:v.data_flow,LAN业务转发:v.lan_gateway,公共信令:v.signals||[],错误:v.error};
 }
 function renderConnectionLog(v){
   const log=v?.connection_log,events=Array.isArray(log?.events)?log.events:[];
@@ -209,6 +231,7 @@ function renderRoom(v){
   const lan=v.lan_route,ls=v.lan_status;roomVisible("room-lan-panel",active&&!!lan);roomEl("room-lan-prefix",lan?lan.subnet+"/"+lan.prefix:"--");roomEl("room-lan-ip",lan?.target||"--");
   roomVisible("room-lan-host-status",active&&host&&!!ls);roomEl("room-lan-host-ip",ls?.gateway_ip||"--");roomEl("room-lan-return",ls?.return_mode==="gateway"?"免配置转发（通信待验证）":ls?.return_mode==="nat"?"已配置系统 NAT（通信待验证）":"需要回程路由");roomEl("room-lan-warning",ls?.warning||"");roomVisible("room-lan-warning",!!ls?.warning);roomVisible("room-lan-manual",!!ls&&ls.return_mode!=="gateway");$("room-lan-win-route").value=ls?.windows_route||"";$("room-lan-linux-route").value=ls?.linux_route||"";
   roomVisible("room-ethernet-panel",active&&!!v.ethernet);roomEl("room-ethernet-traffic",v.ethernet?`网卡出站帧：${v.data_flow?.from_vnic||0} · 网卡注入：${v.data_flow?.to_vnic_queued||0} · 注入失败：${v.data_flow?.to_vnic_failed||0} · 丢弃：${v.data_flow?.unforwarded||0}`:"");
+  renderEthernetDiagnostics(v);
   const g=v.lan_gateway;roomVisible("room-gateway-panel",active&&host&&!!g);
   roomEl("room-gateway-state",g?.last_success?"目标已有响应":g?.last_error?"连接异常":"等待实际业务测试");
   roomEl("room-gateway-flows",`${g?.tcp_connected||0} / ${g?.udp_responses||0}`);roomEl("room-gateway-echo",`${g?.echo_ok||0} / ${g?.echo_failed||0}`);roomEl("room-gateway-target",g?.last_success||"--");roomEl("room-gateway-bytes",`${g?.to_lan_bytes||0} / ${g?.from_lan_bytes||0} 字节`);roomEl("room-gateway-error",g?.last_error?`最近错误（累计 ${g.failures||0} 次）：${g.last_error}`:"");roomVisible("room-gateway-error",!!g?.last_error);
@@ -245,7 +268,7 @@ async function checkEthernet(role){
       if(!b||!t.bridge_member||!i.vm_lan?.bridge_member||i.bridge_count!==1||i.bridge_members?.length!==2||b.default_route||(connected&&b.dhcp)||b.router_discovery||b.dns?.length||!configured?.some(a=>!a.ip.startsWith("169.254.")))throw Error("未找到符合条件的 MeshLink Bridge；不可桥接上网网卡。");
     }
     if(role==="guest"&&(t.bridge_member||b||t.ipv4?.some(a=>!a.ip.startsWith("169.254."))))throw Error("客户端 TAP 必须独立且无残留 IPv4。");
-    roomEl(result,role==="host"?"已检测专用 TAP 与网桥："+((String(b.status||"").toLowerCase()==="up"?b.ipv4:b.persistent_ipv4)||[]).map(a=>a.ip+"/"+a.prefix).join("，")+"；创建时激活并再次核对。":"已检测专用 TAP；房主分配地址后才启用。");
+    roomEl(result,role==="host"?"已检测专用 TAP 与网桥："+((String(b.status||"").toLowerCase()==="up"?b.ipv4:b.persistent_ipv4)||[]).map(a=>a.ip+"/"+a.prefix).join("，")+"；VM 网卡类型："+(i.vm_platform||i.vm_lan?.description||"未知")+"；创建时激活并再次核对，厂商兼容性仍须业务验证。":"已检测专用 TAP；房主分配地址后才启用。");
     return i;
   }catch(e){roomEl(result,"检测未通过："+formatError(e));throw e;}
 }

@@ -225,6 +225,8 @@ flowchart TD
 
 原生 Windows 自动化已通过两块真实 TAP 网桥的双向帧转发、加密房间、VM 原地址 UDP/广播/ICMP、ARP 重复 IP 拒绝及显式拆桥恢复。不能把此结果等同于实际两台 Windows 电脑、物理 Wi-Fi/TUN 和虚拟机的跨网络验收。房主需准备独立 VM 宿主网络，禁止直接桥接默认上网网卡或代理 TUN。此模式暂时保留实验标记；常规游戏仍可用 v0.4.0.
 
+开发预览新增 DHCPv4 主动/被动服务发现与同 VLAN 多服务提示、实时 MAC/VLAN 学习表、广播/组播/未知单播统计和双层限速、IPv6 DAD 冲突检测、代理 TUN 与 VM 平台识别。房主仍负责地址分配和交换，不向 DHCP 服务器申请地址；IPv6 冲突仅诊断提示。测试包附有只读 `check-ethernet-field.ps1`，可持续采样游戏 VM 可达性和网络状态，方便真实 VMware、Hyper-V、代理及多人长时间验收。
+
 详细 [二层部署教程与测试记录](docs/ai/L2_BRIDGE.md) · [Windows 原生验收日志](https://github.com/CreativeMarian/MeshLink/actions/runs/53005067705)
 
 ## 开发与构建

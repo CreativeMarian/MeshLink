@@ -15,6 +15,7 @@ pub struct HostPlane {
     switch: Switch,
     reassembly: fragment::Reassembler,
     next_frame: u64,
+    monitor:crate::control::Monitor,
 }
 impl HostPlane {
     pub fn add_member(&mut self, port: PortId) -> Result<(), SwitchError> {
@@ -24,6 +25,7 @@ impl HostPlane {
     pub fn remove_member(&mut self, port: PortId) {
         self.switch.remove_member(port);
         self.reassembly.remove_peer(port);
+        self.monitor.remove_port(port);
     }
     pub fn from_local(&mut self, frame: &[u8], now: Instant) -> Result<Vec<Output>, PlaneError> {
         self.forward(HOST, frame, now)
@@ -36,9 +38,14 @@ impl HostPlane {
         };
         self.forward(port,&frame,now)
     }
+    pub fn record_probe(&mut self,mac:frame::Mac,xid:u32,now:Instant){self.monitor.record_probe(mac,xid,now);}
+    pub fn snapshot(&mut self,now:Instant)->(Vec<crate::switch::LearnedMac>,crate::switch::FloodStats,&crate::control::Monitor){
+        self.switch.expire(now);self.monitor.expire(now);(self.switch.learned(),self.switch.flood_stats(),&self.monitor)
+    }
     fn forward(&mut self, ingress: PortId, frame: &[u8], now: Instant)
         -> Result<Vec<Output>, PlaneError> {
         let targets = self.switch.ingress(ingress,frame,now).map_err(PlaneError::Switch)?;
+        self.monitor.observe(ingress,frame,now);
         let mut out = Vec::new();
         if targets.contains(&HOST) { out.push(Output::LocalFrame(frame.to_vec())); }
         if targets.iter().any(|&p|p != HOST) {
