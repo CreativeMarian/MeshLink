@@ -36,6 +36,7 @@ try {
     Copy-Item $dll.FullName (Join-Path $stage 'wintun.dll')
     Remove-Item $extract -Recurse -Force
     Copy-Item third_party/wintun/LICENSE.txt (Join-Path $stage 'WINTUN-LICENSE.txt')
+    Copy-Item third_party/smoltcp/LICENSE-0BSD.txt (Join-Path $stage 'SMOLTCP-LICENSE.txt')
     Copy-Item docs/ai/ROOM_V2.md (Join-Path $stage 'ROOM_V2.md')
     Copy-Item scripts/register-room-link.ps1 $stage
     if (-not $RoomOnly) {

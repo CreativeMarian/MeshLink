@@ -63,7 +63,9 @@
       <div class="room-settings" id="room-same-fields">
         <label>真实局域网网段<input id="same-cidr" class="room-input" placeholder="例如 192.168.10.0/24" spellcheck="false"></label>
         <label>宿主机 LAN IP（留空自动识别）<input id="same-host" class="room-input" placeholder="例如 192.168.10.147" spellcheck="false"></label>
-        <details class="room-advanced"><summary>自动分配地址池（可选）</summary><div class="room-settings">
+        <label>虚拟机通信方式<select id="same-return-mode" class="room-input"><option value="gateway" selected>免配置转发（推荐）</option><option value="route">保留成员原始 IP · 回程路由</option></select></label>
+        <p id="same-mode-note" class="field-help">游戏服务器不需要安装软件或添加路由，远程玩家仍访问原始 IP 和任意 TCP/UDP 端口。服务端看到宿主机 LAN IP。</p>
+        <details class="room-advanced"><summary>预留成员地址池（可选）</summary><div class="room-settings">
           <label>起始 IP<input id="same-pool-start" class="room-input" placeholder="例如 192.168.10.200"></label>
           <label>结束 IP<input id="same-pool-end" class="room-input" placeholder="例如 192.168.10.230"></label>
           <p>建议将一段空闲地址从路由器 DHCP 池排除。系统检测已连接成员及可探测的 LAN 地址冲突。</p>
@@ -78,8 +80,8 @@
         <label class="room-check"><input id="room-lan-whole" type="checkbox"> 路由整个真实 LAN 网段</label>
         <label id="room-lan-cidr-field" class="hidden">真实 LAN 网段（留空自动识别）<input id="room-lan-cidr" class="room-input" placeholder="192.168.1.0/24"></label>
         <label>宿主机 LAN IP（留空自动识别）<input id="room-lan-gateway" class="room-input" placeholder="192.168.1.100"></label>
-        <label class="room-check"><input id="room-lan-nat" type="checkbox"> 尝试自动回程 NAT（可选）</label>
-        <p>默认不创建 Windows NAT，请按建房后显示的命令配置虚拟机回程；确认需要时再选择自动 NAT。</p>
+        <label>虚拟机通信方式<select id="lan-return-mode" class="room-input"><option value="gateway" selected>免配置转发（推荐）</option><option value="route">保留成员原始 IP · 手动路由</option><option value="nat">系统 WinNAT（兼容性实验）</option></select></label>
+        <p id="lan-mode-note" class="field-help">默认用宿主机 LAN IP 转发所有 TCP/UDP 端口，不依赖 WinNAT 或虚拟机回程路由。</p>
       </div>
       <details class="room-advanced"><summary>智能连接 · 端口映射与备用中继</summary><div class="room-settings">
         <label class="room-check"><input id="host-portmap" type="checkbox" checked> 自动映射 UDP 端口（PCP / NAT-PMP / UPnP）</label>
@@ -151,8 +153,17 @@
             <div class="room-network-row"><span>房主实际 LAN IP</span><strong id="room-same-host">--</strong></div>
             <div id="room-same-details" class="room-settings hidden">
               <div class="room-network-row"><span>自动分配地址池</span><strong id="room-same-pool">--</strong></div>
-              <div class="room-network-row"><span>代理 ARP 成员数</span><strong id="room-same-count">0</strong></div>
+              <div class="room-network-row"><span>回程方式</span><strong id="room-same-mode">--</strong></div>
+              <div id="room-same-proxy-row" class="room-network-row"><span>代理 ARP 成员数</span><strong id="room-same-count">0</strong></div>
               <p>客户端使用独立且空闲的同网段 IP；建议预留地址池，避免 DHCP 将离线设备的地址再次分配。</p>
+              <p id="room-same-warning" class="muted hidden"></p>
+              <details id="room-same-return" class="room-advanced hidden"><summary>保留原始成员 IP · 回程配置</summary><div class="room-settings">
+                <p>如果成员能访问宿主机却不能访问游戏虚拟机，部分 Wi-Fi / VMware 桥接环境可能无法响应代理 ARP。在游戏服务器虚拟机内部使用管理员终端配置回程路由。明确预留的地址池会自动生成精确网段路由，一次配置即可覆盖该池；池外成员仍需要独立 /32 路由。不会修改默认网关。</p>
+                <label>Windows 临时回程路由<textarea id="same-return-win" class="room-textarea" rows="3" readonly></textarea></label><button id="same-copy-return-win" class="btn btn-secondary btn-sm" type="button">复制 Windows 命令</button>
+                <label>Linux 临时回程路由<textarea id="same-return-linux" class="room-textarea" rows="3" readonly></textarea></label><button id="same-copy-return-linux" class="btn btn-secondary btn-sm" type="button">复制 Linux 命令</button>
+                <p>只有确认预留范围没有物理设备或 DHCP 地址，才配置整个地址池。只删除自己添加的路由；请在修改前保存清理命令。</p>
+                <button id="same-copy-cleanup-win" class="btn btn-secondary btn-sm" type="button">复制 Windows 清理命令</button><button id="same-copy-cleanup-linux" class="btn btn-secondary btn-sm" type="button">复制 Linux 清理命令</button>
+              </div></details>
             </div>
           </article>
           <article id="room-lan-panel" class="glass-panel hidden">
@@ -163,11 +174,20 @@
               <strong id="room-lan-return">--</strong>
               <p id="room-lan-warning" class="muted hidden"></p>
               <div id="room-lan-manual" class="room-settings hidden">
-                <p>如果自动回程未启用或游戏无法正常通信，请关闭自动 NAT，重新创建房间；再在虚拟机或实际 LAN 网关内执行新房间所显示的对应命令。</p>
+                <p>保留原始 IP 时，在虚拟机或实际 LAN 网关执行相应命令。使用系统 WinNAT 时，若不可用请改为免配置转发或手动路由。</p>
                 <label>Windows<input id="room-lan-win-route" class="room-input" readonly></label><button id="room-copy-lan-win" class="btn btn-secondary btn-sm" type="button">复制 Windows 命令</button>
                 <label>Linux<input id="room-lan-linux-route" class="room-input" readonly></label><button id="room-copy-lan-linux" class="btn btn-secondary btn-sm" type="button">复制 Linux 命令</button>
               </div>
             </div>
+          </article>
+          <article id="room-gateway-panel" class="glass-panel hidden">
+            <div class="panel-title-row"><div><h2>虚拟机通信验证</h2><p>房间已连接不代表游戏端口已打通，以下为宿主机实际访问结果。</p></div><span id="room-gateway-state" class="path-tag">待验证</span></div>
+            <div class="room-network-row"><span>已建立 TCP 连接 / UDP 响应</span><strong id="room-gateway-flows">0 / 0</strong></div>
+            <div class="room-network-row"><span>实际 Ping 成功 / 失败</span><strong id="room-gateway-echo">0 / 0</strong></div>
+            <div class="room-network-row"><span>最近验证的 LAN IP</span><strong id="room-gateway-target">--</strong></div>
+            <div class="room-network-row"><span>业务数据发送 / 接收</span><strong id="room-gateway-bytes">0 / 0 字节</strong></div>
+            <p id="room-gateway-error" class="muted hidden"></p>
+            <p>使用客户端诊断测试实际游戏端口；已验证一个端口不代表该设备全部端口开放。</p>
           </article>
         </div>
         <aside class="room-service-panel">
@@ -225,13 +245,13 @@
   </article>
   <article id="guide-page-same" class="guide-page glass-panel hidden">
     <h2>同网段 IPv4 桥接</h2><p>适合游戏服在宿主的桥接虚拟机或其他真实 LAN 设备，玩家希望用同网段 IP 直接访问原始服务端地址。</p>
-    <div class="mode-diagram">远程玩家 192.168.10.201 → 房主 192.168.10.147（代理 ARP）→ 虚拟机 192.168.10.155</div>
+    <div class="mode-diagram">远程玩家 192.168.10.201 → 房主 192.168.10.147（免配置转发）→ 虚拟机 192.168.10.155</div>
     <div class="guide-columns">
       <section><h3>房主操作</h3><ol>
         <li>把虚拟机网卡设置为桥接，确保宿主原本就能访问虚拟机游戏服。宿主 Windows 执行 <code>ipconfig</code>，查看实际 LAN 网卡 IPv4 与子网掩码，勿选代理或 MeshLink 网卡。</li>
         <li>在「创建房间」选同网段 IPv4 桥接，填写下方示例对应的真实网段及宿主 IP。宿主 IP 不是虚拟机 IP；留空时可自动识别。</li>
         <li>建议在路由器 DHCP 池以外预留一段空闲地址，展开「自动分配地址池」填写起止地址。否则系统从网段末尾的可用地址尝试自动分配。</li>
-        <li>创建房间，分享随机连接码、虚拟机的真实 IP 和游戏端口。正常无需在虚拟机里安装 MeshLink、配置 NAT 或添加回程路由。</li>
+        <li>创建房间，分享随机连接码、虚拟机的真实 IP 和游戏端口。保持「免配置转发（推荐）」，正常无需在虚拟机里安装 MeshLink、配置 NAT 或添加回程路由。游戏服务端看到的是宿主机 LAN IP。</li>
       </ol></section>
       <section><h3>配置示例（按实际地址修改）</h3><dl class="guide-fields">
         <dt>真实局域网网段</dt><dd><code>192.168.10.0/24</code></dd>
@@ -242,7 +262,7 @@
         <dt>客户端游戏连接 IP</dt><dd><code>192.168.10.155</code></dd>
       </dl><h3>客户端操作</h3><p>输入连接码，自动获取 IP 或指定同网段空闲 IP。已连接后，在游戏里直接填虚拟机真实 IP 与原端口。</p></section>
     </div>
-    <div class="guide-note"><strong>注意</strong><p>网段应与房主实际网卡一致（例如 /24 对应 255.255.255.0），不能随意设置成另一个网段。客户端物理 LAN 不得与房主真实网段重叠。代理 ARP 检测在线占用，不能保证发现离线设备或未来 DHCP 冲突。此模式并非完整二层桥接，不支持物理 LAN 广播搜房；网卡不支持代理 ARP 时，请换真实 LAN 路由。</p></div>
+    <div class="guide-note"><strong>注意</strong><p>网段应与房主实际网卡一致（例如 /24 对应 255.255.255.0），不能随意设置成另一个网段。客户端物理 LAN 不得与房主真实网段重叠。地址冲突探测不能保证发现离线设备或未来 DHCP 冲突。免配置转发支持客户端主动发起的 TCP/UDP 和 ICMP Echo，不支持虚拟机主动连接远程成员、物理 LAN 广播或任意 IP 协议。若必须保留成员原始 IP，请选择回程路由模式，并按房间页面生成的 Windows/Linux 路由配置（预留地址池可一次配置）。</p></div>
     <button id="guide-use-same" class="btn btn-primary select-mode" data-mode="same">使用此方式创建房间</button>
   </article>
   <article id="guide-page-room" class="guide-page glass-panel hidden">
@@ -272,7 +292,7 @@
         <li>确认宿主能直接访问实际 LAN 上的游戏服务器。创建房间选择真实 LAN 路由。</li>
         <li>填写不与真实 LAN 重叠的房间网段、房主虚拟 IP、服务端实际 IP；填写宿主 LAN IP 或留空自动识别。</li>
         <li>通常保持「路由整个真实 LAN 网段」未勾选，只路由一个服务器 IP（/32）。若需访问多个实际 LAN 设备且两地网段不冲突，再勾选并确认真实 LAN 网段。</li>
-        <li>默认使用手动回程路由；确认有需要且网络环境允许时，可勾选「尝试自动回程 NAT」。建房后查看「我的房间 → 真实局域网」回程状态。若 NAT 不支持或通信不通，按下面的回程步骤操作。</li>
+        <li>默认保持「免配置转发（推荐）」，不需要修改虚拟机。游戏服务器看到宿主 LAN IP；若需要虚拟机主动访问成员，选择「保留成员原始 IP · 手动路由」并配置回程。</li>
       </ol></section>
       <section><h3>配置示例（按实际地址修改）</h3><dl class="guide-fields">
         <dt>房间网段 / 房主虚拟 IP</dt><dd><code>10.77.0.0/24 / 10.77.0.1</code></dd>
@@ -283,12 +303,12 @@
         <dt>客户端游戏连接 IP</dt><dd><code>192.168.10.155</code></dd>
       </dl><h3>客户端操作</h3><p>输入连接码，自动或手动获得房间虚拟 IP。游戏里仍填服务端的实际地址，不是房主虚拟 IP。</p></section>
     </div>
-    <section class="guide-return"><h3>自动 NAT 不可用时：配置回程路由</h3><ol>
-      <li>房主关闭原房间，取消「尝试自动回程 NAT」，重新建房并分享新连接码。</li>
+    <section class="guide-return"><h3>需要保留原始成员 IP 时：配置回程路由</h3><ol>
+      <li>房主关闭原房间，选择「保留成员原始 IP · 手动路由」，重新建房并分享新连接码。</li>
       <li>在「我的房间 → 真实局域网」复制适用于 Windows 或 Linux 的回程命令。</li>
       <li>在游戏服务器虚拟机内以管理员/root 权限执行（或由实际 LAN 网关配置）。下方命令仅对应本示例，实际操作以软件生成的命令为准。</li>
     </ol><div class="guide-commands"><div><strong>Windows 管理员终端</strong><pre>route add 10.77.0.0 mask 255.255.255.0 192.168.10.147</pre></div><div><strong>Linux 终端</strong><pre>sudo ip route add 10.77.0.0/24 via 192.168.10.147</pre></div></div><p>好友重新加入，再检测游戏端口。不再使用该房间时，删除自己手动添加的对应回程路由即可。</p></section>
-    <div class="guide-note"><strong>注意</strong><p>自动 NAT 并非所有 Windows 都可用。即使采用单 IP 路由，服务器目标 IP 也不能与客户端本机 IP 相同或造成关键路由冲突。整网路由不能与客户端物理网段重叠。本模式为 IPv4 路由，不提供跨真实 LAN 的二层广播。</p></div>
+    <div class="guide-note"><strong>注意</strong><p>系统 WinNAT 并非所有 Windows 都可用；免配置转发不依赖 WinNAT。即使采用单 IP 路由，服务器目标 IP 也不能与客户端本机 IP 相同或造成关键路由冲突。整网路由不能与客户端物理网段重叠。本模式为 IPv4 路由，不提供跨真实 LAN 的二层广播。</p></div>
     <button id="guide-use-lan" class="btn btn-primary select-mode" data-mode="lan">使用此方式创建房间</button>
   </article>
   <article id="guide-page-troubleshoot" class="guide-page glass-panel hidden">
@@ -310,7 +330,7 @@
     <section><h3>常见现象及处理</h3><dl class="guide-faq">
       <dt>8 位码找不到房间 / 一直连接中</dt><dd>确认房主仍在线、连接码正确、公共信令就绪；尝试备用邀请链接。即使信令可用也不代表 P2P 一定连通；检查双方网络与 IPv6。</dd>
       <dt>自定义 IP 冲突</dt><dd>选择自动获取，或更换房间网段内未使用的 IP。避免虚拟机、路由器、离线设备、其他成员地址及本地网段冲突。</dd>
-      <dt>房间已连接，游戏服务器不通</dt><dd>先确认房主本地能访问服务端，再在客户端检查路由与实际 TCP 登录端口。同网段桥接检查地址池和代理 ARP；真实 LAN 路由检查自动 NAT 或手动回程。确认目标服务实际监听、系统防火墙与游戏要求。</dd>
+      <dt>房间已连接，游戏服务器不通</dt><dd>先确认房主本地能访问服务端，再在客户端检查路由与实际 TCP 登录端口。确认宿主机能访问虚拟机、成员能访问宿主机。免配置模式查看「虚拟机通信验证」的连接、响应和错误；原始 IP 路由模式查看同网段/真实 LAN 的回程命令。确认目标服务实际监听、系统防火墙与游戏要求。</dd>
       <dt>能访问数据库端口，游戏却登录失败</dt><dd>组网不限定某个业务端口，但只有服务监听且访问规则允许时才可通信。例如 SQL Server 若实际监听 TCP 1433，可用该端口测试；不能据此判断游戏登录协议是否正常。TCP 检测不验证 UDP 或游戏认证。</dd>
       <dt>LaTale 出现 PostMsg::EncryptPacket() failed</dt><dd>该断言不能单独确定是 MeshLink 或 TUN 导致。比较房主本地和远程的同版本游戏客户端；核对游戏的登录/后续服务地址及端口；检查 TUN 开关前后实际路由和 TCP 结果。如果路由和端口正常仍失败，需进一步检查游戏协议或客户端配置。</dd>
     </dl></section>

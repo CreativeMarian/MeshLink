@@ -62,6 +62,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test --locked -p circuit-breaker -p config-manager -p controller-client -p directlink -p metrics -p transport-api --lib
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked -p mesh-lan-gateway -- --test-threads=1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test --locked -p mesh-ipc
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test --locked -p overlay-router
@@ -124,7 +126,7 @@ jobs:
             "Commit: $env:GITHUB_SHA"
             'Extract the inner portable ZIP into a new directory, run MeshLink.exe as administrator.'
             'Use this same preview on hosts and clients; create a room or join with its 8-digit code.'
-            'Preview artifact is uploaded only after the required Windows driver and uplink regression checks pass. Physical Wi-Fi and proxy coexistence still require field verification.'
+            'Preview artifact is uploaded only after the required Windows driver and uplink regression checks pass. Native TCP/UDP/ICMP gateway tests and Windows LAN socket/Wintun checks are required. Physical Wi-Fi, VMware and proxy coexistence still require field verification.'
           ) | Set-Content -Encoding utf8 'dist/ci-check/PREVIEW.txt'
       - name: Actual Windows Edge layout checks
         if: always()
@@ -150,6 +152,8 @@ jobs:
           cargo test --locked -p mesh-agent --lib room::network_guard::tests::windows_room_uplink_guard_smoke -- --ignored --test-threads=1 --nocapture
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test --locked -p mesh-agent --lib room::bridge::tests::windows_same_lan_transit_forwarding_smoke -- --ignored --test-threads=1 --nocapture
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked -p mesh-agent --lib room::bridge::tests::windows_zero_config_gateway_smoke -- --ignored --test-threads=1 --nocapture
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Upload Windows client preview for hands-on testing
         if: success() && steps.release_gate.outputs.publish != 'true'

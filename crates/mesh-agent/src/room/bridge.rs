@@ -90,10 +90,11 @@ impl BridgeRuntime{
 #[derive(Clone,Copy)]
 pub struct LanPlan{
     pub route:wire::LanRoute,
-    gateway:Ipv4Addr,index:u32,auto_nat:bool,
+    gateway:Ipv4Addr,index:u32,auto_nat:bool,zero_config:bool,
 }
 impl LanPlan{
     pub(super) fn interface_index(&self)->u32{self.index}
+    pub(super) fn gateway_binding(&self)->Option<(Ipv4Addr,u32)>{self.zero_config.then_some((self.gateway,self.index))}
     pub fn prepare(net:RoomNetwork,config:&mesh_ipc::proto::LanRouteOptions,mock:bool)->Result<Self,String>{
         if !config.target_ip.is_private()||net.contains(config.target_ip){return Err("游戏服务端实际 IP 必须位于房间虚拟网段之外的私有 LAN".into());}
         let interfaces=if mock{
@@ -113,7 +114,7 @@ impl LanPlan{
         if prefix<physical_prefix||!wire::same_net(subnet,physical_subnet,physical_prefix){
             return Err("路由网段必须完全位于宿主机选定的直连 LAN 内".into());
         }
-        Ok(Self{route,gateway,index,auto_nat:config.auto_nat})
+        Ok(Self{route,gateway,index,auto_nat:config.auto_nat,zero_config:config.zero_config})
     }
 }
 #[derive(Debug,Clone,Serialize)]
@@ -127,7 +128,7 @@ impl LanRuntime{
     pub fn activate(net:RoomNetwork,plan:LanPlan,room_id:&str,mock:bool)->Result<Self,String>{
         let mut info=LanStatus{
             route_cidr:plan.route.cidr(),target_ip:plan.route.target,gateway_ip:plan.gateway,
-            return_mode:"route".into(),warning:None,
+            return_mode:if plan.zero_config{"gateway"}else{"route"}.into(),warning:None,
             windows_route:format!("route add {} mask {} {}",net.subnet,Ipv4Addr::from(wire::mask(net.prefix)),plan.gateway),
             linux_route:format!("sudo ip route add {} via {}",net.cidr(),plan.gateway),
         };
@@ -139,6 +140,7 @@ impl LanRuntime{
             "$r=@(Find-NetRoute -RemoteIPAddress '{}' | Where-Object {{ $_.DestinationPrefix }}); if($r.Count -ne 1){{throw 'Cannot determine unique route'}}; Write-Output (\"$($r[0].InterfaceIndex)|$($r[0].NextHop)\")",
             plan.route.target))?;
         if result.trim()!=format!("{}|0.0.0.0",plan.index){return Err(format!("游戏服务器不经选定网卡直连：{result}"));}
+        if plan.zero_config{return Ok(Self{info,_nat:None,_forwarding:None});}
         let mut forwarding=ForwardingLease{changes:vec![]};
         forwarding.enable(room_indexes[0],net.host)?;
         forwarding.enable(plan.index,plan.gateway)?;
@@ -261,9 +263,12 @@ pub struct SameLanPlan{
     index:u32,
     start:Ipv4Addr,
     end:Ipv4Addr,
+    zero_config:bool,
+    reserved_pool:bool,
 }
 impl SameLanPlan{
     pub(super) fn interface_index(&self)->u32{self.index}
+    pub(super) fn gateway_binding(&self)->Option<(Ipv4Addr,u32)>{self.zero_config.then_some((self.network.host,self.index))}
     pub fn prepare(config:&mesh_ipc::proto::SameLanOptions,mock:bool)->Result<Self,String>{
         let (subnet,prefix)=config.cidr.trim().split_once('/').ok_or("请输入规范 LAN 网段，如 192.168.10.0/24")?;
         let subnet:Ipv4Addr=subnet.parse().map_err(|_|"无效 LAN IPv4 网段")?;
@@ -283,6 +288,8 @@ impl SameLanPlan{
             _=>return Err("地址池须在实际 LAN 内，起止地址有效，最多 256 个地址".into()),
         };
         if start==end && start==*host{return Err("地址池不能只包含房主地址".into());}
+        let reserved_pool=config.pool_start.is_some();
+        if reserved_pool&&start<=*host&&*host<=end{return Err("预留成员地址池不能包含房主实际 IP".into());}
         let seed=wire::random::<1>()?[0];
         let transit=(0..=255u8).find_map(|i|{
             let third=seed.wrapping_add(i);
@@ -290,7 +297,7 @@ impl SameLanPlan{
             if wire::same_net(subnet,n,prefix.min(24))||interfaces.iter().any(|(ip,p,_)|wire::same_net(*ip,n,(*p).min(24))){return None;}
             Some(RoomNetwork{subnet:n,prefix:24,host:Ipv4Addr::new(10,253,third,1),vm_alias:None})
         }).ok_or("无法找到不冲突的内部转发网段")?;
-        Ok(Self{network,transit,index:*index,start,end})
+        Ok(Self{network,transit,index:*index,start,end,zero_config:config.zero_config,reserved_pool})
     }
 }
 #[derive(Debug,Clone,Serialize)]
@@ -300,6 +307,9 @@ pub struct SameLanStatus{
     pub pool_start:Ipv4Addr,
     pub pool_end:Ipv4Addr,
     pub proxy_count:usize,
+    pub return_mode:String,
+    pub reserved_pool:bool,
+    pub proxy_warning:Option<String>,
 }
 /// These Windows IP Helper APIs take IPv4 values in network byte order.
 /// Only successful creations own an entry; never delete existing entries.
@@ -367,15 +377,17 @@ pub struct SameLanRuntime{
     plan:SameLanPlan,
     mock:bool,
     proxies:std::collections::HashMap<Ipv4Addr,ProxyArpLease>,
+    installed:std::collections::HashSet<Ipv4Addr>,
     weak:Option<WeakHostLease>,
     forwarding:Option<ForwardingLease>,
     guard:Option<super::network_guard::NetworkGuard>,
     fault:Option<String>,
+    proxy_warning:Option<String>,
 }
 impl SameLanRuntime{
     pub fn activate(plan:SameLanPlan,mock:bool)->Result<Self,String>{
         // Creating an empty room never changes physical adapter forwarding.
-        Ok(Self{plan,mock,proxies:Default::default(),weak:None,forwarding:None,guard:None,fault:None})
+        Ok(Self{plan,mock,proxies:Default::default(),installed:Default::default(),weak:None,forwarding:None,guard:None,fault:None,proxy_warning:None})
     }
     pub(super) fn set_guard(&mut self,guard:Option<super::network_guard::NetworkGuard>){self.guard=guard;}
     pub(super) fn take_fault(&mut self)->Option<String>{self.fault.take()}
@@ -386,7 +398,7 @@ impl SameLanRuntime{
         Ok(())
     }
     fn enable_forwarding(&mut self)->Result<(),String>{
-        if self.mock||self.forwarding.is_some(){return Ok(());}
+        if self.mock||self.weak.is_some(){return Ok(());}
         self.verify_guard()?;
         let plan=self.plan;
         let interfaces=mesh_vnic::local_ipv4_interfaces().map_err(|e|e.to_string())?;
@@ -395,19 +407,17 @@ impl SameLanRuntime{
         if *index==plan.index{return Err("房主 LAN 与内部转发网卡不可相同".into());}
         let connection=powershell(&format!("(Get-NetIPInterface -InterfaceIndex {} -AddressFamily IPv4 -PolicyStore ActiveStore).ConnectionState",plan.index))?;
         if connection.trim()!="Connected"{return Err("房主实际 LAN 网卡未连接".into());}
-        let mut forwarding=ForwardingLease{changes:vec![]};
-        forwarding.enable(*index,plan.transit.host)?;
-        forwarding.enable(plan.index,plan.network.host)?;
+        let forwarding=if plan.zero_config{None}else{let mut lease=ForwardingLease{changes:vec![]};lease.enable(*index,plan.transit.host)?;lease.enable(plan.index,plan.network.host)?;Some(lease)};
         let weak=WeakHostLease::enable(*index,plan.transit.host)?;
         self.verify_guard()?;
-        self.weak=Some(weak);self.forwarding=Some(forwarding);
+        self.weak=Some(weak);self.forwarding=forwarding;
         Ok(())
     }
     fn idle_cleanup(&mut self){
-        if self.proxies.is_empty(){self.weak.take();self.forwarding.take();}
+        if self.installed.is_empty(){self.weak.take();self.forwarding.take();self.proxy_warning=None;}
     }
     pub fn choose(&self,preferred:Option<Ipv4Addr>,used:impl Fn(Ipv4Addr)->bool)->Result<Ipv4Addr,String>{
-        let available=|ip|self.plan.network.member(ip)&&ip!=self.plan.network.host&&!used(ip)&&!self.proxies.contains_key(&ip);
+        let available=|ip|self.plan.network.member(ip)&&ip!=self.plan.network.host&&!used(ip)&&!self.installed.contains(&ip);
         if let Some(ip)=preferred{
             if !available(ip)||!arp_free(ip,self.plan.network.host,self.mock)?{return Err(format!("指定 IP {ip} 已占用、不可用或不在房间网段"));}
             return Ok(ip);
@@ -419,7 +429,7 @@ impl SameLanRuntime{
         Err("未找到空闲自动分配 IP，请调整地址池或手动指定未占用 IP".into())
     }
     pub fn install(&mut self,overlay:&super::Overlay,ip:Ipv4Addr)->Result<(),String>{
-        if self.proxies.contains_key(&ip){return Ok(());}
+        if self.installed.contains(&ip){return Ok(());}
         if !arp_free(ip,self.plan.network.host,self.mock)?{return Err(format!("IP {ip} 在加入期间已被 LAN 设备占用"));}
         // Confirm this /32 is safe before any physical-interface changes.
         overlay.lock().unwrap().add_lan_route(ip,32).map_err(|e|e.to_string())?;
@@ -429,6 +439,7 @@ impl SameLanRuntime{
             self.idle_cleanup();
             return Err(e);
         }
+        if self.plan.zero_config{self.installed.insert(ip);return Ok(());}
         let result=(||{
             match ProxyArpLease::create(ip,self.plan.index,self.mock){
                 Ok(lease)=>{
@@ -439,22 +450,30 @@ impl SameLanRuntime{
                             drop(lease);let _=overlay.lock().unwrap().remove_lan_route(ip,32);return Err(e);
                         }
                     }
-                    self.proxies.insert(ip,lease);Ok(())
+                    self.proxies.insert(ip,lease);self.installed.insert(ip);Ok(())
                 }
-                Err(e)=>{let _=overlay.lock().unwrap().remove_lan_route(ip,32);Err(e)}
+                Err(e)=>{
+                    // A VM with an explicit return route does not need proxy ARP.
+                    // Keep the installed /32 and forwarding for this mode, but
+                    // report that physical peers require the generated route.
+                    self.proxy_warning=Some(format!("代理 ARP 未能创建，需配置虚拟机回程路由：{e}"));
+                    if let Err(e)=self.verify_guard(){let _=overlay.lock().unwrap().remove_lan_route(ip,32);return Err(e);}
+                    self.installed.insert(ip);Ok(())
+                }
             }
         })();
         if result.is_err(){self.idle_cleanup();}
         result
     }
     pub fn release(&mut self,overlay:&super::Overlay,ip:Ipv4Addr){
-        if self.proxies.remove(&ip).is_some(){
+        self.proxies.remove(&ip);
+        if self.installed.remove(&ip){
             if let Err(e)=overlay.lock().unwrap().remove_lan_route(ip,32){tracing::warn!(error=%e,ip=%ip,"same-LAN route cleanup failed");}
         }
         self.idle_cleanup();
     }
     pub fn status(&self)->SameLanStatus{
-        SameLanStatus{cidr:self.plan.network.cidr(),host_lan_ip:self.plan.network.host,pool_start:self.plan.start,pool_end:self.plan.end,proxy_count:self.proxies.len()}
+        SameLanStatus{cidr:self.plan.network.cidr(),host_lan_ip:self.plan.network.host,pool_start:self.plan.start,pool_end:self.plan.end,proxy_count:self.proxies.len(),return_mode:if self.plan.zero_config{"gateway"}else{"route"}.into(),reserved_pool:self.plan.reserved_pool,proxy_warning:self.proxy_warning.clone()}
     }
 }
 
@@ -607,7 +626,7 @@ mod tests{
     fn lan_plan_selects_single_real_target_or_subnet(){
         let ip=|s:&str|s.parse::<Ipv4Addr>().unwrap();
         let n=RoomNetwork::from_cidr("10.77.0.0/24",ip("10.77.0.1"),None).unwrap();
-        let mut opt=mesh_ipc::proto::LanRouteOptions{target_ip:ip("192.168.10.155"),gateway_ip:Some(ip("192.168.10.147")),whole_lan:false,cidr:None,auto_nat:true};
+        let mut opt=mesh_ipc::proto::LanRouteOptions{target_ip:ip("192.168.10.155"),gateway_ip:Some(ip("192.168.10.147")),whole_lan:false,cidr:None,auto_nat:true,zero_config:false};
         assert_eq!(LanPlan::prepare(n,&opt,true).unwrap().route.cidr(),"192.168.10.155/32");
         opt.whole_lan=true;
         assert_eq!(LanPlan::prepare(n,&opt,true).unwrap().route.cidr(),"192.168.10.0/24");
@@ -630,7 +649,7 @@ mod tests{
         let dll=std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../third_party/wintun/bin/amd64/wintun.dll");
         let mut room=MeshVnic::create_room_with_dll(&dll,config("MeshLinkRealLanRoom",host,network.subnet)).expect("create room adapter");
         let mut lan=MeshVnic::create_room_with_dll(&dll,config("MeshLinkRealLanSide",gateway,ip("10.219.179.0"))).expect("create LAN adapter");
-        let plan=LanPlan::prepare(network,&mesh_ipc::proto::LanRouteOptions{target_ip:target,gateway_ip:Some(gateway),whole_lan:false,cidr:None,auto_nat:false},false).unwrap();
+        let plan=LanPlan::prepare(network,&mesh_ipc::proto::LanRouteOptions{target_ip:target,gateway_ip:Some(gateway),whole_lan:false,cidr:None,auto_nat:false,zero_config:false},false).unwrap();
         let runtime=LanRuntime::activate(network,plan,"11111111111111111111111111111111",false).expect("enable IPv4 forwarding");
         room.add_peer_route(guest).unwrap();
         let observe=|nic:&MeshVnic,src,dst|{
@@ -682,7 +701,7 @@ mod tests{
         let dll=std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../third_party/wintun/bin/amd64/wintun.dll");
         let net=RoomNetwork::from_cidr("10.218.179.0/24",physical,None).unwrap();
         let mut lan=MeshVnic::create_room_with_dll(&dll,config("MeshLinkSameLanSide",net)).unwrap();
-        let plan=SameLanPlan::prepare(&mesh_ipc::proto::SameLanOptions{cidr:net.cidr(),host_lan_ip:Some(physical),pool_start:None,pool_end:None},false).unwrap();
+        let plan=SameLanPlan::prepare(&mesh_ipc::proto::SameLanOptions{cidr:net.cidr(),host_lan_ip:Some(physical),pool_start:None,pool_end:None,zero_config:false},false).unwrap();
         let mut room=MeshVnic::create_room_with_dll(&dll,config("MeshLinkSameLanTransit",plan.transit)).unwrap();
         let previous=powershell(&format!("(Get-NetIPInterface -InterfaceIndex {} -AddressFamily IPv4 -PolicyStore ActiveStore).Forwarding",plan.index)).unwrap();
         let mut runtime=SameLanRuntime::activate(plan,false).expect("prepare Windows same-prefix routing");
@@ -713,6 +732,40 @@ mod tests{
         println!("Same-subnet Windows forwarding without address rewrite PASS (ARP requires physical LAN test)");
     }
 
+    // Actual Windows IP stack sends a real native UDP socket on the selected
+    // Wintun LAN side. No VM route, proxy ARP, or WinNAT is involved. The VM
+    // side returns to the host's native source IP, not the room member.
+    #[test]
+    #[ignore]
+    fn windows_zero_config_gateway_smoke(){
+        use mesh_vnic::{MeshVnic,VnicConfig};
+        let ip=|s:&str|s.parse::<Ipv4Addr>().unwrap();
+        let physical=ip("10.217.179.1");let guest=ip("10.217.179.201");let server=ip("10.217.179.155");
+        let dll=std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../third_party/wintun/bin/amd64/wintun.dll");
+        let cfg=VnicConfig{adapter_name:"MeshLinkZeroConfigLan".into(),tunnel_type:"MeshLink".into(),ring_capacity:0x400000,virtual_ip:physical,prefix_len:24,overlay_net:ip("10.217.179.0"),overlay_prefix:24,tx_queue_len:1024,shutdown_timeout:Duration::from_secs(5),requested_guid:None};
+        let mut lan=MeshVnic::create_room_with_dll(&dll,cfg).unwrap();
+        let plan=SameLanPlan::prepare(&mesh_ipc::proto::SameLanOptions{cidr:"10.217.179.0/24".into(),host_lan_ip:Some(physical),pool_start:None,pool_end:None,zero_config:true},false).unwrap();
+        assert_eq!(plan.gateway_binding(),Some((physical,plan.index)));
+        let previous=powershell(&format!("(Get-NetIPInterface -InterfaceIndex {} -AddressFamily IPv4 -PolicyStore ActiveStore).Forwarding",plan.index)).unwrap();
+        let mut g=mesh_lan_gateway::Gateway::new(physical,plan.index,1234).expect("native socket on selected LAN adapter");
+        let request=packet(guest,server,17);g.input(&request);let deadline=Instant::now()+Duration::from_secs(10);let mut got=false;
+        while Instant::now()<deadline{g.tick();if let Some(p)=lan.recv_timeout(Duration::from_millis(100)).unwrap(){if wire::ipv4(&p)==Some((physical,server))&&p.get(9)==Some(&17){
+            assert_eq!(pseudo_sum(&p),0);let mut reply=packet(server,physical,17);reply[20..22].copy_from_slice(&p[22..24]);reply[22..24].copy_from_slice(&p[20..22]);reply[26..28].fill(0);let sum=pseudo_sum(&reply);reply[26..28].copy_from_slice(&sum.to_be_bytes());lan.send(reply).unwrap();got=true;break;
+        }}}
+        assert!(got,"native LAN UDP not observed: {:?}",g.stats());let deadline=Instant::now()+Duration::from_secs(8);let mut returned=false;
+        while Instant::now()<deadline{g.tick();if let Some(p)=g.pop(){if wire::ipv4(&p)==Some((server,guest))&&p.get(9)==Some(&17){assert_eq!(pseudo_sum(&p),0);assert_eq!(&p[22..24],&27015u16.to_be_bytes());returned=true;break;}}std::thread::sleep(Duration::from_millis(10));}
+        assert!(returned,"native LAN UDP return missing: {:?}",g.stats());assert_eq!(g.stats().udp_responses,1);
+        assert_eq!(powershell(&format!("(Get-NetIPInterface -InterfaceIndex {} -AddressFamily IPv4 -PolicyStore ActiveStore).Forwarding",plan.index)).unwrap(),previous,"zero-config must not change LAN forwarding");
+        drop(g);lan.stop().unwrap();println!("Actual Windows LAN socket return without proxy ARP / VM route PASS");
+    }
+
+    #[test]
+    fn explicitly_reserved_pool_cannot_include_host(){
+        let ip=|s:&str|s.parse::<Ipv4Addr>().unwrap();
+        let mut opt=mesh_ipc::proto::SameLanOptions{cidr:"192.168.10.0/24".into(),host_lan_ip:Some(ip("192.168.10.147")),pool_start:Some(ip("192.168.10.140")),pool_end:Some(ip("192.168.10.150")),zero_config:true};
+        assert!(SameLanPlan::prepare(&opt,true).is_err());opt.pool_start=Some(ip("192.168.10.200"));opt.pool_end=Some(ip("192.168.10.207"));let p=SameLanPlan::prepare(&opt,true).unwrap();let r=SameLanRuntime::activate(p,true).unwrap();assert_eq!(r.status().return_mode,"gateway");assert!(r.status().reserved_pool);assert_eq!(r.status().proxy_count,0);
+    }
+
     // Optional real WinNAT test: only the ephemeral runner, never remove an
     // existing NAT. If unavailable, the product reports the manual route.
     #[test]
@@ -731,7 +784,7 @@ mod tests{
         let dll=std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../third_party/wintun/bin/amd64/wintun.dll");
         let mut room=MeshVnic::create_room_with_dll(&dll,config("MeshLinkNatRoomSmoke",host,network.subnet)).expect("create room adapter");
         let mut lan=MeshVnic::create_room_with_dll(&dll,config("MeshLinkNatLanSmoke",gateway,ip("10.220.179.0"))).expect("create LAN adapter");
-        let plan=LanPlan::prepare(network,&mesh_ipc::proto::LanRouteOptions{target_ip:target,gateway_ip:Some(gateway),whole_lan:false,cidr:None,auto_nat:true},false).unwrap();
+        let plan=LanPlan::prepare(network,&mesh_ipc::proto::LanRouteOptions{target_ip:target,gateway_ip:Some(gateway),whole_lan:false,cidr:None,auto_nat:true,zero_config:false},false).unwrap();
         let runtime=LanRuntime::activate(network,plan,"22222222222222222222222222222222",false).expect("enable IPv4 forwarding");
         assert_eq!(runtime.info.return_mode,"nat","WinNAT unavailable: {:?}",runtime.info.warning);
         room.add_peer_route(guest).unwrap();

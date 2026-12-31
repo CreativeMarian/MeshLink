@@ -27,6 +27,7 @@ pub struct LanRouteOptions {
     #[serde(default)] pub whole_lan:bool,
     #[serde(default)] pub cidr:Option<String>,
     #[serde(default="default_true")] pub auto_nat:bool,
+    #[serde(default)] pub zero_config:bool,
 }
 fn default_true()->bool{true}
 #[derive(Debug,Clone,PartialEq,Serialize,Deserialize)]
@@ -35,6 +36,7 @@ pub struct SameLanOptions {
     #[serde(default)] pub host_lan_ip:Option<Ipv4Addr>,
     #[serde(default)] pub pool_start:Option<Ipv4Addr>,
     #[serde(default)] pub pool_end:Option<Ipv4Addr>,
+    #[serde(default="default_true")] pub zero_config:bool,
 }
 #[derive(Debug,Clone,PartialEq,Serialize,Deserialize)]
 pub struct RoomCreateOptions {

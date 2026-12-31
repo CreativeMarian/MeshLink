@@ -1,0 +1,9 @@
+[package]
+name = "mesh-lan-gateway"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+smoltcp = { version = "0.12.0", default-features = false, features = ["std", "medium-ip", "proto-ipv4", "proto-ipv4-fragmentation", "reassembly-buffer-size-65536", "fragmentation-buffer-size-65536", "socket-tcp", "socket-udp"] }
+socket2 = "0.6"
+serde.workspace = true
