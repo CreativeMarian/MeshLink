@@ -192,31 +192,67 @@ fn native_managed_guest_address_lifecycle(){
 #[test]
 #[ignore = "Requires an isolated Windows bridge with two dedicated signed TAP ports"]
 fn native_host_bridge_ethernet_round_trip(){
-    use crate::overlay::{ManagedTapOverlay,OverlayBackend,OverlayConfig};
     use std::time::{Duration,Instant};
     let network=RoomNetwork::from_cidr("172.30.251.0/24","172.30.251.147".parse().unwrap(),None).unwrap();
+    let vm_guid=std::env::var("MESHLINK_VM_TAP_TEST_GUID").expect("second isolated TAP GUID");
+    let host_guid=std::env::var("MESHLINK_TAP_TEST_GUID").expect("dedicated room TAP GUID");
+    let vm_guid=normalized_guid(&vm_guid).unwrap();
+    let host_guid=normalized_guid(&host_guid).unwrap();
+    assert_ne!(vm_guid,host_guid);
+    // Bring both fresh test ports up BEFORE writing their IP policy. Some
+    // Windows builds keep the disconnected TAP in DHCP mode regardless of
+    // Set-NetIPInterface or netsh. The handles must remain open while bridging.
+    let mut vm=mesh_l2::tap::Tap::open(&vm_guid).expect("open VM-side TAP port");
+    let mut host=mesh_l2::tap::Tap::open(&host_guid).expect("open room-side TAP port");
+    if std::env::var("MESHLINK_NATIVE_BRIDGE_SETUP").as_deref()==Ok("1"){
+        let path=std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/prepare-ethernet-bridge.ps1");
+        let setup=r#"
+$ErrorActionPreference='Stop'
+$vmGuid=[Guid]$env:MESHLINK_VM_TAP_TEST_GUID
+$tapGuid=[Guid]$env:MESHLINK_TAP_TEST_GUID
+foreach($role in @(@{Name='MeshLink Ethernet';Guid=$tapGuid},@{Name='MeshLink VM LAN';Guid=$vmGuid})){
+  $a=Get-NetAdapter -Name $role.Name
+  if(([Guid]$a.InterfaceGuid) -ne $role.Guid -or $a.InterfaceDescription -notlike '*TAP-Windows*'){throw 'Test adapter identity changed'}
+  for($n=0;$n -lt 20 -and $a.Status -ne 'Up';$n++){Start-Sleep -Milliseconds 500;$a=Get-NetAdapter -Name $role.Name}
+  if($a.Status -ne 'Up'){throw "Test TAP did not report connected media: $($role.Name)"}
+  $idx=$a.InterfaceIndex
+  if($role.Name -eq 'MeshLink VM LAN'){
+    $other=@(Get-NetIPAddress -AddressFamily IPv4 -PolicyStore ActiveStore | Where-Object {$_.InterfaceIndex -ne $idx -and $_.IPAddress -like '172.30.251.*'})
+    if($other.Count){throw 'Isolated test subnet collision'}
+    New-NetIPAddress -InterfaceIndex $idx -IPAddress '172.30.251.147' -PrefixLength 24 -AddressFamily IPv4 | Out-Null
+  }
+  Set-NetIPInterface -InterfaceIndex $idx -AddressFamily IPv4 -Dhcp Disabled
+  Set-NetIPInterface -InterfaceIndex $idx -AddressFamily IPv6 -RouterDiscovery Disabled
+  Set-DnsClientServerAddress -InterfaceIndex $idx -ResetServerAddresses
+  Get-NetIPInterface -InterfaceIndex $idx -PolicyStore ActiveStore | Format-Table InterfaceAlias,AddressFamily,Dhcp,RouterDiscovery | Out-Host
+}
+& $env:MESHLINK_NATIVE_BRIDGE_SCRIPT -VmAdapterGuid $vmGuid -HostIPv4 172.30.251.147 -PrefixLength 24 -Confirm:$false
+"#;
+        let output=std::process::Command::new("powershell.exe")
+            .args(["-NoProfile","-NonInteractive","-ExecutionPolicy","Bypass","-Command",setup])
+            .env("MESHLINK_NATIVE_BRIDGE_SCRIPT",path)
+            .output().expect("run actual bridge setup");
+        eprintln!("bridge setup:\n{}\n{}",String::from_utf8_lossy(&output.stdout),String::from_utf8_lossy(&output.stderr));
+        assert!(output.status.success(),"native bridge setup failed");
+    }
     let i=inventory().expect("enumerate configured bridge");
     let a=i.host(network).expect("verify isolated host bridge");
-    let vm_guid=std::env::var("MESHLINK_VM_TAP_TEST_GUID").expect("second isolated TAP GUID");
-    assert_ne!(normalized_guid(&vm_guid).unwrap(),normalized_guid(&a.guid).unwrap());
-    let mut vm=mesh_l2::tap::Tap::open(&vm_guid).expect("open VM-side TAP port");
-    let mut host=ManagedTapOverlay::new(a.guid.clone(),true).unwrap();
-    host.bring_up(OverlayConfig{adapter_name:TAP_NAME.into(),tunnel_type:"Ethernet".into(),local_ip:network.host,subnet:network.subnet,prefix:network.prefix}).expect("open host-side TAP bridge port");
+    assert_eq!(normalized_guid(&a.guid).unwrap(),host_guid);
     let mut arp=mesh_l2::arp::probe(vm.mac(),"172.30.251.201".parse().unwrap()).unwrap();
     arp.resize(60,0);
     let deadline=Instant::now()+Duration::from_secs(30);
     loop{
         vm.write_frame(&arp,Duration::from_secs(1)).expect("inject ARP from VM-side TAP");
-        if host.recv_timeout(Duration::from_millis(500)).expect("receive bridged Ethernet").is_some_and(|f|f==arp){break;}
+        if host.read_frame(Duration::from_millis(500)).expect("receive bridged Ethernet").is_some_and(|f|f==arp){break;}
         assert!(Instant::now()<deadline,"Windows bridge never delivered actual ARP broadcast");
     }
-    let mut frame=vm.mac().to_vec();frame.extend(host.ethernet_mac().unwrap());frame.extend([0x88,0xb5]);frame.extend([0x6a;46]);
+    let mut frame=vm.mac().to_vec();frame.extend(host.mac());frame.extend([0x88,0xb5]);frame.extend([0x6a;46]);
     let deadline=Instant::now()+Duration::from_secs(10);
     loop{
-        host.send_packet(&frame).expect("inject opaque Ethernet unicast from host TAP");
+        host.write_frame(&frame,Duration::from_secs(1)).expect("inject opaque Ethernet unicast from host TAP");
         if vm.read_frame(Duration::from_millis(300)).expect("receive return frame").is_some_and(|f|f==frame){break;}
         assert!(Instant::now()<deadline,"Windows bridge never delivered actual unicast");
     }
-    host.teardown().expect("close host TAP without changing persistent bridge");
+    host.disconnect().expect("close host TAP without changing persistent bridge");
     vm.disconnect().expect("close VM-side TAP");
 }
