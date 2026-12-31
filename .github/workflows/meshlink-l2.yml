@@ -2,7 +2,7 @@ name: Ethernet bridge development checks
 on:
   push:
     branches: [codex/l2-ethernet-bridge]
-    paths: ['crates/mesh-l2/**', 'crates/mesh-agent/**', 'Cargo.toml', 'Cargo.lock', '.github/workflows/meshlink-l2.yml']
+    paths: ['crates/mesh-l2/**', 'crates/mesh-agent/**', 'crates/mesh-ipc/**', 'apps/meshlink-ui/**', 'scripts/**', 'Cargo.toml', 'Cargo.lock', '.github/workflows/meshlink-l2.yml']
   workflow_dispatch:
 permissions:
   contents: read
@@ -19,4 +19,63 @@ jobs:
       - run: cargo +stable check --locked -p mesh-l2 --all-targets
       - if: runner.os == 'Windows'
         run: |
+          cargo +stable test --locked -p mesh-ipc
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo +stable test --locked -p mesh-agent --lib room:: -- --test-threads=1
+      - if: runner.os == 'Windows'
+        run: |
+          node apps/meshlink-ui/tests/room_ui_contract.test.js
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo +stable check --locked -p meshlink-ui --all-targets
+      - if: runner.os == 'Windows'
+        name: Build Ethernet development preview (not a release)
+        shell: pwsh
+        run: |
+          ./scripts/build-windows.ps1 -RoomOnly -OutputDirectory dist-l2
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Rename-Item dist-l2/MeshLink-room-windows-x64.zip MeshLink-v0.5.0-l2-dev-windows-x64.zip
+          $file='dist-l2/MeshLink-v0.5.0-l2-dev-windows-x64.zip'
+          "$((Get-FileHash $file -Algorithm SHA256).Hash.ToLowerInvariant())  MeshLink-v0.5.0-l2-dev-windows-x64.zip" | Set-Content -Encoding ascii dist-l2/SHA256SUMS.txt
+      - if: runner.os == 'Windows'
+        uses: actions/upload-artifact@v4
+        with:
+          name: meshlink-l2-dev-windows-x64
+          path: |
+            dist-l2/MeshLink-v0.5.0-l2-dev-windows-x64.zip
+            dist-l2/SHA256SUMS.txt
+          if-no-files-found: error
+  native-tap:
+    # This isolated hosted runner has no user's adapters or VPN settings.
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal
+      - name: Install official signed TAP test prerequisite
+        shell: pwsh
+        run: |
+          $msi=Join-Path $env:RUNNER_TEMP 'OpenVPN-2.6.22-I001-amd64.msi'
+          Invoke-WebRequest 'https://build.openvpn.net/downloads/releases/OpenVPN-2.6.22-I001-amd64.msi' -OutFile $msi
+          $sig=Get-AuthenticodeSignature -LiteralPath $msi
+          if($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notmatch 'OpenVPN'){throw 'Official OpenVPN MSI signature did not validate'}
+          $proc=Start-Process msiexec.exe -ArgumentList "/i `"$msi`" /qn /norestart" -PassThru -Wait
+          if($proc.ExitCode -notin @(0,3010)){throw "OpenVPN prerequisite installation failed: $($proc.ExitCode)"}
+          ./scripts/prepare-ethernet-tap.ps1
+          $a=Get-NetAdapter -Name 'MeshLink Ethernet'
+          "MESHLINK_TAP_TEST_GUID=$($a.InterfaceGuid)" >> $env:GITHUB_ENV
+      - name: Real TAP driver and temporary IPv4 lifecycle
+        shell: pwsh
+        run: |
+          cargo +stable test --locked -p mesh-l2 native_open_disconnect -- --ignored --nocapture
+          if($LASTEXITCODE -ne 0){exit $LASTEXITCODE}
+          cargo +stable test --locked -p mesh-agent --lib room::tap_config::native_managed_guest_address_lifecycle -- --ignored --nocapture
+          if($LASTEXITCODE -ne 0){exit $LASTEXITCODE}
+      - name: Remove dedicated test adapter
+        if: always()
+        shell: pwsh
+        run: |
+          if($env:MESHLINK_TAP_TEST_GUID) {
+            $tool=Join-Path $env:ProgramFiles 'OpenVPN\bin\tapctl.exe'
+            & $tool delete $env:MESHLINK_TAP_TEST_GUID
+            if($LASTEXITCODE -ne 0){throw 'Dedicated TAP cleanup failed'}
+          }

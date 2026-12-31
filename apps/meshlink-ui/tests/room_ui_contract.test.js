@@ -21,6 +21,8 @@ const hook={};const win={confirm:()=>true,localStorage:storage,__MESHLINK_TEST__
   if(name==="probe_game_tcp")return {reachable:true,elapsed_ms:3,local_ip:"192.168.10.200"};
   if(name==="export_connection_log")return "logs/connection.txt";if(name!=="ipc_request")return {lines:[]};
   if(args.cmd==="GetRoomStatus")return {ok:true,data:room};
+  if(args.cmd==="GetEthernetAdapters")return {ok:true,data:{tap:{guid:"01234567-89ab-cdef-0123-456789abcdef",description:"TAP-Windows Adapter V9",bridge_member:true},bridge:{ipv4:[{ip:"192.168.10.147",prefix:24}]}}};
+  if(args.cmd==="CreateEthernetRoom"){room={active:true,state:"WAITING",role:"host",ethernet:true,short_code:"00123456",code:"ML2-test",members:[]};return {ok:true,data:room};}
   if(args.cmd==="CreateRoomAdvanced"){room={active:true,state:"WAITING",role:"host",short_code:"00012345",code:"ML2-test",same_lan:true,network_cidr:"192.168.10.0/24",host_ip:"192.168.10.147",local_ip:"192.168.10.147",members:[]};return {ok:true,data:room};}
   if(args.cmd==="KickRoomMember"){room={...room,members:room.members.filter(m=>m.id!==args.payload.member_id),blocked_members:1};return {ok:true,data:room};}
   if(args.cmd==="LeaveRoom"){room={active:false,state:"CLOSED"};return {ok:true,data:room};}
@@ -37,7 +39,7 @@ vm.createContext(context);vm.runInContext(app,context);
   get("settings-guide").handlers.click();
   assert(get("view-guide").classList.contains("active"));
   const modeBefore=get("room-route-mode").value;
-  const topics=["overview","same","room","lan","troubleshoot"];
+  const topics=["overview","same","room","lan","ethernet","troubleshoot"];
   for(const topic of topics){
     get("guide-tab-"+topic).handlers.click();
     assert.equal(hook.S.guideTopic,topic);
@@ -99,5 +101,12 @@ vm.createContext(context);vm.runInContext(app,context);
   assert.equal(exported.attemptId,"test-attempt");
   assert(exported.report.includes("UDP handshake timed out"));assert(!exported.report.includes("ML2-secret"));assert(!exported.report.includes("12345678"));
   assert(get("room-log-export-result").textContent.includes("logs/connection.txt"));
+  hook.renderRoom({active:false,state:"CLOSED"});room={active:false,state:"CLOSED"};
+  hook.chooseMode("ethernet");
+  assert(!get("room-ethernet-fields").classList.contains("hidden"));assert(get("room-custom-fields").classList.contains("hidden"));
+  get("ethernet-cidr").value="192.168.10.0/24";get("ethernet-host").value="192.168.10.147";get("ethernet-pool-start").value="192.168.10.200";get("ethernet-pool-end").value="192.168.10.230";
+  await hook.startRoom("host");const l2=calls.find(([n,a])=>n==="ipc_request"&&a.cmd==="CreateEthernetRoom")[1].payload.options;
+  assert.equal(l2.tap_guid,"01234567-89ab-cdef-0123-456789abcdef");assert.equal(l2.pool_end,"192.168.10.230");assert(!("short_code" in l2));
+  assert(get("room-subtitle").textContent.includes("二层网桥"));assert(!get("room-ethernet-panel").classList.contains("hidden"));await hook.leaveRoom();
   console.log("ROOM-FIRST UI CONTRACT TESTS PASS");
 })().catch(e=>{console.error(e);process.exitCode=1;});

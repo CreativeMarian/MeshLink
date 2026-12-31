@@ -50,6 +50,18 @@ pub struct RoomCreateOptions {
 }
 
 
+/// Explicit experimental L2 room settings. TAP identity is supplied by read-only detection.
+#[derive(Debug,Clone,PartialEq,Serialize,Deserialize)]
+pub struct EthernetRoomOptions {
+    pub cidr:String,
+    pub host_ip:Ipv4Addr,
+    pub tap_guid:String,
+    pub pool_start:Ipv4Addr,
+    pub pool_end:Ipv4Addr,
+    #[serde(default="default_true")] pub auto_port_mapping:bool,
+    #[serde(default)] pub relay:Option<String>,
+}
+
 /// UI → Agent 命令（M1-1：好友/设备/直连/Controller 配置）。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "cmd")]
@@ -64,6 +76,8 @@ pub enum Command {
     CreateRoom,
     CreateRoomConfigured { network:RoomNetworkOptions },
     CreateRoomAdvanced { options:RoomCreateOptions },
+    CreateEthernetRoom { options:EthernetRoomOptions },
+    GetEthernetAdapters,
     JoinRoom { code: String },
     JoinRoomConfigured { code:String, local_ip:Ipv4Addr },
     JoinRoomSmart { code:String, local_ip:Option<Ipv4Addr>, #[serde(default="default_true")] auto_port_mapping:bool, #[serde(default="default_true")] allow_relay:bool },
@@ -335,6 +349,8 @@ mod tests {
             Command::CreateRoomConfigured { network:RoomNetworkOptions{cidr:"10.77.0.0/24".into(),host_ip:"10.77.0.9".parse().unwrap(),vm_bridge:Some(VmBridgeOptions{virtual_ip:"10.77.0.200".parse().unwrap(),target_ip:"192.168.56.100".parse().unwrap(),gateway_ip:None})} },
             Command::JoinRoom { code: "ML2-test".into() },
             Command::JoinRoomConfigured { code:"ML2-test".into(),local_ip:"10.77.0.13".parse().unwrap() },
+            Command::CreateEthernetRoom { options:EthernetRoomOptions{cidr:"192.168.10.0/24".into(),host_ip:"192.168.10.147".parse().unwrap(),tap_guid:"01234567-89ab-cdef-0123-456789abcdef".into(),pool_start:"192.168.10.200".parse().unwrap(),pool_end:"192.168.10.230".parse().unwrap(),auto_port_mapping:true,relay:None} },
+            Command::GetEthernetAdapters,
             Command::GetRoomStatus,
             Command::LeaveRoom,
             Command::GetSignalServices,

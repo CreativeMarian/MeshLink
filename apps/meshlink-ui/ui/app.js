@@ -8,7 +8,8 @@ const STATES={IDLE:"未连接",STARTING:"正在准备",CHECKING_CODE:"生成连�
 const MODES={
   same:{title:"同网段 IPv4 桥接",fit:"适合游戏服务端在房主桥接虚拟机或真实局域网设备。玩家在相同网段内拥有独立 IP，直接使用游戏服务端真实地址。",nodes:["远程玩家","同网段 IP","房主","免配置转发","真实 LAN / 虚拟机","实际 IP"],limit:"物理网卡须实际连接该网段。客户端本地物理网段若重叠，请改用路由模式。免配置模式支持主动发起的 TCP/UDP 与 Ping；需要虚拟机主动访问成员时选保留原始 IP。"},
   room:{title:"独立虚拟局域网",fit:"适合所有游戏参与者均运行 MeshLink，例如房主直接启动游戏服务端，或成员之间互联。",nodes:["远程玩家","虚拟 IP","房主","房间转发","房间成员","虚拟 IP"],limit:"房间与物理 LAN 独立，不能访问房主物理 LAN 的其他设备。"},
-  lan:{title:"真实 LAN 路由",fit:"适合游戏服务端位于房主的实际 LAN，而玩家无需使用同网段虚拟 IP；适用于仅路由一个服务器 IP 或指定真实 LAN 网段。",nodes:["远程玩家","独立虚拟 IP","房主","免配置转发","实际服务器","原始 IP"],limit:"默认免配置，保留原始成员 IP 时需配置回程路由。若整个 LAN 与客户端实际网段冲突，请仅路由服务器 IP。"}
+  lan:{title:"真实 LAN 路由",fit:"适合游戏服务端位于房主的实际 LAN，而玩家无需使用同网段虚拟 IP；适用于仅路由一个服务器 IP 或指定真实 LAN 网段。",nodes:["远程玩家","独立虚拟 IP","房主","免配置转发","实际服务器","原始 IP"],limit:"默认免配置，保留原始成员 IP 时需配置回程路由。若整个 LAN 与客户端实际网段冲突，请仅路由服务器 IP。"},
+  ethernet:{title:"完整二层网桥（实验）",fit:"保留原始 Ethernet 帧，适合 ARP、局域网广播或虚拟机主动访问成员的开发验证。",nodes:["远程成员","专用 TAP","房主","MAC 学习交换机","独立 VM 网络","实际 Ethernet"],limit:"需要预配置专用 TAP 和独立 Windows 网桥。禁止桥接 Wi-Fi、TUN 或上网网卡；客户端地址自动分配，退出后回收。真实物理网桥验收尚未完成。"}
 };
 function formatError(e){return typeof e==="string"&&e.trim()?e:typeof e?.message==="string"&&e.message.trim()?e.message:typeof e?.code==="string"?e.code:"未知错误";}
 function roomEl(id,text){const el=$(id);if(el)el.textContent=String(text??"");}
@@ -24,7 +25,7 @@ function show(view){
   if(changed)window.scrollTo?.(0,0);
   if(view==="diag"){renderDiag();}
 }
-const GUIDE_TOPICS=["overview","same","room","lan","troubleshoot"];
+const GUIDE_TOPICS=["overview","same","room","lan","ethernet","troubleshoot"];
 function showGuide(topic="overview"){
   if(!GUIDE_TOPICS.includes(topic))topic="overview";
   S.guideTopic=topic;
@@ -52,11 +53,11 @@ async function copyText(text){
 }
 function syncMode(){
   const m=value("room-route-mode")||"same",d=MODES[m]||MODES.same;
-  roomVisible("room-same-fields",m==="same");roomVisible("room-custom-fields",m!=="same");
+  roomVisible("room-same-fields",m==="same");roomVisible("room-custom-fields",m!=="same"&&m!=="ethernet");roomVisible("room-ethernet-fields",m==="ethernet");
   roomVisible("room-lan-fields",m==="lan");roomVisible("room-lan-cidr-field",m==="lan"&&$("room-lan-whole").checked);
   roomEl("mode-title",d.title);roomEl("mode-fit",d.fit);roomEl("mode-limit",d.limit);
   for(const [i,id] of ["mode-node-source","mode-node-source-note","mode-node-host","mode-node-host-note","mode-node-target","mode-node-target-note"].entries())roomEl(id,d.nodes[i]);
-  if($("mode-icon"))$("mode-icon").className="mode-symbol symbol-"+m;
+  if($("mode-icon"))$("mode-icon").className="mode-symbol symbol-"+(m==="ethernet"?"same":m);
   const sameRoute=value("same-return-mode")==="route",lanMode=value("lan-return-mode")||"gateway";
   roomVisible("same-discovery-fields",!sameRoute);
   roomEl("same-mode-note",sameRoute?"通过代理 ARP 或回程路由保留成员原始 IP，可供虚拟机主动访问成员；部分 Wi-Fi/VMware 环境需要在虚拟机配置回程。":"游戏服务器无需安装软件或添加路由，玩家仍访问原始 IP 和任意 TCP/UDP 端口；服务端看到宿主 LAN IP。");
@@ -113,7 +114,7 @@ function renderQuality(v,now=Date.now()){
   roomEl("quality-relay",valid?byteSize(t.relay_tx_bytes)+" / "+byteSize(t.relay_rx_bytes):"--");
   roomEl("room-relay-traffic",valid?"中继入队 / 接收："+byteSize(t.relay_tx_bytes)+" / "+byteSize(t.relay_rx_bytes)+" · 发送失败 "+(t.relay_send_errors||0):"中继流量：--");
 }
-const PROFILE_FIELDS=["room-route-mode","same-cidr","same-host","same-pool-start","same-pool-end","same-return-mode","same-discovery-ports","room-cidr","room-host-ip","room-lan-target","room-lan-gateway","room-lan-cidr","lan-return-mode","room-relay-mode","room-relay-address"];
+const PROFILE_FIELDS=["room-route-mode","ethernet-cidr","ethernet-host","ethernet-pool-start","ethernet-pool-end","same-cidr","same-host","same-pool-start","same-pool-end","same-return-mode","same-discovery-ports","room-cidr","room-host-ip","room-lan-target","room-lan-gateway","room-lan-cidr","lan-return-mode","room-relay-mode","room-relay-address"];
 const PROFILE_CHECKS=["room-lan-whole","host-portmap"];
 function discoveryPorts(raw){
   const v=String(raw||"").trim();if(!v)return [];
@@ -147,7 +148,7 @@ function sameReturnRoutes(v){
   return {win:entries.map(x=>`route add ${x.ip} mask ${mask(x.prefix)} ${host}`).join("\n"),linux:entries.map(x=>`sudo ip route add ${x.ip}/${x.prefix} via ${host}`).join("\n"),cleanWin:entries.map(x=>`route delete ${x.ip} mask ${mask(x.prefix)} ${host}`).join("\n"),cleanLinux:entries.map(x=>`sudo ip route del ${x.ip}/${x.prefix} via ${host}`).join("\n")};
 }
 function diagnosticSummary(v){
-  return {状态:STATES[v.state]||v.state||"未连接",角色:v.role,本机房间IP:v.local_ip,房主IP:v.host_ip,网段:v.network_cidr,连接路径:v.path,端口映射:v.port_mapping,备用中继:v.relay_enabled? (v.relay_online?"就绪":"不可达"):"关闭",IPv6候选:v.ipv6_available,IPv6出口STUN:v.ipv6_stun_verified,IPv4映射数量:v.nat_v4_mappings,中继错误:v.relay_error,模式:!v.active?"未加入房间":v.same_lan?"同网段 IPv4 桥接":v.lan_route?"真实 LAN 路由":"独立虚拟局域网",成员数:v.members?.length||0,成员IP:(v.members||[]).map(m=>({ip:m.ip,path:m.path})),桥接:v.bridge_status,数据通道:v.data_flow,LAN业务转发:v.lan_gateway,公共信令:v.signals||[],错误:v.error};
+  return {状态:STATES[v.state]||v.state||"未连接",角色:v.role,本机房间IP:v.local_ip,房主IP:v.host_ip,网段:v.network_cidr,连接路径:v.path,端口映射:v.port_mapping,备用中继:v.relay_enabled? (v.relay_online?"就绪":"不可达"):"关闭",IPv6候选:v.ipv6_available,IPv6出口STUN:v.ipv6_stun_verified,IPv4映射数量:v.nat_v4_mappings,中继错误:v.relay_error,模式:!v.active?"未加入房间":v.ethernet?"完整二层网桥（实验）":v.same_lan?"同网段 IPv4 桥接":v.lan_route?"真实 LAN 路由":"独立虚拟局域网",成员数:v.members?.length||0,成员IP:(v.members||[]).map(m=>({ip:m.ip,path:m.path})),桥接:v.bridge_status,数据通道:v.data_flow,LAN业务转发:v.lan_gateway,公共信令:v.signals||[],错误:v.error};
 }
 function renderConnectionLog(v){
   const log=v?.connection_log,events=Array.isArray(log?.events)?log.events:[];
@@ -186,7 +187,7 @@ function renderRoom(v){
   roomVisible("room-live",active);roomVisible("room-idle",!active);roomVisible("room-leave",active);
   roomVisible("room-code-panel",active&&host&&!!v.code);
   roomEl("room-title",active?(host?"我的房间 · 房主":"我的房间 · 成员"):"我的房间");
-  roomEl("room-subtitle",active?(v.same_lan?"同网段 IPv4 桥接":v.lan_route?"真实 LAN 路由":"独立虚拟局域网"):"房间状态、成员和连接详情。");
+  roomEl("room-subtitle",active?(v.ethernet?"完整二层网桥（实验）":v.same_lan?"同网段 IPv4 桥接":v.lan_route?"真实 LAN 路由":"独立虚拟局域网"):"房间状态、成员和连接详情。");
   roomEl("room-status-text",["STARTING","JOINING","RESOLVING"].includes(v.state)&&v.connection_log?.phase?v.connection_log.phase:(STATES[v.state]||v.state));
   const capacity=v.max_members||32;
   statusPill("room-status-pill",!active?"offline":v.state==="CONNECTED"?"ok":"warning");
@@ -207,6 +208,7 @@ function renderRoom(v){
   const returnRoutes=sameReturnRoutes(v);roomVisible("room-same-return",!!returnRoutes.win);$("same-return-win").value=returnRoutes.win;$("same-return-linux").value=returnRoutes.linux;
   const lan=v.lan_route,ls=v.lan_status;roomVisible("room-lan-panel",active&&!!lan);roomEl("room-lan-prefix",lan?lan.subnet+"/"+lan.prefix:"--");roomEl("room-lan-ip",lan?.target||"--");
   roomVisible("room-lan-host-status",active&&host&&!!ls);roomEl("room-lan-host-ip",ls?.gateway_ip||"--");roomEl("room-lan-return",ls?.return_mode==="gateway"?"免配置转发（通信待验证）":ls?.return_mode==="nat"?"已配置系统 NAT（通信待验证）":"需要回程路由");roomEl("room-lan-warning",ls?.warning||"");roomVisible("room-lan-warning",!!ls?.warning);roomVisible("room-lan-manual",!!ls&&ls.return_mode!=="gateway");$("room-lan-win-route").value=ls?.windows_route||"";$("room-lan-linux-route").value=ls?.linux_route||"";
+  roomVisible("room-ethernet-panel",active&&!!v.ethernet);roomEl("room-ethernet-traffic",v.ethernet?`网卡出站帧：${v.data_flow?.from_vnic||0} · 网卡注入：${v.data_flow?.to_vnic_queued||0} · 注入失败：${v.data_flow?.to_vnic_failed||0} · 丢弃：${v.data_flow?.unforwarded||0}`:"");
   const g=v.lan_gateway;roomVisible("room-gateway-panel",active&&host&&!!g);
   roomEl("room-gateway-state",g?.last_success?"目标已有响应":g?.last_error?"连接异常":"等待实际业务测试");
   roomEl("room-gateway-flows",`${g?.tcp_connected||0} / ${g?.udp_responses||0}`);roomEl("room-gateway-echo",`${g?.echo_ok||0} / ${g?.echo_failed||0}`);roomEl("room-gateway-target",g?.last_success||"--");roomEl("room-gateway-bytes",`${g?.to_lan_bytes||0} / ${g?.from_lan_bytes||0} 字节`);roomEl("room-gateway-error",g?.last_error?`最近错误（累计 ${g.failures||0} 次）：${g.last_error}`:"");roomVisible("room-gateway-error",!!g?.last_error);
@@ -229,6 +231,19 @@ async function refreshRoom(){
   finally{S.polling=false;}
 }
 async function openRoom(mode){show(mode==="host"?"create":mode==="join"?"join":"room");await refreshRoom();}
+async function checkEthernet(role){
+  const result=role==="host"?"ethernet-host-result":"ethernet-guest-result";
+  roomEl(result,"正在只读检测…");
+  try{
+    const i=await send("GetEthernetAdapters");const t=i?.tap,b=i?.bridge;
+    if(!t?.guid)throw Error("未找到 MeshLink Ethernet 专用 TAP，请查看二层教程。");
+    if(!/tap-windows/i.test(t.description||"")||t.default_route||t.dhcp||t.router_discovery||t.dns?.length)throw Error("TAP 驱动或网络配置不符合专用无网关模式。");
+    if(role==="host"&&(!b||!t.bridge_member||b.default_route||b.dhcp||b.router_discovery||b.dns?.length))throw Error("未找到符合条件的 MeshLink Bridge；不可桥接上网网卡。");
+    if(role==="guest"&&(t.bridge_member||b||t.ipv4?.some(a=>!a.ip.startsWith("169.254."))))throw Error("客户端 TAP 必须独立且无残留 IPv4。");
+    roomEl(result,role==="host"?"已检测专用 TAP 与网桥："+(b.ipv4||[]).map(a=>a.ip+"/"+a.prefix).join("，")+"；创建时再次核对。":"已检测专用 TAP；房主分配地址后才启用。");
+    return i;
+  }catch(e){roomEl(result,"检测未通过："+formatError(e));throw e;}
+}
 async function startRoom(mode){
   if(S.busy)return;if(S.roomStatus?.active){show("room");error("已有活动房间，请先退出。");return;}
   S.busy=true;S.sequence++;$("room-create").disabled=true;$("room-join").disabled=true;roomEl(mode==="host"?"room-create":"room-join",mode==="host"?"正在创建…":"正在连接…");error("");
@@ -236,7 +251,12 @@ async function startRoom(mode){
     let status;
     if(mode==="host"){
       const m=value("room-route-mode")||"same";let network=null,lan=null,same_lan=null;
-      if(m==="same"){
+      if(m==="ethernet"){
+        const cidr=value("ethernet-cidr"),host_ip=value("ethernet-host"),pool_start=value("ethernet-pool-start"),pool_end=value("ethernet-pool-end");
+        if(!cidr||![host_ip,pool_start,pool_end].every(ipv4))throw Error("请填写专用网桥网段、房主 IPv4 和完整预留地址池。");
+        const i=await checkEthernet("host");
+        status=await send("CreateEthernetRoom",{options:{cidr,host_ip,tap_guid:i.tap.guid,pool_start,pool_end,auto_port_mapping:$("host-portmap").checked,relay:selectedRelay()}});
+      }else if(m==="same"){
         if(!value("same-cidr"))throw Error("请填写宿主实际 LAN 网段，例如 192.168.10.0/24。");
         const start=value("same-pool-start"),end=value("same-pool-end");
         if(!!start!==!!end)throw Error("地址池起始和结束 IP 请同时填写，或全部留空。");
@@ -250,7 +270,7 @@ async function startRoom(mode){
         }
       }
       const relay=selectedRelay();
-      status=await send("CreateRoomAdvanced",{options:{network,lan,same_lan,auto_port_mapping:$("host-portmap").checked,relay}});
+      if(m!=="ethernet")status=await send("CreateRoomAdvanced",{options:{network,lan,same_lan,auto_port_mapping:$("host-portmap").checked,relay}});
       try{window.localStorage?.setItem("meshlink.relay.mode",value("room-relay-mode")||"auto");window.localStorage?.setItem("meshlink.relay",value("room-relay-address"));}catch{}
     }else{
       const code=roomJoinCode(value("room-join-code"));if(!code)throw Error("请输入完整的 8 位数字连接码或备用邀请链接。");
@@ -296,8 +316,9 @@ $("guest-ip-mode").addEventListener("change",()=>roomVisible("guest-ip-field",va
 for(const id of ["btn-new-room","idle-create"])bind(id,()=>openRoom("host"));
 for(const id of ["btn-enter-room","idle-join"])bind(id,()=>openRoom("join"));
 for(const topic of GUIDE_TOPICS)bind("guide-tab-"+topic,()=>showGuide(topic));
-for(const topic of ["same","room","lan"])for(const prefix of ["guide-mode-","guide-overview-"])bind(prefix+topic,()=>showGuide(topic));
+for(const topic of ["same","room","lan","ethernet"])for(const prefix of ["guide-mode-","guide-overview-"])bind(prefix+topic,()=>showGuide(topic));
 for(const id of ["settings-guide","guide-join"])bind(id,()=>showGuide("overview"));
+bind("ethernet-check-host",()=>checkEthernet("host").catch(()=>{}));bind("ethernet-check-guest",()=>checkEthernet("guest").catch(()=>{}));
 bind("guide-create-current",()=>showGuide(value("room-route-mode")));
 bind("guide-diag",()=>showGuide("troubleshoot"));
 bind("guide-create",()=>openRoom("host"));bind("guide-join-now",()=>openRoom("join"));

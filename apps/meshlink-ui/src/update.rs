@@ -20,7 +20,7 @@ fn version(s:&str)->Option<[u32;3]>{
     if v.len()!=3||v.iter().any(|n|n.is_empty()||!n.bytes().all(|b|b.is_ascii_digit())||(n.len()>1&&n.starts_with('0'))){return None;}
     Some([v[0].parse().ok()?,v[1].parse().ok()?,v[2].parse().ok()?])
 }
-fn newer(s:&str)->bool{version(s).zip(version(CURRENT.split('-').next().unwrap_or(CURRENT))).is_some_and(|(a,b)|a>b)}
+fn newer(s:&str)->bool{version(s).zip(version(CURRENT.split('-').next().unwrap_or(CURRENT))).is_some_and(|(a,b)|a>b||(a==b&&CURRENT.contains('-')))}
 fn ps()->Command{
     let mut cmd=Command::new("powershell.exe");
     #[cfg(windows)]{use std::os::windows::process::CommandExt;cmd.creation_flags(0x0800_0000);}

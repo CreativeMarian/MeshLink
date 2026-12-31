@@ -10,7 +10,8 @@ mod directory;
 mod paths;
 mod portmap;
 use crate::relay;
-mod wire;
+pub(crate) mod wire;
+pub(crate) mod tap_config;
 mod trace;
 use trace::{Trace,peer_ref};
 
@@ -106,13 +107,13 @@ impl RoomService {
         rx.recv_timeout(Duration::from_secs(5)).map_err(|_|"房间操作未确认".to_string())?
     }
     pub fn create(&self,identity:Arc<StaticIdentity>,overlay:Overlay,adapter:String,stun:Vec<SocketAddrV4>,public:bool,loopback:bool)->Result<RoomStatus,String>{
-        self.launch(None,None,None,None,None,None,None,None,identity,overlay,adapter,stun,public,loopback,true,None,true,false)
+        self.launch(None,None,None,None,None,None,None,None,identity,overlay,adapter,stun,public,loopback,true,None,true,false,false,None)
     }
     pub fn create_configured(&self,options:mesh_ipc::proto::RoomNetworkOptions,identity:Arc<StaticIdentity>,overlay:Overlay,adapter:String,stun:Vec<SocketAddrV4>,public:bool,loopback:bool)->Result<RoomStatus,String>{
         let config=options.vm_bridge;
         let network=wire::RoomNetwork::from_cidr(&options.cidr,options.host_ip,config.as_ref().map(|b|b.virtual_ip))?;
         if let Some(b)=&config{bridge::validate(&network,b)?;}
-        self.launch(None,None,Some(network),config,None,None,None,None,identity,overlay,adapter,stun,public,loopback,true,None,true,false)
+        self.launch(None,None,Some(network),config,None,None,None,None,identity,overlay,adapter,stun,public,loopback,true,None,true,false,false,None)
     }
     pub fn create_advanced(&self,options:mesh_ipc::proto::RoomCreateOptions,identity:Arc<StaticIdentity>,overlay:Overlay,adapter:String,stun:Vec<SocketAddrV4>,public:bool,loopback:bool)->Result<RoomStatus,String>{
         let code=options.short_code.trim().to_owned();
@@ -127,21 +128,26 @@ impl RoomService {
             (Some(network),config)
         }else{(None,None)};
         if vm_config.is_some()&&options.lan.is_some(){return Err("真实 LAN 路由与旧版虚拟 IP 映射不能同时启用".into());}
-        self.launch(None,None,network,vm_config,(!code.is_empty()).then_some(code),options.lan,options.same_lan,None,identity,overlay,adapter,stun,public,loopback,options.auto_port_mapping,relay,true,false)
+        self.launch(None,None,network,vm_config,(!code.is_empty()).then_some(code),options.lan,options.same_lan,None,identity,overlay,adapter,stun,public,loopback,options.auto_port_mapping,relay,true,false,false,None)
     }
     /// Experimental Ethernet room entry point. The caller must supply a dedicated
     /// Ethernet backend, with its local network configured independently.
-    /// No normal UI or IPC entry creates this mode.
+    /// Available through the explicitly experimental desktop entry.
     pub fn create_ethernet(&self,cidr:&str,host:Ipv4Addr,identity:Arc<StaticIdentity>,overlay:Overlay,
         adapter:String,stun:Vec<SocketAddrV4>,public:bool,loopback:bool)->Result<RoomStatus,String>{
         self.create_ethernet_smart(cidr,host,identity,overlay,adapter,stun,public,loopback,true,None)
     }
     pub fn create_ethernet_smart(&self,cidr:&str,host:Ipv4Addr,identity:Arc<StaticIdentity>,overlay:Overlay,
         adapter:String,stun:Vec<SocketAddrV4>,public:bool,loopback:bool,auto_port_mapping:bool,relay_address:Option<String>)->Result<RoomStatus,String>{
+        self.create_ethernet_pooled(cidr,host,identity,overlay,adapter,stun,public,loopback,auto_port_mapping,relay_address,None)
+    }
+    pub fn create_ethernet_pooled(&self,cidr:&str,host:Ipv4Addr,identity:Arc<StaticIdentity>,overlay:Overlay,
+        adapter:String,stun:Vec<SocketAddrV4>,public:bool,loopback:bool,auto_port_mapping:bool,relay_address:Option<String>,pool:Option<(Ipv4Addr,Ipv4Addr)>)->Result<RoomStatus,String>{
         if !overlay.lock().unwrap().is_ethernet(){return Err("二层房间需要专用 TAP 后端".into());}
         if relay_address.as_ref().is_some_and(|r|!crate::relay::valid_address(r)){return Err("中继地址非法".into());}
         let network=wire::RoomNetwork::from_cidr(cidr,host,None)?;
-        self.launch(None,None,Some(network),None,None,None,None,None,identity,overlay,adapter,stun,public,loopback,auto_port_mapping,relay_address,true,true)
+        let pool=pool.map(|(start,end)|ethernet_admission::Pool::new(network,start,end)).transpose()?;
+        self.launch(None,None,Some(network),None,None,None,None,None,identity,overlay,adapter,stun,public,loopback,auto_port_mapping,relay_address,true,true,false,pool)
     }
     pub fn join(&self,code:&str,identity:Arc<StaticIdentity>,overlay:Overlay,adapter:String,stun:Vec<SocketAddrV4>,public:bool,loopback:bool)->Result<RoomStatus,String>{
         self.join_configured(code,None,identity,overlay,adapter,stun,public,loopback)
@@ -150,15 +156,21 @@ impl RoomService {
         self.join_smart(code,preferred,true,true,identity,overlay,adapter,stun,public,loopback)
     }
     pub fn join_smart(&self,code:&str,preferred:Option<Ipv4Addr>,auto_port_mapping:bool,allow_relay:bool,identity:Arc<StaticIdentity>,overlay:Overlay,adapter:String,stun:Vec<SocketAddrV4>,public:bool,loopback:bool)->Result<RoomStatus,String>{
+        self.join_smart_inner(code,preferred,auto_port_mapping,allow_relay,identity,overlay,adapter,stun,public,loopback,false)
+    }
+    pub fn join_desktop(&self,code:&str,preferred:Option<Ipv4Addr>,auto_port_mapping:bool,allow_relay:bool,identity:Arc<StaticIdentity>,overlay:Overlay,adapter:String,stun:Vec<SocketAddrV4>,public:bool,loopback:bool)->Result<RoomStatus,String>{
+        self.join_smart_inner(code,preferred,auto_port_mapping,allow_relay,identity,overlay,adapter,stun,public,loopback,!loopback)
+    }
+    fn join_smart_inner(&self,code:&str,preferred:Option<Ipv4Addr>,auto_port_mapping:bool,allow_relay:bool,identity:Arc<StaticIdentity>,overlay:Overlay,adapter:String,stun:Vec<SocketAddrV4>,public:bool,loopback:bool,auto_ethernet:bool)->Result<RoomStatus,String>{
         let code=code.trim().strip_prefix("meshlink://room/").unwrap_or(code.trim());
         if directory::valid(code){
-            return self.launch(None,Some(code.into()),None,None,None,None,None,preferred,identity,overlay,adapter,stun,public,loopback,auto_port_mapping,None,allow_relay,false);
+            return self.launch(None,Some(code.into()),None,None,None,None,None,preferred,identity,overlay,adapter,stun,public,loopback,auto_port_mapping,None,allow_relay,false,auto_ethernet,None);
         }
         let invite=Invite::parse(code)?;
         validate_guest(&invite,&identity,preferred)?;
-        self.launch(Some(invite),None,None,None,None,None,None,preferred,identity,overlay,adapter,stun,public,loopback,auto_port_mapping,None,allow_relay,false)
+        self.launch(Some(invite),None,None,None,None,None,None,preferred,identity,overlay,adapter,stun,public,loopback,auto_port_mapping,None,allow_relay,false,auto_ethernet,None)
     }
-    fn launch(&self,invite:Option<Invite>,lookup_code:Option<String>,custom:Option<wire::RoomNetwork>,vm_config:Option<mesh_ipc::proto::VmBridgeOptions>,chosen_code:Option<String>,lan_config:Option<mesh_ipc::proto::LanRouteOptions>,same_config:Option<mesh_ipc::proto::SameLanOptions>,preferred:Option<Ipv4Addr>,identity:Arc<StaticIdentity>,overlay:Overlay,adapter:String,stun:Vec<SocketAddrV4>,public:bool,loopback:bool,auto_port_mapping:bool,relay_address:Option<String>,allow_relay:bool,ethernet_mode:bool)->Result<RoomStatus,String>{
+    fn launch(&self,invite:Option<Invite>,lookup_code:Option<String>,custom:Option<wire::RoomNetwork>,vm_config:Option<mesh_ipc::proto::VmBridgeOptions>,chosen_code:Option<String>,lan_config:Option<mesh_ipc::proto::LanRouteOptions>,same_config:Option<mesh_ipc::proto::SameLanOptions>,preferred:Option<Ipv4Addr>,identity:Arc<StaticIdentity>,overlay:Overlay,adapter:String,stun:Vec<SocketAddrV4>,public:bool,loopback:bool,auto_port_mapping:bool,relay_address:Option<String>,allow_relay:bool,ethernet_mode:bool,auto_ethernet:bool,ethernet_pool:Option<ethernet_admission::Pool>)->Result<RoomStatus,String>{
         let mut running=self.active.lock().unwrap();
         if running.as_ref().is_some_and(|r|r.thread.as_ref().is_none_or(|t|!t.is_finished())){return Err("已有活动房间，请先退出".into());}
         if let Some(old)=running.take(){if let Some(t)=old.thread{let _=t.join();}}
@@ -174,12 +186,6 @@ impl RoomService {
         #[cfg(test)] let faults=self.faults.clone();
         let thread=std::thread::Builder::new().name("meshlink-room".into()).spawn(move||{
             let result=std::panic::catch_unwind(std::panic::AssertUnwindSafe(||->Result<(),String>{
-                t.phase("检测本机网络 / 代理");
-                let (kind,tap_guid)={let o=overlay.lock().unwrap();(o.kind(),o.tap_guid().map(str::to_owned))};
-                let guard=if kind=="tap"{
-                    Some(network_guard::NetworkGuard::begin_tap_logged(&adapter,tap_guid.as_deref().ok_or("缺少专用 TAP GUID")?,&t,relay_address.is_some()||(role=="client"&&allow_relay))?)
-                }else if kind=="wintun"{Some(network_guard::NetworkGuard::begin_logged(&adapter,&t,relay_address.is_some()||(role=="client"&&allow_relay))?)}else{None};
-                let policy=guard.as_ref().map(|g|g.uplink_policy());
                 let mut invite=if let Some(code)=lookup_code{
                     v.lock().unwrap().state="RESOLVING".into();
                     t.phase("查找房间");t.info("DIRECTORY_START","通过公共信令与局域网查询 8 位码（不记录连接码）");
@@ -196,6 +202,27 @@ impl RoomService {
                         return Err(e);
                     }
                 }
+                let mut adapter=adapter;
+                if auto_ethernet&&invite.as_ref().is_some_and(|i|i.ethernet)&&!overlay.lock().unwrap().is_ethernet(){
+                    #[cfg(windows)] {
+                        t.phase("检测二层专用 TAP");
+                        let inventory=tap_config::inventory()?;
+                        let tap=inventory.guest()?;
+                        let network=invite.as_ref().unwrap().network();
+                        let local=mesh_vnic::local_ipv4_interfaces().map_err(|e|e.to_string())?;
+                        if tap_config::guest_overlap(network,local,tap.index){return Err("二层房间网段与客户端其他网卡重叠，请改用真实 LAN 单 IP 路由".into());}
+                        *overlay.lock().unwrap()=Box::new(crate::overlay::ManagedTapOverlay::new(tap.guid.clone(),false)?);
+                        adapter=tap_config::TAP_NAME.into();
+                        t.info("TAP_AUTO_SELECTED","房主为 Ethernet 房间，已自动选择专用 TAP；不更改物理网卡");
+                    }
+                    #[cfg(not(windows))] return Err("二层实验房间需要 Windows TAP 客户端".into());
+                }
+                t.phase("检测本机网络 / 代理");
+                let (kind,tap_guid)={let o=overlay.lock().unwrap();(o.kind(),o.tap_guid().map(str::to_owned))};
+                let guard=if kind=="tap"{
+                    Some(network_guard::NetworkGuard::begin_tap_logged(&adapter,tap_guid.as_deref().ok_or("缺少专用 TAP GUID")?,&t,relay_address.is_some()||(role=="client"&&allow_relay))?)
+                }else if kind=="wintun"{Some(network_guard::NetworkGuard::begin_logged(&adapter,&t,relay_address.is_some()||(role=="client"&&allow_relay))?)}else{None};
+                let policy=guard.as_ref().map(|g|g.uplink_policy());
                 if overlay.lock().unwrap().is_ethernet()!=invite.as_ref().map(|i|i.ethernet).unwrap_or(ethernet_mode){
                     return Err("房间连接类型与本机网卡不匹配：二层房间需要专用 Ethernet TAP".into());
                 }
@@ -231,7 +258,7 @@ impl RoomService {
                         }
                         result.ok_or("随机连接码冲突，请重新创建房间")?
                     };
-                    run_host(net,invite,vm_config,lan_plan,same_plan,code,loopback,identity,&overlay,&adapter,&s,&v,&pool,guard,&t,kick_rx)
+                    run_host(net,invite,vm_config,lan_plan,same_plan,code,loopback,identity,&overlay,&adapter,&s,&v,&pool,guard,&t,kick_rx,ethernet_pool)
                 }
             })).unwrap_or_else(|_|Err("房间工作线程异常退出，已停止组网".into()));
             s.store(true,Ordering::Release);
@@ -584,7 +611,7 @@ fn host_packet(net:&UdpPair,overlay:&Overlay,invite:&Invite,vm:Option<&bridge::B
         _=>{},
     }
 }
-fn run_host(mut net:UdpPair,invite:Invite,vm_config:Option<mesh_ipc::proto::VmBridgeOptions>,lan_plan:Option<bridge::LanPlan>,same_plan:Option<bridge::SameLanPlan>,short_code:String,mock:bool,identity:Arc<StaticIdentity>,overlay:&Overlay,adapter:&str,stop:&Arc<AtomicBool>,view:&Arc<Mutex<RoomStatus>>,pool:&SignalPool,guard:Option<network_guard::NetworkGuard>,trace:&Trace,kicks:Receiver<KickRequest>)->Result<(),String>{
+fn run_host(mut net:UdpPair,invite:Invite,vm_config:Option<mesh_ipc::proto::VmBridgeOptions>,lan_plan:Option<bridge::LanPlan>,same_plan:Option<bridge::SameLanPlan>,short_code:String,mock:bool,identity:Arc<StaticIdentity>,overlay:&Overlay,adapter:&str,stop:&Arc<AtomicBool>,view:&Arc<Mutex<RoomStatus>>,pool:&SignalPool,guard:Option<network_guard::NetworkGuard>,trace:&Trace,kicks:Receiver<KickRequest>,ethernet_pool:Option<ethernet_admission::Pool>)->Result<(),String>{
     let network=invite.network();let host_ip=network.host;
     let transit=same_plan.map(|p|p.transit).unwrap_or(network);
     trace.phase("创建房主虚拟网卡");
@@ -628,7 +655,7 @@ fn run_host(mut net:UdpPair,invite:Invite,vm_config:Option<mesh_ipc::proto::VmBr
     let mut ethernet=invite.ethernet.then(ethernet::HostEthernet::default);
     let mut admission=if invite.ethernet{
         let mac=overlay.lock().unwrap().ethernet_mac().ok_or("Ethernet 后端未提供真实网卡 MAC，无法执行重复 IP 探测")?;
-        Some(ethernet_admission::ArpAdmission::new(mac))
+        Some(ethernet_admission::ArpAdmission::new(mac).with_pool(ethernet_pool))
     }else{None};
     let mut peers=HashMap::<String,HostPeer>::new();let mut flow=FlowStats::default();let mut blocked=HashSet::new();
     let mut trace_tick=Instant::now();

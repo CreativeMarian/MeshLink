@@ -645,8 +645,8 @@ pub async fn ipc_request(
     cmd: String,
     payload: Option<serde_json::Value>,
 ) -> Result<IpcReply, String> {
-    if crate::update::installing() && matches!(cmd.as_str(),"CreateRoomAdvanced"|"JoinRoom"|"JoinRoomConfigured"|"JoinRoomSmart"){return Ok(IpcReply::err("UPDATE_BUSY","更新期间不能创建或加入房间"));}
-    if !matches!(cmd.as_str(),"GetRoomStatus"|"GetStatus"|"GetSignalServices"|"GetDiagnostics"|"CreateRoomAdvanced"|"JoinRoom"|"JoinRoomConfigured"|"JoinRoomSmart"|"LeaveRoom"|"KickRoomMember"){
+    if crate::update::installing() && matches!(cmd.as_str(),"CreateRoomAdvanced"|"CreateEthernetRoom"|"JoinRoom"|"JoinRoomConfigured"|"JoinRoomSmart"){return Ok(IpcReply::err("UPDATE_BUSY","更新期间不能创建或加入房间"));}
+    if !matches!(cmd.as_str(),"GetRoomStatus"|"GetStatus"|"GetSignalServices"|"GetDiagnostics"|"GetEthernetAdapters"|"CreateRoomAdvanced"|"CreateEthernetRoom"|"JoinRoom"|"JoinRoomConfigured"|"JoinRoomSmart"|"LeaveRoom"|"KickRoomMember"){
         return Ok(IpcReply::err("ROOM_ONLY","桌面版仅支持多人房间"));
     }
     let tx = state.job_tx.lock().unwrap().clone();

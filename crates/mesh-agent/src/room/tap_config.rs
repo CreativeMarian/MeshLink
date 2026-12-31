@@ -1,0 +1,189 @@
+//! Dedicated TAP setup for the experimental desktop Ethernet mode.
+//! Only the reserved adapter may be changed. Host bridge configuration remains
+//! explicit and pre-existing; never bridge an Internet uplink automatically.
+use serde::{Deserialize,Serialize};
+use std::net::Ipv4Addr;
+use super::wire::{RoomNetwork,same_net};
+
+pub(crate) const TAP_NAME:&str="MeshLink Ethernet";
+pub(crate) const BRIDGE_NAME:&str="MeshLink Bridge";
+
+#[derive(Debug,Clone,Serialize,Deserialize)]
+pub(crate) struct AdapterInfo{
+    pub name:String,pub guid:String,pub index:u32,pub description:String,
+    pub status:String,pub bridge_member:bool,pub dhcp:bool,pub router_discovery:bool,
+    pub default_route:bool,pub dns:Vec<String>,pub ipv4:Vec<Address>,
+}
+#[derive(Debug,Clone,Serialize,Deserialize)]
+pub(crate) struct Address{pub ip:Ipv4Addr,pub prefix:u8}
+#[derive(Debug,Clone,Serialize,Deserialize)]
+pub(crate) struct Inventory{pub tap:Option<AdapterInfo>,pub bridge:Option<AdapterInfo>}
+
+pub(crate) fn normalized_guid(raw:&str)->Result<String,String>{
+    let s=raw.strip_prefix('{').and_then(|v|v.strip_suffix('}')).unwrap_or(raw);
+    if s.len()!=36||!s.bytes().enumerate().all(|(i,b)|if matches!(i,8|13|18|23){b==b'-'}else{b.is_ascii_hexdigit()}){
+        return Err("TAP 网卡 GUID 无效".into());
+    }
+    Ok(s.to_ascii_lowercase())
+}
+impl Inventory{
+    pub(crate) fn tap(&self)->Result<&AdapterInfo,String>{
+        let a=self.tap.as_ref().ok_or("未找到专用 TAP 网卡 MeshLink Ethernet，请按二层网桥教程安装并准备网卡")?;
+        if a.name!=TAP_NAME||!a.description.to_ascii_lowercase().contains("tap-windows")||a.index==0{
+            return Err("专用网卡名称或驱动不匹配，拒绝使用普通网卡或其他 VPN".into());
+        }
+        normalized_guid(&a.guid)?;
+        if a.status.eq_ignore_ascii_case("Disabled")||a.status.eq_ignore_ascii_case("Not Present"){
+            return Err("MeshLink Ethernet 已禁用或不存在".into());
+        }
+        if a.default_route||a.dhcp||a.router_discovery||!a.dns.is_empty(){
+            return Err("专用 TAP 必须无默认/分流路由、无 DHCP、无 IPv6 路由器发现和 DNS；请按教程准备".into());
+        }
+        Ok(a)
+    }
+    pub(crate) fn guest(&self)->Result<&AdapterInfo,String>{
+        let a=self.tap()?;
+        if a.bridge_member||self.bridge.is_some(){
+            return Err("加入二层房间的专用 TAP 不得加入 Windows 网桥".into());
+        }
+        if a.ipv4.iter().any(|ip|!ip.ip.is_link_local()){
+            return Err("专用 TAP 已有 IPv4 地址；请先清理该网卡残留地址，MeshLink 不覆盖已有配置".into());
+        }
+        Ok(a)
+    }
+    pub(crate) fn host(&self,network:RoomNetwork)->Result<&AdapterInfo,String>{
+        let a=self.tap()?;
+        let b=self.bridge.as_ref().ok_or("缺少专用 Windows 网桥 MeshLink Bridge；请按教程连接专用 VM 网卡与 TAP")?;
+        let desc=b.description.to_ascii_lowercase();
+        if b.name!=BRIDGE_NAME||b.index==a.index||normalized_guid(&b.guid).is_err()
+            || !(desc.contains("bridge")||desc.contains("multiplexor"))||!a.bridge_member{
+            return Err("无法确认专用 Windows 网桥与 TAP 的桥接状态".into());
+        }
+        if b.default_route||b.dhcp||b.router_discovery||!b.dns.is_empty(){
+            return Err("专用网桥不能承载上网默认路由、DHCP、IPv6 路由器发现或 DNS".into());
+        }
+        if !b.ipv4.iter().any(|ip|ip.ip==network.host&&ip.prefix==network.prefix){
+            return Err(format!("请在专用网桥上预配置房主地址 {}/{}",network.host,network.prefix));
+        }
+        if a.ipv4.iter().any(|ip|!ip.ip.is_link_local()){return Err("房主 TAP 不能同时拥有独立静态 IPv4，地址应配置在网桥上".into());}
+        Ok(a)
+    }
+}
+pub(crate) fn guest_overlap(network:RoomNetwork,addresses:impl IntoIterator<Item=(Ipv4Addr,u8,u32)>,tap_index:u32)->bool{
+    addresses.into_iter().any(|(ip,prefix,index)|index!=tap_index&&!ip.is_loopback()&&!ip.is_link_local()&&!ip.is_unspecified()
+        &&same_net(ip,network.subnet,prefix.min(network.prefix)))
+}
+
+#[cfg(windows)]
+pub(crate) fn inventory()->Result<Inventory,String>{
+    // Exact names, no caller-controlled shell interpolation.
+    let raw=super::bridge::powershell(r#"
+function Read-Adapter([string]$name) {
+  $a=@(Get-NetAdapter -IncludeHidden | Where-Object { $_.Name -ceq $name })
+  if ($a.Count -eq 0) { return $null }
+  if ($a.Count -ne 1) { throw 'Duplicate adapter name' }
+  $a=$a[0]; $idx=$a.InterfaceIndex
+  $ipif=@(Get-NetIPInterface -InterfaceIndex $idx -PolicyStore ActiveStore -ErrorAction SilentlyContinue)
+  $bind=@(Get-NetAdapterBinding -Name $name -IncludeHidden -AllBindings -ErrorAction Stop)
+  $ips=@(Get-NetIPAddress -InterfaceIndex $idx -AddressFamily IPv4 -PolicyStore ActiveStore -ErrorAction SilentlyContinue | ForEach-Object { @{ip=[string]$_.IPAddress; prefix=[int]$_.PrefixLength} })
+  $routes=@(Get-NetRoute -InterfaceIndex $idx -PolicyStore ActiveStore -ErrorAction SilentlyContinue | Where-Object { $_.DestinationPrefix -in @('0.0.0.0/0','0.0.0.0/1','128.0.0.0/1','::/0','::/1','8000::/1') })
+  $dns=@(Get-DnsClientServerAddress -InterfaceIndex $idx -ErrorAction SilentlyContinue | ForEach-Object { $_.ServerAddresses } | Where-Object { $_ -and $_ -notlike 'fec0:0:0:ffff::*' })
+  [PSCustomObject]@{name=[string]$a.Name;guid=[string]$a.InterfaceGuid;index=[int]$idx;description=[string]$a.InterfaceDescription;status=[string]$a.Status;bridge_member=[bool](@($bind | Where-Object { $_.ComponentID -eq 'ms_bridge' -and $_.Enabled }).Count);dhcp=[bool](@($ipif | Where-Object { $_.AddressFamily -eq 'IPv4' -and $_.Dhcp -eq 'Enabled' }).Count);router_discovery=[bool](@($ipif | Where-Object { $_.AddressFamily -eq 'IPv6' -and $_.RouterDiscovery -ne 'Disabled' }).Count);default_route=[bool]$routes.Count;dns=[string[]]$dns;ipv4=$ips}
+}
+[PSCustomObject]@{tap=(Read-Adapter 'MeshLink Ethernet');bridge=(Read-Adapter 'MeshLink Bridge')} | ConvertTo-Json -Depth 6 -Compress
+"#)?;
+    serde_json::from_str(&raw).map_err(|e|format!("无法读取 TAP 网卡配置：{e}"))
+}
+#[cfg(not(windows))]
+pub(crate) fn inventory()->Result<Inventory,String>{Err("二层 TAP 实验模式目前仅支持 Windows".into())}
+
+// Only the IP that MeshLink added to this exact interface is removed.
+// DHCP is already disabled, so New-NetIPAddress cannot implicitly change it.
+// ActiveStore is nonpersistent; no default gateway, DNS or metric is written.
+#[cfg(windows)]
+pub(crate) struct AddressLease {guid:String,index:u32,ip:Ipv4Addr,prefix:u8,armed:bool}
+#[cfg(windows)]
+impl AddressLease{
+    fn identify(&self)->String{
+        format!("$a=Get-NetAdapter -IncludeHidden -InterfaceIndex {}; if($a.Name -cne 'MeshLink Ethernet' -or ([string]$a.InterfaceGuid).Trim([char[]]'{{}}') -ne '{}' -or $a.InterfaceDescription -notlike '*TAP-Windows*'){{throw 'Dedicated TAP identity changed'}}; ",self.index,self.guid)
+    }
+    pub(crate) fn acquire(adapter:&AdapterInfo,network:RoomNetwork,ip:Ipv4Addr)->Result<Self,String>{
+        let mut lease=Self{guid:normalized_guid(&adapter.guid)?,index:adapter.index,ip,prefix:network.prefix,armed:false};
+        // Check directly before mutation, including binding and third-party changes.
+        let current=inventory()?;
+        let now=current.guest()?;
+        if normalized_guid(&now.guid)?!=lease.guid||now.index!=lease.index{return Err("专用 TAP 标识发生变化".into());}
+        let local=mesh_vnic::local_ipv4_interfaces().map_err(|e|e.to_string())?;
+        if guest_overlap(network,local,lease.index){return Err("二层房间网段与客户端其他网卡重叠，请更换客户端网络或使用真实 LAN 单 IP 路由".into());}
+        if !network.usable(ip){return Err("分配的 TAP IPv4 非法".into());}
+        let script=format!("{} if((Get-NetIPInterface -InterfaceIndex {} -AddressFamily IPv4 -PolicyStore ActiveStore).Dhcp -ne 'Disabled'){{throw 'DHCP changed'}}; if(Get-NetIPAddress -InterfaceIndex {} -IPAddress '{}' -AddressFamily IPv4 -ErrorAction SilentlyContinue){{throw 'Address already present'}}; New-NetIPAddress -InterfaceIndex {} -IPAddress '{}' -PrefixLength {} -PolicyStore ActiveStore -AddressFamily IPv4 | Out-Null",
+            lease.identify(),lease.index,lease.index,ip,lease.index,ip,lease.prefix);
+        // Do not remove an address on a failed creation: another process may
+        // have won the race. A command timeout is reported for manual review.
+        super::bridge::powershell(&script).map_err(|e|format!("TAP IPv4 创建失败（若超时，请检查专用网卡残留地址）：{e}"))?;
+        lease.armed=true;
+        let dad=format!("{} for($n=0;$n -lt 25;$n++){{ $ip=Get-NetIPAddress -InterfaceIndex {} -IPAddress '{}' -AddressFamily IPv4 -PolicyStore ActiveStore; if($ip.AddressState -eq 'Preferred'){{return}}; if($ip.AddressState -in @('Duplicate','Invalid')){{throw 'IPv4 DAD conflict'}}; Start-Sleep -Milliseconds 200 }}; throw 'IPv4 DAD did not complete'",lease.identify(),lease.index,ip);
+        if let Err(e)=super::bridge::powershell(&dad){
+            let cleanup=lease.release();
+            return Err(format!("TAP IPv4 重复地址检测失败：{e}{}",cleanup.err().map(|e|format!("；清理失败：{e}")).unwrap_or_default()));
+        }
+        Ok(lease)
+    }
+    pub(crate) fn release(&mut self)->Result<(),String>{
+        if !self.armed{return Ok(());}
+        let script=format!("{} $ip=Get-NetIPAddress -InterfaceIndex {} -IPAddress '{}' -AddressFamily IPv4 -PolicyStore ActiveStore -ErrorAction SilentlyContinue | Where-Object {{ $_.PrefixLength -eq {} -and $_.PrefixOrigin -eq 'Manual' }}; if($ip){{$ip | Remove-NetIPAddress -Confirm:$false}}",self.identify(),self.index,self.ip,self.prefix);
+        super::bridge::powershell(&script)?;
+        self.armed=false;Ok(())
+    }
+}
+#[cfg(windows)]
+impl Drop for AddressLease{fn drop(&mut self){if let Err(e)=self.release(){tracing::warn!(error=%e,"TAP managed address cleanup failed");}}}
+
+#[cfg(test)]
+mod tests{
+    use super::*;
+    fn adapter(name:&str,index:u32,desc:&str)->AdapterInfo{
+        AdapterInfo{name:name.into(),guid:format!("01234567-89ab-cdef-0123-{index:012}"),index,description:desc.into(),status:"Disconnected".into(),bridge_member:false,dhcp:false,router_discovery:false,default_route:false,dns:vec![],ipv4:vec![]}
+    }
+    fn network()->RoomNetwork{RoomNetwork::from_cidr("192.168.10.0/24","192.168.10.147".parse().unwrap(),None).unwrap()}
+    #[test]fn dedicated_tap_guest_and_host_validation(){
+        let mut i=Inventory{tap:Some(adapter(TAP_NAME,3,"TAP-Windows Adapter V9")),bridge:None};
+        assert!(i.guest().is_ok());assert!(i.host(network()).is_err());
+        i.tap.as_mut().unwrap().dhcp=true;assert!(i.guest().is_err());i.tap.as_mut().unwrap().dhcp=false;
+        i.tap.as_mut().unwrap().router_discovery=true;assert!(i.guest().is_err());i.tap.as_mut().unwrap().router_discovery=false;
+        i.tap.as_mut().unwrap().default_route=true;assert!(i.guest().is_err());i.tap.as_mut().unwrap().default_route=false;
+        i.tap.as_mut().unwrap().ipv4.push(Address{ip:network().host,prefix:24});assert!(i.guest().is_err());i.tap.as_mut().unwrap().ipv4.clear();
+        i.tap.as_mut().unwrap().bridge_member=true;
+        let mut b=adapter(BRIDGE_NAME,4,"Microsoft MAC Bridge Miniport");b.ipv4.push(Address{ip:network().host,prefix:24});
+        i.bridge=Some(b);assert!(i.host(network()).is_ok());assert!(i.guest().is_err());
+        i.bridge.as_mut().unwrap().default_route=true;assert!(i.host(network()).is_err());
+        i.tap.as_mut().unwrap().description="Intel Wi-Fi".into();assert!(i.tap().is_err());
+    }
+    #[test]fn overlap_and_guid_are_strict(){
+        assert!(normalized_guid("'{abc}';exit").is_err());
+        let addr="192.168.10.5".parse().unwrap();
+        assert!(guest_overlap(network(),[(addr,24,7)],3));
+        assert!(!guest_overlap(network(),[(addr,24,3)],3));
+        assert!(!guest_overlap(network(),[("192.168.11.5".parse().unwrap(),24,7)],3));
+    }
+}
+
+#[cfg(all(test,windows))]
+#[test]
+#[ignore = "Requires isolated signed TAP-Windows6 test adapter; no other network is modified"]
+fn native_managed_guest_address_lifecycle(){
+    use crate::overlay::{ManagedTapOverlay,OverlayBackend,OverlayConfig};
+    let i=inventory().expect("enumerate adapters");
+    let a=i.guest().expect("dedicated isolated test TAP");
+    let ip="172.30.251.201".parse().unwrap();
+    let subnet="172.30.251.0".parse().unwrap();
+    let mut tap=ManagedTapOverlay::new(a.guid.clone(),false).unwrap();
+    tap.bring_up(OverlayConfig{adapter_name:TAP_NAME.into(),tunnel_type:"Ethernet".into(),local_ip:ip,subnet,prefix:24}).expect("open real TAP and acquire actual IPv4");
+    assert_eq!(tap.local_ip(),Some(ip));
+    assert_ne!(tap.ethernet_mac().unwrap(),[0;6]);
+    assert!(inventory().unwrap().tap().unwrap().ipv4.iter().any(|a|a.ip==ip&&a.prefix==24));
+    tap.teardown().expect("remove just the leased address and disconnect TAP");
+    assert!(tap.local_ip().is_none());
+    assert!(!inventory().unwrap().tap().unwrap().ipv4.iter().any(|a|a.ip==ip));
+    tap.teardown().expect("idempotent teardown");
+}

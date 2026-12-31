@@ -494,3 +494,66 @@ impl OverlayBackend for EthernetMock {
     fn teardown(&mut self)->Result<(),MeshError>{self.0.teardown()}
     fn kind(&self)->&'static str{"ethernet-mock"}
 }
+
+// Desktop Ethernet backend. The host opens an already configured dedicated
+// bridge port; a guest acquires only its assigned IPv4 in the ActiveStore.
+#[cfg(windows)]
+pub(crate) struct ManagedTapOverlay {
+    guid:String,
+    host:bool,
+    inner:Option<ManualTapOverlay>,
+    lease:Option<crate::room::tap_config::AddressLease>,
+}
+#[cfg(windows)]
+impl ManagedTapOverlay {
+    pub(crate) fn new(guid:String,host:bool)->Result<Self,String>{
+        Ok(Self{guid:crate::room::tap_config::normalized_guid(&guid)?,host,inner:None,lease:None})
+    }
+}
+#[cfg(windows)]
+impl OverlayBackend for ManagedTapOverlay {
+    fn is_ethernet(&self)->bool{true}
+    fn tap_guid(&self)->Option<&str>{Some(&self.guid)}
+    fn ethernet_mac(&self)->Option<mesh_l2::frame::Mac>{self.inner.as_ref().and_then(|i|i.ethernet_mac())}
+    fn bring_up(&mut self,cfg:OverlayConfig)->Result<(),MeshError>{
+        use crate::room::tap_config::{self,TAP_NAME};
+        if let Some(inner)=&self.inner{
+            return if inner.local_ip()==Some(cfg.local_ip){Ok(())}else{Err(overlay_err("TAP","会话地址不得改变"))};
+        }
+        let network=crate::room::wire::RoomNetwork{subnet:cfg.subnet,prefix:cfg.prefix,
+            // RoomService has already validated the authenticated assignment.
+            host:cfg.local_ip,
+            vm_alias:None};
+        network.validate().map_err(|e|overlay_err("TAP",e))?;
+        let i=tap_config::inventory().map_err(|e|overlay_err("TAP",e))?;
+        let a=if self.host{i.host(network)}else{i.guest()}.map_err(|e|overlay_err("TAP 预检",e))?;
+        if cfg.adapter_name!=TAP_NAME||tap_config::normalized_guid(&a.guid).ok().as_deref()!=Some(self.guid.as_str()){
+            return Err(overlay_err("TAP","专用网卡标识发生变化"));
+        }
+        let mut inner=ManualTapOverlay::new(self.guid.clone(),cfg.local_ip);
+        inner.bring_up(cfg.clone())?;
+        // Closing the device on lease failure also disconnects media explicitly.
+        if !self.host {
+            match tap_config::AddressLease::acquire(a,network,cfg.local_ip){
+                Ok(l)=>self.lease=Some(l),
+                Err(e)=>{let _=inner.teardown();return Err(overlay_err("TAP",e));}
+            }
+        }
+        self.inner=Some(inner);Ok(())
+    }
+    fn send_packet(&self,pkt:&[u8])->Result<(),MeshError>{self.inner.as_ref().ok_or_else(||overlay_err("TAP","未启动"))?.send_packet(pkt)}
+    fn recv_timeout(&self,t:Duration)->Result<Option<Vec<u8>>,MeshError>{self.inner.as_ref().ok_or_else(||overlay_err("TAP","未启动"))?.recv_timeout(t)}
+    fn add_peer_route(&mut self,_:Ipv4Addr)->Result<(),MeshError>{Err(overlay_err("TAP","二层房间不配置额外成员路由"))}
+    fn remove_peer_route(&mut self,_:Ipv4Addr)->Result<(),MeshError>{Ok(())}
+    fn routes_installed(&self)->Vec<Ipv4Addr>{vec![]}
+    fn local_ip(&self)->Option<Ipv4Addr>{self.inner.as_ref().and_then(|i|i.local_ip())}
+    fn teardown(&mut self)->Result<(),MeshError>{
+        let address=self.lease.take().map(|mut l|l.release()).transpose();
+        let device=self.inner.take().map(|mut i|i.teardown()).transpose();
+        address.map_err(|e|overlay_err("TAP IPv4 回收",e))?;
+        device?;Ok(())
+    }
+    fn kind(&self)->&'static str{"tap"}
+}
+#[cfg(windows)]
+impl Drop for ManagedTapOverlay{fn drop(&mut self){let _=self.teardown();}}
