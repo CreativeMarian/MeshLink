@@ -366,7 +366,8 @@ fn native_host_bridge_room_round_trip(){
     let mut vm=mesh_l2::tap::Tap::open(&vm_guid).expect("VM-facing native TAP");
     let pool=Arc::new(super::signal::SignalPool::new(PathBuf::new(),false));
     let host=super::RoomService::new(pool.clone());
-    let guest=super::RoomService::new(pool);
+    let guest=super::RoomService::new(pool.clone());
+    let duplicate=super::RoomService::new(pool);
     let gen=|id|Arc::new(StaticIdentity::generate(id).unwrap());
     let h:super::Overlay=Arc::new(Mutex::new(Box::new(ManagedTapOverlay::new(host_guid,true).unwrap())));
     let g=EthernetMock::default();
@@ -377,8 +378,8 @@ fn native_host_bridge_room_round_trip(){
     let code=loop{
         let s=host.status();
         assert_ne!(s.state,"FAILED","native bridge host failed: {:?}",s.error);
-        if let Some(code)=s.short_code{break code;}
-        assert!(Instant::now()<deadline,"native host did not create an eight-digit room: {:?}",s.error);
+        if s.state=="WAITING"&&s.code.is_some(){if let Some(code)=s.short_code{break code;}}
+        assert!(Instant::now()<deadline,"native host did not create a ready eight-digit room: {:?}",s.error);
         std::thread::sleep(Duration::from_millis(100));
     };
     assert_eq!(code.len(),8);
@@ -440,11 +441,34 @@ fn native_host_bridge_room_round_trip(){
             std::thread::sleep(Duration::from_millis(50));
         }
     }
-    guest.leave();host.leave();
+    // A real VM port answers a conflict probe with a unicast ARP claim.
+    // The address is within the pool but distinct from the admitted guest.
+    let occupied=if guest_ip==Ipv4Addr::new(172,30,251,209){Ipv4Addr::new(172,30,251,208)}else{Ipv4Addr::new(172,30,251,209)};
+    let duplicate_backend:super::Overlay=Arc::new(Mutex::new(Box::new(EthernetMock::default())));
+    duplicate.join_configured(&code,Some(occupied),gen("native-bridge-duplicate"),duplicate_backend,"Mock".into(),vec![],false,true).expect("join requesting a VM-occupied address");
+    let deadline=Instant::now()+Duration::from_secs(30);
+    let mut replies=0;
+    loop{
+        let s=duplicate.status();let h=host.status();
+        assert_ne!(h.state,"FAILED","host failed during native ARP admission: {:?}",h.error);
+        assert_ne!(s.state,"CONNECTED","native ARP conflict did not prevent duplicate address admission");
+        if s.state=="FAILED"{assert!(replies>0,"no actual ARP conflict probe reached VM port");assert!(s.error.as_deref().is_some_and(|e|e.contains("冲突")),"unexpected duplicate failure: {:?}",s.error);break;}
+        if let Some(raw)=vm.read_frame(Duration::from_millis(300)).expect("receive VM-side ARP probe"){
+            if let Some(probe)=mesh_l2::arp::Arp::parse(&raw).filter(|a|a.operation==1&&a.sender_ip.is_unspecified()&&a.target_ip==occupied){
+                let mut claim=mesh_l2::arp::probe(vm_mac,occupied).unwrap();
+                claim[..6].copy_from_slice(&probe.sender_mac);claim[20..22].copy_from_slice(&[0,2]);
+                claim[28..32].copy_from_slice(&occupied.octets());claim[32..38].copy_from_slice(&probe.sender_mac);claim[38..42].fill(0);claim.resize(60,0);
+                vm.write_frame(&claim,Duration::from_secs(1)).expect("inject unicast occupied-IP ARP claim through actual bridge");replies+=1;
+            }
+        }
+        assert!(Instant::now()<deadline,"physical ARP conflict not rejected; replies={replies}");
+    }
+    assert_eq!(host.status().members.len(),2);
+    duplicate.leave();guest.leave();host.leave();
     assert!(!host.status().active && !guest.status().active);
     assert_eq!(host.status().state,"CLOSED","{:?}",host.status().error);
     vm.disconnect().expect("disconnect isolated VM TAP");
-    println!("Actual UDP/Noise room, eight-digit join, ARP reply, original VM IP UDP, UDP discovery broadcast, ICMP and full-MTU Ethernet crossed the real Windows bridge");
+    println!("Actual UDP/Noise room, eight-digit join, ARP reply, original VM IP UDP, UDP discovery broadcast, ICMP, full-MTU Ethernet and unicast duplicate-IP ARP response crossed the real Windows bridge");
 }
 
 #[cfg(all(test,windows))]

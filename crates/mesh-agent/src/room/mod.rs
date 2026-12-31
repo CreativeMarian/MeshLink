@@ -654,8 +654,14 @@ fn run_host(mut net:UdpPair,invite:Invite,vm_config:Option<mesh_ipc::proto::VmBr
     trace.phase("等待成员加入");trace.info("HOST_WAITING",format!("房间已创建；{}",net.diagnostic()));trace.info("HOST_CANDIDATES",net.candidate_diagnostic());
     let mut ethernet=invite.ethernet.then(ethernet::HostEthernet::default);
     let mut admission=if invite.ethernet{
-        let mac=overlay.lock().unwrap().ethernet_mac().ok_or("Ethernet 后端未提供真实网卡 MAC，无法执行重复 IP 探测")?;
-        Some(ethernet_admission::ArpAdmission::new(mac).with_pool(ethernet_pool))
+        let tap_mac=overlay.lock().unwrap().ethernet_mac().ok_or("Ethernet 后端未提供真实网卡 MAC，无法执行重复 IP 探测")?;
+        // Windows may adopt the TAP device MAC as its bridge interface MAC.
+        // Use a distinct locally administered source so a VM's unicast ARP
+        // response is switched back to our TAP rather than consumed by Windows.
+        let mut probe_mac=wire::random::<6>()?;
+        probe_mac[0]=(probe_mac[0]|2)&0xfe;
+        if probe_mac==tap_mac{probe_mac[5]^=1;}
+        Some(ethernet_admission::ArpAdmission::new(probe_mac).with_pool(ethernet_pool))
     }else{None};
     let mut peers=HashMap::<String,HostPeer>::new();let mut flow=FlowStats::default();let mut blocked=HashSet::new();
     let mut trace_tick=Instant::now();
