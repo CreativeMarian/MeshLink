@@ -12,6 +12,8 @@ use std::time::Duration;
 type Handle = RawHandle;
 const FILE_FLAG_OVERLAPPED: u32 = 0x40000000;
 const IO_PENDING: i32 = 997;
+const IO_INCOMPLETE: i32 = 996;
+const OPERATION_ABORTED: i32 = 995;
 const WAIT_TIMEOUT: i32 = 258;
 const GET_MAC: u32 = (0x22 << 16) | (1 << 2);
 const SET_MEDIA_STATUS: u32 = (0x22 << 16) | (6 << 2);
@@ -119,9 +121,16 @@ impl Tap {
         if unsafe { GetOverlappedResult(handle,&mut ov,&mut transferred,1) }!=0 {
             return Ok(transferred as usize);
         }
-        if wait_error.raw_os_error()==Some(WAIT_TIMEOUT) {
+        let completion_error=io::Error::last_os_error();
+        // GetOverlappedResultEx with a zero timeout reports
+        // ERROR_IO_INCOMPLETE for an unsignalled operation. The room polls
+        // with Duration::ZERO, so an idle TAP is NOT a disconnected TAP.
+        // Only report a benign timeout when cancellation actually completed;
+        // a real driver/device fault must remain visible to the caller.
+        if matches!(wait_error.raw_os_error(),Some(WAIT_TIMEOUT|IO_INCOMPLETE))
+            && completion_error.raw_os_error()==Some(OPERATION_ABORTED) {
             Err(io::Error::new(io::ErrorKind::TimedOut,"TAP I/O timed out"))
-        }else{Err(wait_error)}
+        }else{Err(completion_error)}
     }
 }
 #[cfg(test)]
@@ -139,6 +148,12 @@ mod tests {
         let guid=std::env::var("MESHLINK_TAP_TEST_GUID").expect("select a dedicated test adapter");
         let mut tap=Tap::open(&guid).unwrap();
         assert_ne!(tap.mac(),[0;6]);
+        // Production room workers use zero-timeout polling. An idle driver
+        // returns ERROR_IO_INCOMPLETE (996) before cancellation completes.
+        // Exercise both the native immediate-completion and idle code paths.
+        let mut idle=false;
+        for _ in 0..128{idle|=tap.read_frame(Duration::ZERO).expect("zero-timeout TAP polling must not abort an idle room").is_none();}
+        assert!(idle,"isolated TAP did not exercise idle nonblocking read");
         tap.disconnect().unwrap();
     }
 }
