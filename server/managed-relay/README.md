@@ -13,6 +13,10 @@
 
 在 Cloudflare Dashboard 的 Workers & Pages 中创建应用，导入 `CreativeMarian/MeshLink`，授权时仅允许该仓库。设置 Worker 名称 `meshlink-relay`，生产分支为包含本目录的 `codex/m1-3b-path-manager-prep`，Root directory `server/managed-relay`，Build command 留空（或 `node protocol.test.mjs`），Deploy command `npx wrangler deploy`。关闭不需要的其他分支预览部署。部署完成后按上面的第 3、4 步操作。不要把 Cloudflare API Token 提交进入仓库，也不要在未确认套餐/额度时开通付费计划。
 
+### 排查 `root directory not found`
+
+如果构建详情仍显示 `main`，即使设置中的生产分支已经改为 `codex/m1-3b-path-manager-prep`，也应先确认这是新分支触发的构建，而不是旧 `main` 构建的重试。`main` 不包含 `server/managed-relay` 时，克隆阶段就会失败。保存生产分支设置后，通过该分支的新提交触发构建；在部署详情中检查分支标签和提交 SHA。新构建应使用包含 `server/managed-relay/wrangler.toml` 的提交。若新构建没有自动出现，检查 GitHub 集成和构建监视路径是否包含 `server/managed-relay/**`。不要为了修复构建而把实验客户端代码直接合并进 `main`。
+
 ## 验收
 
 - `node protocol.test.mjs` 验证地址、帧边界、源 ID 重写与隔离所需的协议字段。
