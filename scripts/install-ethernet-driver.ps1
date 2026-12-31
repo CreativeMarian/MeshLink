@@ -52,14 +52,26 @@ try{
     if($tapctl.Count -ne 1){throw 'Could not uniquely locate vendor tapctl in extracted MSI'}
     Assert-OpenVPNSignature $tapctl[0].FullName
     # Match the exact hardware ID rather than importing every VPN driver's INF.
-    $inf=@(Get-ChildItem -LiteralPath $extract -Recurse -File -Filter '*.inf' | Where-Object {
-        (Get-Content -LiteralPath $_.FullName -Raw) -match '(?i)root\\tap0901'
+    $allInf=@(Get-ChildItem -LiteralPath $extract -Recurse -File -Filter '*.inf')
+    # TAP-Windows INF versions use either tap0901 or ROOT\tap0901 as
+    # the exact hardware ID in the Models section.
+    $inf=@($allInf | Where-Object {
+        (Get-Content -LiteralPath $_.FullName -Raw) -match '(?im)^\s*[^;\r\n]+?=\s*[^,\r\n]+,\s*(?:root\\)?tap0901\s*(?:[,;\r\n]|$)'
     })
-    if($inf.Count -ne 1){throw 'Could not uniquely identify TAP-Windows6 INF'}
-    $catalog=@(Get-ChildItem -LiteralPath $inf[0].DirectoryName -File -Filter '*.cat')
-    if($catalog.Count -ne 1 -or (Get-AuthenticodeSignature -LiteralPath $catalog[0].FullName).Status -ne 'Valid'){
+    if($inf.Count -ne 1){
+        Write-Host "Extracted INF files: $($allInf.Name -join ', ')"
+        foreach($file in $allInf){
+            Select-String -LiteralPath $file.FullName -Pattern 'tap0901' | ForEach-Object {Write-Host "$($file.Name): $($_.Line.Trim())"}
+        }
+        throw 'Could not uniquely identify TAP-Windows6 INF'
+    }
+    $catalogName=@([regex]::Matches((Get-Content -LiteralPath $inf[0].FullName -Raw),'(?im)^\s*CatalogFile(?:\.NTamd64)?\s*=\s*([a-z0-9._-]+\.cat)\s*(?:;[^\r\n]*)?$') | ForEach-Object {$_.Groups[1].Value} | Select-Object -Unique)
+    if($catalogName.Count -ne 1){throw 'TAP driver INF does not declare a unique catalog'}
+    $catalog=Join-Path $inf[0].DirectoryName $catalogName[0]
+    if(-not(Test-Path -LiteralPath $catalog -PathType Leaf) -or (Get-AuthenticodeSignature -LiteralPath $catalog).Status -ne 'Valid'){
         throw 'TAP driver catalog signature validation failed'
     }
+    Write-Host "Verified signed TAP driver catalog: $($catalogName[0])"
     # No /install: stage package only. In particular do not update any existing
     # adapters. Windows signature policy still applies to the new PnP device.
     & "$env:SystemRoot\System32\pnputil.exe" /add-driver $inf[0].FullName
