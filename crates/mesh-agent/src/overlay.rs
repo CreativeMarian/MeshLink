@@ -34,6 +34,7 @@ pub struct OverlayConfig {
 pub trait OverlayBackend: Send {
     fn is_ethernet(&self)->bool{false}
     fn tap_guid(&self)->Option<&str>{None}
+    fn ethernet_mac(&self)->Option<mesh_l2::frame::Mac>{None}
     /// 创建/配置 Overlay 接口 + 本机 IP（幂等：已 up 时返回 Ok）。
     fn bring_up(&mut self, cfg: OverlayConfig) -> Result<(), MeshError>;
     /// Room-specific group traffic policy. Mock and custom backends can keep their existing behavior.
@@ -433,6 +434,7 @@ impl ManualTapOverlay {
 impl OverlayBackend for ManualTapOverlay {
     fn is_ethernet(&self)->bool{true}
     fn tap_guid(&self)->Option<&str>{Some(&self.guid)}
+    fn ethernet_mac(&self)->Option<mesh_l2::frame::Mac>{self.tap.lock().unwrap().as_ref().map(|t|t.mac())}
     fn bring_up(&mut self,cfg:OverlayConfig)->Result<(),MeshError>{
         if cfg.local_ip!=self.expected_ip{
             return Err(overlay_err("Ethernet TAP",format!("预配置 IP {} 与分配 IP {} 不一致；实验模式不自动改地址",self.expected_ip,cfg.local_ip)));
@@ -477,6 +479,7 @@ impl EthernetMock {
 #[cfg(test)]
 impl OverlayBackend for EthernetMock {
     fn is_ethernet(&self)->bool{true}
+    fn ethernet_mac(&self)->Option<mesh_l2::frame::Mac>{Some([2,0,0,0,0,99])}
     fn bring_up(&mut self,cfg:OverlayConfig)->Result<(),MeshError>{self.0.bring_up(cfg)}
     fn send_packet(&self,pkt:&[u8])->Result<(),MeshError>{
         let mut s=self.0.state.lock().unwrap();

@@ -2,6 +2,7 @@
 //! 信令辅助双方发现和打洞；虚拟网卡业务包只经各自 Noise UDP 通道，房主负责房间内转发。
 pub mod signal;
 pub mod ethernet;
+mod ethernet_admission;
 mod net;
 mod network_guard;
 mod bridge;
@@ -356,7 +357,7 @@ fn members(host_id:&str,host_ip:Ipv4Addr,peers:&HashMap<String,HostPeer>)->Vec<M
     out.extend(peers.iter().filter(|(_,p)|p.connected).map(|(id,p)|Member{id:id.clone(),ip:p.ip,path:if p.seen.elapsed()>=RECONNECT_AFTER{"重连中".into()}else{p.paths.active().map(path).unwrap_or_else(||"探测中".into())},rtt_ms:p.paths.rtt(),probe_loss_pct:p.paths.probe_quality().0,probe_samples:p.paths.probe_quality().1}));
     out.sort_by_key(|m|m.ip);out
 }
-fn host_signal(net:&UdpPair,bus:&SignalBus,invite:&Invite,peers:&mut HashMap<String,HostPeer>,same:Option<&bridge::SameLanRuntime>,blocked:&HashSet<String>,message:Signal,from:Option<SocketAddr>,trace:&Trace){
+fn host_signal(net:&UdpPair,bus:&SignalBus,invite:&Invite,peers:&mut HashMap<String,HostPeer>,same:Option<&bridge::SameLanRuntime>,admission:Option<&mut ethernet_admission::ArpAdmission>,blocked:&HashSet<String>,message:Signal,from:Option<SocketAddr>,trace:&Trace){
     let Signal::Join{guest,request,key,candidates,preferred_ip}=message else{return;};
     if guest==invite.host_id||!wire::valid_id(&guest)||!wire::valid_id(&request)||candidates.len()>wire::MAX_CANDIDATES{return;}
     let peer=peer_ref(&guest);
@@ -369,7 +370,17 @@ fn host_signal(net:&UdpPair,bus:&SignalBus,invite:&Invite,peers:&mut HashMap<Str
         }
         let used=|ip|peers.values().any(|p|p.ip==ip);
         trace.info("HOST_IP_CHECK",format!("成员 {peer} 开始 IP 分配/重复检测；同网段桥接={}",same.is_some()));
-        let selected=if let Some(same)=same{same.choose(preferred_ip,used)}else{
+        let selected=if let Some(admission)=admission{
+            use ethernet_admission::Admission;
+            match admission.request(&guest,&request,key,preferred_ip,Instant::now(),|reserved|
+                invite.choose_ip(preferred_ip,|ip|used(ip)||reserved(ip))) {
+                Admission::Available(ip)=>Ok(ip),
+                Admission::Waiting=>return,
+                Admission::Duplicate=>Err("指定 IP 与真实 LAN 设备或其他成员冲突".into()),
+                Admission::Exhausted=>Err("Ethernet 地址池或等待队列已满".into()),
+                Admission::InvalidRequest=>Err("此设备已有地址冲突探测请求".into()),
+            }
+        }else if let Some(same)=same{same.choose(preferred_ip,used)}else{
             invite.choose_ip(preferred_ip,used).ok_or_else(||"指定虚拟 IP 不可用或已被其他成员占用（或地址池已满）".into())
         };
         let ip=match selected{
@@ -615,6 +626,10 @@ fn run_host(mut net:UdpPair,invite:Invite,vm_config:Option<mesh_ipc::proto::VmBr
     }
     trace.phase("等待成员加入");trace.info("HOST_WAITING",format!("房间已创建；{}",net.diagnostic()));trace.info("HOST_CANDIDATES",net.candidate_diagnostic());
     let mut ethernet=invite.ethernet.then(ethernet::HostEthernet::default);
+    let mut admission=if invite.ethernet{
+        let mac=overlay.lock().unwrap().ethernet_mac().ok_or("Ethernet 后端未提供真实网卡 MAC，无法执行重复 IP 探测")?;
+        Some(ethernet_admission::ArpAdmission::new(mac))
+    }else{None};
     let mut peers=HashMap::<String,HostPeer>::new();let mut flow=FlowStats::default();let mut blocked=HashSet::new();
     let mut trace_tick=Instant::now();
     let mut tick=Instant::now();let mut stun=Instant::now();let mut status=Instant::now();let mut broker_tick=Instant::now();
@@ -637,16 +652,24 @@ fn run_host(mut net:UdpPair,invite:Invite,vm_config:Option<mesh_ipc::proto::VmBr
         directory.poll(&current,pool);
         for _ in 0..64{
             let Ok(bl)=bus.rx.try_recv()else{break;};
-            if let Some(s)=invite.open(&bl){host_signal(&net,&bus,&invite,&mut peers,same.as_ref(),&blocked,s,None,trace);}
+            if let Some(s)=invite.open(&bl){host_signal(&net,&bus,&invite,&mut peers,same.as_ref(),admission.as_mut(),&blocked,s,None,trace);}
         }
         for (from,bytes) in net.receive(64){
             if net.handle_stun(from,&bytes){continue;}
             net.record_peer_receive(from,bytes.len());
-            if let Some(s)=invite.open(&bytes){host_signal(&net,&bus,&invite,&mut peers,same.as_ref(),&blocked,s,Some(from),trace);}
+            if let Some(s)=invite.open(&bytes){host_signal(&net,&bus,&invite,&mut peers,same.as_ref(),admission.as_mut(),&blocked,s,Some(from),trace);}
             else {host_packet(&net,overlay,&invite,vm.as_ref(),same.as_mut(),gateway.as_mut(),ethernet.as_mut(),&identity,&mut peers,from,&bytes,&mut flow,trace);}
             if let Some(e)=same.as_mut().and_then(|r|r.take_fault()){return Err(e);}
         }
+        // Perform actual Ethernet conflict probes through host TAP; never
+        // approve silent candidates if a TAP injection failed.
+        if let Some(a)=admission.as_mut(){
+            for probe in a.due(Instant::now()){
+                overlay.lock().unwrap().send_packet(&probe).map_err(|e|format!("Ethernet ARP 探测注入失败：{e}"))?;
+            }
+        }
         for _ in 0..64{let Some(data)=outgoing(overlay)?else{break;};
+            if let Some(a)=admission.as_mut(){a.observe(&data,Instant::now());}
             if let Some(plane)=ethernet.as_mut(){
                 flow.from_vnic+=1;
                 let out=plane.from_tap(&data,Instant::now());
@@ -1023,8 +1046,8 @@ mod tests {
         use crate::overlay::EthernetMock;
         let pool=Arc::new(SignalPool::new(PathBuf::new(),false));
         let host=RoomService::new(pool.clone());let a=RoomService::new(pool.clone());
-        let b=RoomService::new(pool.clone());let incompatible=RoomService::new(pool);
-        let (mh,ma,mb)=(EthernetMock::default(),EthernetMock::default(),EthernetMock::default());
+        let b=RoomService::new(pool.clone());let incompatible=RoomService::new(pool.clone());let duplicate=RoomService::new(pool);
+        let (mh,ma,mb,md)=(EthernetMock::default(),EthernetMock::default(),EthernetMock::default(),EthernetMock::default());
         let backend=|m:&EthernetMock|->Overlay{Arc::new(Mutex::new(Box::new(m.clone())))};
         host.create_ethernet("10.77.0.0/24","10.77.0.1".parse().unwrap(),identity("ethernet-host"),backend(&mh),"Mock".into(),vec![],false,true).unwrap();
         until(||host.status().short_code.is_some());
@@ -1040,6 +1063,15 @@ mod tests {
         assert!(incompatible.status().error.unwrap().contains("网卡不匹配"));
         until(||a.status().state=="CONNECTED"&&b.status().state=="CONNECTED"&&host.status().members.len()==3);
         assert!(a.status().ethernet && b.status().ethernet);
+        // A simulated physical LAN device claims the preferred IP in response
+        // to an actual host ARP probe. This must not become a connected member.
+        let occupied:Ipv4Addr="10.77.0.155".parse().unwrap();
+        duplicate.join_configured(&code,Some(occupied),identity("ethernet-duplicate"),backend(&md),"Mock".into(),vec![],false,true).unwrap();
+        until(||mh.incoming().iter().any(|f|mesh_l2::arp::Arp::parse(f).is_some_and(|arp|arp.target_ip==occupied)));
+        mh.outgoing(mesh_l2::arp::probe([2,0,0,0,0,90],occupied).unwrap());
+        until(||duplicate.status().state=="FAILED");
+        assert!(duplicate.status().error.unwrap().contains("冲突"));
+        assert_eq!(host.status().members.len(),3);
         let mac_a=[2,0,0,0,0,1];let vm=[2,0,0,0,0,9];
         let mut arp=vec![255;6];arp.extend(mac_a);arp.extend([8,6]);arp.extend([0;28]);
         ma.outgoing(arp.clone());
@@ -1052,7 +1084,7 @@ mod tests {
         assert!(!mb.incoming().contains(&reply));
         host.kick(&host.status().room_id,"ethernet-a").unwrap();
         until(||host.status().members.len()==2);
-        b.leave();host.leave();a.leave();incompatible.leave();
+        b.leave();host.leave();a.leave();incompatible.leave();duplicate.leave();
     }
     #[test]
     fn join_and_rejoin_deadlines_require_actual_readiness(){
