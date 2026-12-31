@@ -105,12 +105,34 @@ try {
     # not a guessed NDIS binding component ID. No uplink may be a member.
     $expected=@(([Guid]$tap.InterfaceGuid).ToString('D'),([Guid]$vm.InterfaceGuid).ToString('D'))
     $members=@()
-    for($i=0;$i -lt 20;$i++){
-        $members=@(Get-MeshLinkBridgePorts | Where-Object member)
-        if($members.Count -eq 2 -and @($members | Where-Object {$_.guid -notin $expected}).Count -eq 0){break}
+    $retryCount=0
+    for($i=0;$i -lt 30;$i++){
+        $allPorts=@(Get-MeshLinkBridgePorts)
+        $members=@($allPorts | Where-Object member)
+        if(@($members | Where-Object {$_.guid -notin $expected}).Count){throw 'Unexpected adapter joined the Windows bridge'}
+        if($members.Count -eq 2){break}
+        # Windows can create the bridge and add the first port, then fail
+        # the second add while NDIS restarts/binds the bridge. Retry only
+        # the exact missing dedicated port after the new bridge settles.
+        if($i -in @(6,14,22) -and $members.Count -eq 1 -and $retryCount -lt 3){
+            $guids=@(Read-BridgeGuids)
+            if($guids.Count -ne 1 -or $guids[0] -ne $created){throw 'Bridge identity changed before retry'}
+            $missing=@($allPorts | Where-Object {$_.guid -in $expected -and -not $_.member -and $_.eligible})
+            if($missing.Count -eq 1){
+                $nic=if($missing[0].guid -eq ([Guid]$tap.InterfaceGuid).ToString('D')){Exact-Nic $tapName}else{Exact-Nic $vmName}
+                if(([Guid]$nic.InterfaceGuid).ToString('D') -ne $missing[0].guid){throw 'Missing adapter identity changed'}
+                $null=Assert-Isolated $nic ($nic.Name -ceq $vmName)
+                & netsh.exe bridge add ([Guid]$missing[0].guid).ToString('B') to $created
+                $retryCount++
+                if($LASTEXITCODE -ne 0){Write-Warning 'Windows rejected the dedicated port retry; checking membership again.'}
+            }
+        }
         Start-Sleep -Milliseconds 500
     }
-    if($members.Count -ne 2 -or @($members | Where-Object {$_.guid -notin $expected}).Count){throw 'Unexpected Windows bridge membership'}
+    if($members.Count -ne 2 -or @($members | Where-Object {$_.guid -notin $expected}).Count){
+        & netsh.exe bridge show adapter | Out-Host
+        throw 'Unexpected Windows bridge membership'
+    }
     $new=$new[0];Rename-NetAdapter -InputObject $new -NewName $bridgeName
     $bridge=Exact-Nic $bridgeName
     if($bridge.InterfaceGuid -ne $new.InterfaceGuid){throw 'Bridge adapter identity changed.'}
@@ -170,6 +192,16 @@ try {
         }catch{}
     }
     if($created){
+        # A concurrent administrator could have added an unrelated port;
+        # never destroy such a bridge as part of automatic rollback.
+        $rollbackSafe=$false
+        try{
+            $fresh=@(Read-BridgeGuids)
+            $bound=@(Get-MeshLinkBridgePorts | Where-Object member)
+            $expected=@(([Guid]$tap.InterfaceGuid).ToString('D'),([Guid]$vm.InterfaceGuid).ToString('D'))
+            $rollbackSafe=($fresh.Count -eq 1 -and $fresh[0] -eq $created -and @($bound | Where-Object {$_.guid -notin $expected}).Count -eq 0)
+        }catch{}
+        if(-not $rollbackSafe){Write-Warning 'Automatic rollback refused because the bridge or membership changed; inspect it manually.';throw}
         & netsh.exe bridge destroy $created
         if($LASTEXITCODE -eq 0){
             # Only restore the original address to the same VM port if lost.
