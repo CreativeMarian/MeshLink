@@ -34,7 +34,8 @@ function Assert-Isolated($a,[bool]$allowHostIP){
     $idx=$a.InterfaceIndex
     if($a.Status -in @('Disabled','Not Present')){throw "Disabled adapter: $($a.Name)"}
     $ipif=@(Get-NetIPInterface -InterfaceIndex $idx -PolicyStore ActiveStore -ErrorAction SilentlyContinue)
-    if($ipif | Where-Object { ($_.AddressFamily -eq 'IPv4' -and $_.Dhcp -eq 'Enabled') -or ($_.AddressFamily -eq 'IPv6' -and $_.RouterDiscovery -ne 'Disabled') }){throw "DHCP or IPv6 RouterDiscovery enabled on $($a.Name)"}
+    $unexpected=@($ipif | Where-Object { ($_.AddressFamily -eq 'IPv4' -and $_.Dhcp -eq 'Enabled') -or ($_.AddressFamily -eq 'IPv6' -and $_.RouterDiscovery -ne 'Disabled') })
+    if($unexpected.Count){$detail=($unexpected | Select-Object AddressFamily,Dhcp,RouterDiscovery | ConvertTo-Json -Compress);throw "DHCP or IPv6 RouterDiscovery enabled on $($a.Name): $detail"}
     if(Get-NetRoute -InterfaceIndex $idx -PolicyStore ActiveStore -ErrorAction SilentlyContinue | Where-Object DestinationPrefix -in @('0.0.0.0/0','0.0.0.0/1','128.0.0.0/1','::/0','::/1','8000::/1')){throw "Default/split route on $($a.Name); refusing to bridge"}
     if(Get-DnsClientServerAddress -InterfaceIndex $idx -ErrorAction SilentlyContinue | ForEach-Object {$_.ServerAddresses} | Where-Object {$_ -and $_ -notlike 'fec0:0:0:ffff::*'}){throw "DNS configured on $($a.Name); refusing to bridge"}
     if(Get-NetAdapterBinding -Name $a.Name -IncludeHidden -AllBindings | Where-Object { $_.ComponentID -eq 'ms_bridge' -and $_.Enabled }){throw "Already bridged: $($a.Name)"}
