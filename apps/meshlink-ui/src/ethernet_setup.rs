@@ -12,6 +12,7 @@ impl Drop for Guard { fn drop(&mut self) { BUSY.store(false, Ordering::Release);
 const TAP: &str = include_str!("../../../scripts/prepare-ethernet-tap.ps1");
 const DRIVER: &str = include_str!("../../../scripts/install-ethernet-driver.ps1");
 const BRIDGE_STATE: &str = include_str!("../../../scripts/ethernet-bridge-state.ps1");
+const REMOVE_BRIDGE: &str = include_str!("../../../scripts/remove-ethernet-bridge.ps1");
 const BRIDGE: &str = include_str!("../../../scripts/prepare-ethernet-bridge.ps1");
 
 fn guid(value: &str) -> Result<String, String> {
@@ -139,6 +140,14 @@ pub async fn prepare_ethernet_bridge(app:tauri::AppHandle,vm_guid:String,cidr:St
     let id=guid(&vm_guid)?;
     let (ip,prefix)=bridge_params(&cidr,&host_ip)?;
     let source=format!("& {{\n{BRIDGE}\n}} -VmAdapterGuid '{id}' -HostIPv4 '{ip}' -PrefixLength {prefix} -BridgeStateScript {{\n{BRIDGE_STATE}\n}} -Confirm:$false");
+    execute(app,source).await
+}
+
+#[tauri::command]
+pub async fn remove_ethernet_bridge(app:tauri::AppHandle,vm_guid:String,bridge_guid:String)->Result<String,String>{
+    let vm=guid(&vm_guid)?;
+    let bridge=guid(&bridge_guid)?;
+    let source=format!("& {{\n{REMOVE_BRIDGE}\n}} -VmAdapterGuid '{vm}' -BridgeAdapterGuid '{bridge}' -BridgeStateScript {{\n{BRIDGE_STATE}\n}} -Confirm:$false");
     execute(app,source).await
 }
 

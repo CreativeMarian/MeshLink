@@ -41,6 +41,7 @@ fn main() {
             update::install_update,
             ethernet_setup::prepare_ethernet_driver,
             ethernet_setup::prepare_ethernet_bridge,
+            ethernet_setup::remove_ethernet_bridge,
             diagnostics::probe_game_tcp,
             diagnostics::probe_game_route,
             ipc::read_log_files,

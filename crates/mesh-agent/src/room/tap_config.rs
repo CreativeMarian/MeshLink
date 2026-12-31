@@ -353,3 +353,38 @@ fn native_host_bridge_room_round_trip(){
     vm.disconnect().expect("disconnect isolated VM TAP");
     println!("Actual UDP/Noise room, eight-digit join, ARP, raw IPv4 and full-MTU Ethernet crossed the real Windows bridge");
 }
+
+#[cfg(all(test,windows))]
+#[test]
+#[ignore = "Requires the isolated bridge created by native_host_bridge_ethernet_round_trip"]
+fn native_remove_dedicated_bridge(){
+    let vm_guid=normalized_guid(&std::env::var("MESHLINK_VM_TAP_TEST_GUID").expect("VM TAP GUID")).unwrap();
+    let host_guid=normalized_guid(&std::env::var("MESHLINK_TAP_TEST_GUID").expect("room TAP GUID")).unwrap();
+    let mut vm=mesh_l2::tap::Tap::open(&vm_guid).expect("VM-side TAP");
+    let mut host=mesh_l2::tap::Tap::open(&host_guid).expect("room-side TAP");
+    let i=inventory().expect("enumerate real bridge");
+    let bridge=i.bridge.expect("dedicated bridge before explicit removal");
+    let path=std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/remove-ethernet-bridge.ps1");
+    let script=r#"
+$ErrorActionPreference='Stop'
+function Uplinks { @(Get-NetRoute -PolicyStore ActiveStore | Where-Object DestinationPrefix -in @('0.0.0.0/0','::/0') | ForEach-Object {"$($_.InterfaceIndex):$($_.DestinationPrefix):$($_.NextHop)"} | Sort-Object -Unique) }
+$before=@(Uplinks)
+& $env:MESHLINK_REMOVE_SCRIPT -VmAdapterGuid ([Guid]$env:MESHLINK_VM_TAP_TEST_GUID) -BridgeAdapterGuid ([Guid]$env:MESHLINK_BRIDGE_TEST_GUID) -Confirm:$false
+$after=@(Uplinks)
+if(($before -join '|') -ne ($after -join '|')){throw 'Removal changed unrelated default routes'}
+"#;
+    let output=std::process::Command::new("powershell.exe")
+        .args(["-NoProfile","-NonInteractive","-ExecutionPolicy","Bypass","-Command",script])
+        .env("MESHLINK_REMOVE_SCRIPT",path).env("MESHLINK_BRIDGE_TEST_GUID",&bridge.guid)
+        .output().expect("native removal script");
+    eprintln!("bridge removal:\n{}\n{}",String::from_utf8_lossy(&output.stdout),String::from_utf8_lossy(&output.stderr));
+    assert!(output.status.success(),"native dedicated bridge removal failed");
+    let i=inventory().expect("inventory after removal");
+    assert!(i.bridge.is_none() && i.bridge_count==0 && i.bridge_state_ok);
+    assert!(i.guest().is_ok());
+    let vm_adapter=i.vm_lan.expect("VM-side adapter preserved");
+    assert!(!vm_adapter.bridge_member && !vm_adapter.default_route);
+    assert!(vm_adapter.ipv4.iter().any(|a|a.ip==Ipv4Addr::new(172,30,251,147)&&a.prefix==24));
+    vm.disconnect().expect("close VM TAP");
+    host.disconnect().expect("close host TAP");
+}

@@ -246,15 +246,21 @@ async function checkEthernet(role){
   }catch(e){roomEl(result,"检测未通过："+formatError(e));throw e;}
 }
 // Setup is separate from room creation and never triggered by an invite.
-async function prepareEthernet(role,bridge=false){
+async function prepareEthernet(role,bridge=false,remove=false){
   const result=role==="host"?"ethernet-setup-host":"ethernet-setup-guest";
   if(S.busy||S.roomStatus?.active){roomEl(result,"请先退出活动房间或等待当前任务完成。");return;}
   S.busy=true;S.sequence++;
-  const buttons=["ethernet-prepare-host","ethernet-prepare-guest","ethernet-create-bridge","room-create","room-join"];
+  const buttons=["ethernet-prepare-host","ethernet-prepare-guest","ethernet-create-bridge","ethernet-remove-bridge","room-create","room-join"];
   for(const id of buttons)if($(id))$(id).disabled=true;
   try{
     let msg,opts;
-    if(bridge){
+    if(remove){
+      const i=await send("GetEthernetAdapters"),vm=i?.vm_lan,b=i?.bridge,t=i?.tap;
+      if(!vm?.guid||!b?.guid||!t?.guid||i.bridge_state_ok!==true||i.bridge_count!==1||!vm.bridge_member||!t.bridge_member||i.bridge_members?.length!==2)throw Error("无法确认唯一的两端专用网桥，不会拆除任何网桥。");
+      if(!window.confirm("拆除 MeshLink Bridge，并将房主网桥 IPv4 迁回 MeshLink VM LAN。房间必须已退出；不会拆除其他网桥。继续？")){roomEl(result,"已取消。");return;}
+      roomEl(result,"正在拆除专用网桥，请确认管理员权限…");
+      msg=await invoke("remove_ethernet_bridge",{vmGuid:vm.guid,bridgeGuid:b.guid});
+    }else if(bridge){
       const cidr=value("ethernet-cidr"),hostIp=value("ethernet-host");
       if(!cidr||!ipv4(hostIp))throw Error("请先填写正确的实际网段及房主网桥 IPv4。");
       const i=await send("GetEthernetAdapters"),vm=i?.vm_lan;
@@ -272,9 +278,11 @@ async function prepareEthernet(role,bridge=false){
       msg=await invoke("prepare_ethernet_driver");
     }
     const i=await send("GetEthernetAdapters");
+    if(remove&&(i?.bridge||i?.bridge_count!==0||i?.tap?.bridge_member||i?.vm_lan?.bridge_member))throw Error("拆除命令已结束，但无法验证网桥已完整拆除。"+msg);
     if(!i?.tap?.guid||(bridge&&!i?.bridge?.guid))throw Error("准备命令已结束，但未检测到预期网卡。"+msg);
     roomEl(result,msg||"准备完成。");
-    if(bridge||role==="guest"){try{await checkEthernet(role);}catch{}}
+    if(remove)roomEl("ethernet-host-result","专用网桥已拆除；重新创建二层房间前请再次准备网桥。");
+    else if(bridge||role==="guest"){try{await checkEthernet(role);}catch{}}
     else roomEl("ethernet-host-result","专用 TAP 已出现，请配置或检测专用网桥。");
   }catch(e){roomEl(result,"准备未完成："+formatError(e));}
   finally{S.busy=false;for(const id of buttons)if($(id))$(id).disabled=false;void refreshRoom();}
@@ -353,7 +361,7 @@ for(const id of ["btn-enter-room","idle-join"])bind(id,()=>openRoom("join"));
 for(const topic of GUIDE_TOPICS)bind("guide-tab-"+topic,()=>showGuide(topic));
 for(const topic of ["same","room","lan","ethernet"])for(const prefix of ["guide-mode-","guide-overview-"])bind(prefix+topic,()=>showGuide(topic));
 for(const id of ["settings-guide","guide-join"])bind(id,()=>showGuide("overview"));
-bind("ethernet-prepare-host",()=>prepareEthernet("host"));bind("ethernet-prepare-guest",()=>prepareEthernet("guest"));bind("ethernet-create-bridge",()=>prepareEthernet("host",true));
+bind("ethernet-prepare-host",()=>prepareEthernet("host"));bind("ethernet-prepare-guest",()=>prepareEthernet("guest"));bind("ethernet-create-bridge",()=>prepareEthernet("host",true));bind("ethernet-remove-bridge",()=>prepareEthernet("host",false,true));
 bind("ethernet-check-host",()=>checkEthernet("host").catch(()=>{}));bind("ethernet-check-guest",()=>checkEthernet("guest").catch(()=>{}));
 bind("guide-create-current",()=>showGuide(value("room-route-mode")));
 bind("guide-diag",()=>showGuide("troubleshoot"));

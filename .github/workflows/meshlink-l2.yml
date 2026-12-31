@@ -99,6 +99,11 @@ jobs:
         run: |
           cargo +stable test --locked -p mesh-agent --lib room::tap_config::native_host_bridge_room_round_trip -- --ignored --nocapture
           if($LASTEXITCODE -ne 0){exit $LASTEXITCODE}
+      - name: Verify explicit dedicated bridge removal and IP restoration
+        shell: pwsh
+        run: |
+          cargo +stable test --locked -p mesh-agent --lib room::tap_config::native_remove_dedicated_bridge -- --ignored --nocapture
+          if($LASTEXITCODE -ne 0){exit $LASTEXITCODE}
       - name: Remove dedicated test bridge and adapters
         if: always()
         shell: pwsh

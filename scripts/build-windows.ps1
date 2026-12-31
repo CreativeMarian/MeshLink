@@ -38,7 +38,7 @@ try {
     Copy-Item third_party/wintun/LICENSE.txt (Join-Path $stage 'WINTUN-LICENSE.txt')
     Copy-Item third_party/smoltcp/LICENSE-0BSD.txt (Join-Path $stage 'SMOLTCP-LICENSE.txt')
     Copy-Item docs/ai/ROOM_V2.md (Join-Path $stage 'ROOM_V2.md')
-    if (Test-Path docs/ai/L2_BRIDGE.md) { Copy-Item docs/ai/L2_BRIDGE.md $stage; Copy-Item scripts/prepare-ethernet-tap.ps1,scripts/prepare-ethernet-bridge.ps1,scripts/install-ethernet-driver.ps1,scripts/ethernet-bridge-state.ps1 $stage }
+    if (Test-Path docs/ai/L2_BRIDGE.md) { Copy-Item docs/ai/L2_BRIDGE.md $stage; Copy-Item scripts/prepare-ethernet-tap.ps1,scripts/prepare-ethernet-bridge.ps1,scripts/install-ethernet-driver.ps1,scripts/ethernet-bridge-state.ps1,scripts/remove-ethernet-bridge.ps1 $stage }
     Copy-Item scripts/register-room-link.ps1 $stage
     if (-not $RoomOnly) {
         Copy-Item (Join-Path $release 'n2n-supernode.exe') $stage

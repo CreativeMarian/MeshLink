@@ -86,6 +86,7 @@
         <label>成员预留地址池结束<input id="ethernet-pool-end" class="room-input" placeholder="192.168.10.230"></label>
         <p class="field-help">必须提前预留空闲地址，避开 DHCP 池、宿主和 VM 地址。成员可在此范围自动分配或指定 IP。</p>
         <div class="action-row"><button id="ethernet-prepare-host" class="btn btn-secondary" type="button">准备专用 TAP</button><button id="ethernet-create-bridge" class="btn btn-secondary" type="button">配置专用网桥</button></div>
+        <button id="ethernet-remove-bridge" class="btn btn-secondary" type="button">拆除专用网桥</button>
         <button id="ethernet-check-host" class="btn btn-secondary" type="button">检测专用 TAP 与网桥</button>
         <p id="ethernet-setup-host" class="field-help" role="status">仅在点击准备时请求管理员权限。</p>
         <p id="ethernet-host-result" class="muted" role="status">尚未检测</p>
@@ -345,7 +346,7 @@
     <h2>完整二层 Ethernet 网桥（开发测试）</h2>
     <p>仅用于拥有专用虚拟交换机或独立有线网段的测试环境。原有 Wi-Fi、上网网卡、代理 TUN 绝不参与桥接。</p>
     <div class="guide-columns">
-      <section><h3>房主一次性准备</h3><ol><li>在创建页点击「准备专用 TAP」，确认管理员弹窗。软件使用官方签名 TAP-Windows6 驱动及 tapctl 创建独立 MeshLink Ethernet；不重用其他 VPN 网卡。</li><li>将独立且无网关/DNS/DHCP 的 VM 专用宿主网卡命名为 MeshLink VM LAN，填写实际网段和房主 IP，点击「配置专用网桥」。仅支持指定专用网卡，不能选择实际默认上网网卡。也可使用 Windows 网络连接面板或附带脚本配置。</li><li>专用桥接接口设置现有房主 IPv4 / 前缀，不填默认网关与 DNS，禁用 DHCP 和 IPv6 RouterDiscovery；TAP 成员不设置额外 IPv4。</li><li>为成员预留空闲地址池，排除 DHCP。检测专用网卡，创建房间。</li></ol></section>
+      <section><h3>房主一次性准备</h3><ol><li>在创建页点击「准备专用 TAP」，确认管理员弹窗。软件使用官方签名 TAP-Windows6 驱动及 tapctl 创建独立 MeshLink Ethernet；不重用其他 VPN 网卡。</li><li>将独立且无网关/DNS/DHCP 的 VM 专用宿主网卡命名为 MeshLink VM LAN，填写实际网段和房主 IP，点击「配置专用网桥」。退出房间后网桥保留；若不再使用，可点击「拆除专用网桥」，将桥接 IPv4 迁回独立 VM 网卡。仅支持指定专用网卡，不能选择实际默认上网网卡。也可使用 Windows 网络连接面板或附带脚本配置。</li><li>专用桥接接口设置现有房主 IPv4 / 前缀，不填默认网关与 DNS，禁用 DHCP 和 IPv6 RouterDiscovery；TAP 成员不设置额外 IPv4。</li><li>为成员预留空闲地址池，排除 DHCP。检测专用网卡，创建房间。</li></ol></section>
       <section><h3>成员一次性准备</h3><ol><li>在加入页智能连接选项点击「准备二层专用网卡」，按提示确认管理员请求。客户端独立 TAP 不加入 Windows 网桥，无默认网关、DNS 或固定 IPv4。</li><li>确保房主网段不与本地网卡重叠。输入八位码，自动识别房间类型并获取同网段地址；也可指定房主预留池内地址。</li><li>退出正常回收本次配置的 IPv4 地址和 TAP 会话，保留专用网卡。</li></ol></section>
     </div>
     <div class="guide-note"><strong>验证范围</strong><p>数据面支持标准 Ethernet 帧、MAC 学习、ARP 与广播；当前 IP 获取是 MeshLink IPAM（非 DHCP），原始转发不代表所有实际 LAN 设备都已实测。虚拟机不安装客户端。签名驱动与网桥准备功能仍属实验，现场双端及不同虚拟机厂商的验收尚未完成。</p></div>

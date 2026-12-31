@@ -45,20 +45,30 @@ try{
     if((Get-Item -LiteralPath $msi).Length -lt 100KB -or (Get-Item -LiteralPath $msi).Length -gt 100MB){throw 'Unexpected vendor package size'}
     Assert-OpenVPNSignature $msi
     New-Item -ItemType Directory -Path $extract | Out-Null
-    $args=@('/a',('"{0}"' -f $msi),'/qn','/norestart',('TARGETDIR="{0}"' -f $extract))
+    $args=@('/a',('"{0}"' -f $msi),'/qn','/norestart','ADDLOCAL=ALL',('TARGETDIR="{0}"' -f $extract))
     $proc=Start-Process -FilePath "$env:SystemRoot\System32\msiexec.exe" -ArgumentList $args -Wait -PassThru
     if($proc.ExitCode -ne 0){throw "Vendor MSI administrative extraction failed: $($proc.ExitCode)"}
-    $tapctl=@(Get-ChildItem -LiteralPath $extract -Recurse -File -Filter 'tapctl.exe')
+    $tapctl=@(Get-ChildItem -LiteralPath $extract -Recurse -Force -File -Filter 'tapctl.exe')
     if($tapctl.Count -ne 1){throw 'Could not uniquely locate vendor tapctl in extracted MSI'}
     Assert-OpenVPNSignature $tapctl[0].FullName
     # Match the exact hardware ID rather than importing every VPN driver's INF.
-    $allInf=@(Get-ChildItem -LiteralPath $extract -Recurse -File -Filter '*.inf')
+    # Some MSI driver merge modules are extracted as CABs rather than loose
+    # files. Expand only vendor-signed MSI contents into temporary directories.
+    $cabs=@(Get-ChildItem -LiteralPath $extract -Recurse -Force -File -Filter '*.cab')
+    foreach($cab in $cabs){
+        $dest=Join-Path $extract ('cab-'+[Guid]::NewGuid().ToString('N'))
+        New-Item -ItemType Directory -Path $dest | Out-Null
+        & "$env:SystemRoot\System32\expand.exe" $cab.FullName '-F:*' $dest | Out-Host
+        if($LASTEXITCODE -ne 0){throw 'Vendor cabinet extraction failed'}
+    }
+    $allInf=@(Get-ChildItem -LiteralPath $extract -Recurse -Force -File -Filter '*.inf')
     # TAP-Windows INF versions use either tap0901 or ROOT\tap0901 as
     # the exact hardware ID in the Models section.
     $inf=@($allInf | Where-Object {
         (Get-Content -LiteralPath $_.FullName -Raw) -match '(?im)^\s*[^;\r\n]+?=\s*[^,\r\n]+,\s*(?:root\\)?tap0901\s*(?:[,;\r\n]|$)'
     })
     if($inf.Count -ne 1){
+        Write-Host "Extracted file names: $((Get-ChildItem -LiteralPath $extract -Recurse -Force -File | Select-Object -ExpandProperty Name) -join ', ')"
         Write-Host "Extracted INF files: $($allInf.Name -join ', ')"
         foreach($file in $allInf){
             Select-String -LiteralPath $file.FullName -Pattern 'tap0901' | ForEach-Object {Write-Host "$($file.Name): $($_.Line.Trim())"}

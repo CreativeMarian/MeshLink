@@ -122,8 +122,21 @@ try {
     if($current | Where-Object { $_.IPAddress -ne $HostIPv4.IPAddressToString -or $_.PrefixLength -ne $PrefixLength }){throw 'Unexpected bridge IPv4 configuration.'}
     $maskNumber=[uint64]4294967296-$size
     $mask=((24,16,8,0 | ForEach-Object { ($maskNumber -shr $_) -band 255 }) -join '.')
-    & netsh.exe interface ipv4 set address "name=$bridgeName" source=static "address=$($HostIPv4.IPAddressToString)" "mask=$mask" gateway=none store=persistent
-    if($LASTEXITCODE -ne 0){throw 'Could not set static bridge IPv4 policy'}
+    foreach($store in @('persistent','active')){
+        & netsh.exe interface ipv4 set address "name=$($bridge.Name)" source=static "address=$($HostIPv4.IPAddressToString)" "mask=$mask" gateway=none "store=$store"
+        if($LASTEXITCODE -ne 0){throw "Could not set static bridge IPv4 policy ($store)"}
+    }
+    # Windows 11 can report success for one store while the other still
+    # retains the DHCP policy. Set both explicitly and check the actual IP.
+    foreach($store in @('PersistentStore','ActiveStore')){
+        $policy=Get-NetIPInterface -InterfaceIndex $index -AddressFamily IPv4 -PolicyStore $store -ErrorAction SilentlyContinue
+        if($policy -and $policy.Dhcp -ne 'Disabled'){
+            Set-NetIPInterface -InterfaceIndex $index -AddressFamily IPv4 -PolicyStore $store -Dhcp Disabled
+        }
+    }
+    if(-not(Get-NetIPAddress -InterfaceIndex $index -AddressFamily IPv4 -IPAddress $HostIPv4.IPAddressToString -PolicyStore ActiveStore -ErrorAction SilentlyContinue)){
+        New-NetIPAddress -InterfaceIndex $index -AddressFamily IPv4 -IPAddress $HostIPv4.IPAddressToString -PrefixLength $PrefixLength -PolicyStore ActiveStore | Out-Null
+    }
     if(Get-NetIPInterface -InterfaceIndex $index -AddressFamily IPv6 -ErrorAction SilentlyContinue){Set-NetIPInterface -InterfaceIndex $index -AddressFamily IPv6 -RouterDiscovery Disabled}
     Set-DnsClientServerAddress -InterfaceIndex $index -ResetServerAddresses
     $ready=$false
@@ -133,7 +146,16 @@ try {
         if($ipif.Dhcp -eq 'Disabled' -and $ip.Count -eq 1 -and $ip[0].IPAddress -eq $HostIPv4.IPAddressToString -and $ip[0].PrefixLength -eq $PrefixLength){$ready=$true;break}
         Start-Sleep -Milliseconds 500
     }
-    if(-not $ready){throw 'Static bridge address or DHCP disable was not confirmed'}
+    if(-not $ready){
+        Get-NetAdapter -IncludeHidden | Where-Object {$_.InterfaceGuid -in @($tap.InterfaceGuid,$vm.InterfaceGuid,$bridge.InterfaceGuid)} | Format-Table Name,InterfaceDescription,Status,InterfaceIndex,InterfaceGuid | Out-Host
+        foreach($store in @('ActiveStore','PersistentStore')){
+            Write-Host "Bridge IP policy ($store):"
+            Get-NetIPInterface -InterfaceIndex $index -AddressFamily IPv4 -PolicyStore $store -ErrorAction SilentlyContinue | Format-Table InterfaceAlias,InterfaceIndex,AddressFamily,Dhcp,ConnectionState | Out-Host
+            Get-NetIPAddress -InterfaceIndex $index -AddressFamily IPv4 -PolicyStore $store -ErrorAction SilentlyContinue | Format-Table IPAddress,PrefixLength,AddressState,PrefixOrigin | Out-Host
+        }
+        & netsh.exe interface ipv4 show config "name=$($bridge.Name)" | Out-Host
+        throw 'Static bridge address or DHCP disable was not confirmed'
+    }
     if(Get-NetRoute -InterfaceIndex $index -PolicyStore ActiveStore -ErrorAction SilentlyContinue | Where-Object DestinationPrefix -in @('0.0.0.0/0','0.0.0.0/1','128.0.0.0/1','::/0','::/1','8000::/1')){throw 'Unexpected default route on bridge.'}
     Write-Host "Dedicated bridge $bridgeName ready, GUID $created. Confirm the MeshLink host preflight before creating a room."
 }catch{
