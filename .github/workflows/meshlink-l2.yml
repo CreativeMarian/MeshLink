@@ -85,29 +85,31 @@ jobs:
             Start-Sleep -Milliseconds 500
           }
           if(-not $vm -or ([Guid]$vm.InterfaceGuid) -ne $guid){throw 'VM TAP identity did not match'}
-          # Fresh TAP PnP can regenerate IP interface policy after the adapter
-          # first appears. Configure only this new GUID, then verify ActiveStore
-          # has settled; never relax the user-facing helper's isolation checks.
+          # Windows can leave DHCP active on an addressless disconnected TAP
+          # even after Set-NetIPInterface. Set a real static isolated host IP,
+          # as a user would on the VM-only adapter, and verify policy instead
+          # of bypassing isolation checks. It is the same address the helper
+          # transfers to the new bridge, never an address on the runner uplink.
+          $idx=$vm.InterfaceIndex
+          $ip='172.30.251.147'
+          $collision=@(Get-NetIPAddress -AddressFamily IPv4 -PolicyStore ActiveStore | Where-Object { $_.InterfaceIndex -ne $idx -and $_.IPAddress -like '172.30.251.*' })
+          if($collision.Count){throw 'Isolated test subnet collision'}
+          netsh.exe interface ipv4 set address 'name=MeshLink VM LAN' source=static "address=$ip" mask=255.255.255.0 gateway=none
+          if($LASTEXITCODE -ne 0){throw 'VM TAP static address configuration failed'}
+          Set-NetIPInterface -InterfaceIndex $idx -AddressFamily IPv6 -RouterDiscovery Disabled
+          Set-DnsClientServerAddress -InterfaceIndex $idx -ResetServerAddresses
           $ready=$false
           for($n=0;$n -lt 20;$n++){
             $vm=Get-NetAdapter -Name 'MeshLink VM LAN' -ErrorAction Stop
-            if(([Guid]$vm.InterfaceGuid) -ne $guid){throw 'VM TAP identity changed'}
-            $idx=$vm.InterfaceIndex
-            Set-NetIPInterface -InterfaceIndex $idx -AddressFamily IPv4 -Dhcp Disabled
-            Set-NetIPInterface -InterfaceIndex $idx -AddressFamily IPv6 -RouterDiscovery Disabled
-            Set-NetIPInterface -InterfaceIndex $idx -AddressFamily IPv4 -Dhcp Disabled -PolicyStore ActiveStore
-            Set-NetIPInterface -InterfaceIndex $idx -AddressFamily IPv6 -RouterDiscovery Disabled -PolicyStore ActiveStore
-            Set-DnsClientServerAddress -InterfaceIndex $idx -ResetServerAddresses
-            Start-Sleep -Seconds 1
+            if(([Guid]$vm.InterfaceGuid) -ne $guid -or $vm.InterfaceIndex -ne $idx){throw 'VM TAP identity changed'}
             $ipif=@(Get-NetIPInterface -InterfaceIndex $idx -PolicyStore ActiveStore)
             $ipif | Select-Object InterfaceAlias,AddressFamily,Dhcp,RouterDiscovery | Format-Table | Out-Host
             if(($ipif | Where-Object { $_.AddressFamily -eq 'IPv4' -and $_.Dhcp -eq 'Disabled' }) -and ($ipif | Where-Object { $_.AddressFamily -eq 'IPv6' -and $_.RouterDiscovery -eq 'Disabled' })){
-              Start-Sleep -Seconds 2
-              $again=@(Get-NetIPInterface -InterfaceIndex $idx -PolicyStore ActiveStore)
-              if(-not($again | Where-Object { ($_.AddressFamily -eq 'IPv4' -and $_.Dhcp -ne 'Disabled') -or ($_.AddressFamily -eq 'IPv6' -and $_.RouterDiscovery -ne 'Disabled') })){ $ready=$true;break }
+              $ready=$true;break
             }
+            Start-Sleep -Seconds 1
           }
-          if(-not $ready){throw 'New VM-side TAP IP policy did not settle'}
+          if(-not $ready){throw 'New VM-side TAP IP policy did not settle with static address'}
           netsh.exe bridge show adapter
           ./scripts/prepare-ethernet-bridge.ps1 -VmAdapterGuid $guid -HostIPv4 172.30.251.147 -PrefixLength 24 -Confirm:$false
       - name: Actual Windows Ethernet bridge ARP and unicast round trip
