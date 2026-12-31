@@ -405,11 +405,15 @@ fn native_host_bridge_room_round_trip(){
     // Emulate two distinct DHCP servers on the isolated VM TAP, but never
     // accept a lease or change the Windows adapter's static IPv4 policy.
     let deadline=Instant::now()+Duration::from_secs(20);
+    let mut observed=Vec::new();
     let bootp=loop{
         if let Some(raw)=vm.read_frame(Duration::from_millis(300)).expect("native DHCP discovery RX"){
             if raw.len()>=292&&raw[12..14]==[8,0]&&raw[34..38]==[0,68,0,67]&&raw[42]==1&&raw[278..282]==[99,130,83,99]&&raw[282..285]==[53,1,1]{break raw[42..].to_vec();}
+            if observed.len()<20{observed.push((raw.len(),raw[..raw.len().min(42)].to_vec()));}
         }
-        assert!(Instant::now()<deadline,"DHCPDISCOVER did not reach actual VM port");
+        let status=host.status();
+        assert_ne!(status.state,"FAILED","host stopped before DHCP discovery: {:?}",status.error);
+        assert!(Instant::now()<deadline,"DHCPDISCOVER did not reach actual VM port: {:?}; observed {:?}",status.ethernet_diagnostics,observed);
     };
     let mut offers=Vec::new();for i in 1..=2u8{let server=Ipv4Addr::new(172,30,251,160+i);let mac=[2,0x4d,0x4c,0x44,0,i];let mut b=bootp.clone();b[0]=2;b[16..20].copy_from_slice(&[172,30,251,180+i]);b[240..250].copy_from_slice(&[53,1,2,54,4,172,30,251,160+i,255]);offers.push(native_udp_frame(mac,[255;6],server,Ipv4Addr::BROADCAST,67,68,&b));}
     let deadline=Instant::now()+Duration::from_secs(10);loop{for f in &offers{vm.write_frame(f,Duration::from_secs(1)).expect("native DHCP offer injection");}

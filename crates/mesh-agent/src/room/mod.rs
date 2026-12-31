@@ -669,7 +669,7 @@ fn run_host(mut net:UdpPair,invite:Invite,vm_config:Option<mesh_ipc::proto::VmBr
     let mut peers=HashMap::<String,HostPeer>::new();let mut flow=FlowStats::default();let mut blocked=HashSet::new();
     let mut trace_tick=Instant::now();
     let mut tick=Instant::now();let mut stun=Instant::now();let mut status=Instant::now();let mut broker_tick=Instant::now();
-    let mut dhcp_probe_at:Option<Instant>=None;let mut l2_status_at:Option<Instant>=None;
+    let mut dhcp_probe_at=Instant::now()+Duration::from_secs(2);let mut dhcp_round=0u8;let mut dhcp_xid=0u32;let mut l2_status_at:Option<Instant>=None;
     let mut dhcp_mac=wire::random::<6>()?;dhcp_mac[0]=(dhcp_mac[0]|2)&0xfe;
     if invite.ethernet&&overlay.lock().unwrap().ethernet_mac()==Some(dhcp_mac){dhcp_mac[5]^=1;}
     let mut last_l2_alerts=(false,0u64,0u64);
@@ -705,12 +705,16 @@ fn run_host(mut net:UdpPair,invite:Invite,vm_config:Option<mesh_ipc::proto::VmBr
         // members. Send only DISCOVER with a synthetic MAC, never REQUEST.
         if let Some(plane)=ethernet.as_mut(){
             let now=Instant::now();
-            if dhcp_probe_at.is_none_or(|t|now.saturating_duration_since(t)>=Duration::from_secs(60)){
-                let xid=u32::from_be_bytes(wire::random::<4>()?);let request=mesh_l2::control::discover(dhcp_mac,xid);
-                let local_ok=overlay.lock().unwrap().send_packet(&request).is_ok();plane.record_probe(dhcp_mac,xid,now,local_ok);
+            if now>=dhcp_probe_at{
+                // A just-activated Windows bridge can take time to begin
+                // forwarding. Repeat the same transaction so delayed offers
+                // still match, then back off for a minute.
+                if dhcp_round==0{dhcp_xid=u32::from_be_bytes(wire::random::<4>()?);}
+                let request=mesh_l2::control::discover(dhcp_mac,dhcp_xid);
+                let local_ok=overlay.lock().unwrap().send_packet(&request).is_ok();plane.record_probe(dhcp_mac,dhcp_xid,now,local_ok);
                 let out=plane.from_tap(&request,now);ethernet_deliver(&net,overlay,&mut peers,out,&mut flow,trace);
                 if !local_ok{trace.warn("L2_DHCP_PROBE_FAILED","专用 TAP DHCP 服务探测注入失败（不影响房间 IP 分配）");}
-                dhcp_probe_at=Some(now);
+                dhcp_round+=1;if dhcp_round>=3{dhcp_round=0;dhcp_probe_at=now+Duration::from_secs(60);}else{dhcp_probe_at=now+Duration::from_secs(3);}
             }
         }
         // Perform actual Ethernet conflict probes through host TAP; never
