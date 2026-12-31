@@ -75,7 +75,7 @@ function logLine(e){
   return `${time} +${Math.floor((e.elapsed_ms||0)/1000)}s [${e.level||"INFO"}] ${e.code||""} · ${e.message||""}`;
 }
 function diagnosticSummary(v){
-  return {状态:STATES[v.state]||v.state||"未连接",角色:v.role,本机房间IP:v.local_ip,房主IP:v.host_ip,网段:v.network_cidr,连接路径:v.path,端口映射:v.port_mapping,备用中继:v.relay_enabled? (v.relay_online?"就绪":"不可达"):"关闭",IPv6候选:v.ipv6_available,模式:!v.active?"未加入房间":v.same_lan?"同网段 IPv4 桥接":v.lan_route?"真实 LAN 路由":"独立虚拟局域网",成员数:v.members?.length||0,公共信令:v.signals||[],错误:v.error};
+  return {状态:STATES[v.state]||v.state||"未连接",角色:v.role,本机房间IP:v.local_ip,房主IP:v.host_ip,网段:v.network_cidr,连接路径:v.path,端口映射:v.port_mapping,备用中继:v.relay_enabled? (v.relay_online?"就绪":"不可达"):"关闭",IPv6候选:v.ipv6_available,IPv6出口STUN:v.ipv6_stun_verified,IPv4映射数量:v.nat_v4_mappings,中继错误:v.relay_error,模式:!v.active?"未加入房间":v.same_lan?"同网段 IPv4 桥接":v.lan_route?"真实 LAN 路由":"独立虚拟局域网",成员数:v.members?.length||0,公共信令:v.signals||[],错误:v.error};
 }
 function renderConnectionLog(v){
   const log=v?.connection_log,events=Array.isArray(log?.events)?log.events:[];
@@ -122,8 +122,9 @@ function renderRoom(v){
   roomEl("home-room-summary",active?(STATES[v.state]||v.state):"暂无活动房间");
   roomEl("room-member-count",members.length);roomEl("room-capacity","最多 "+(v.max_members||32)+" 人");roomEl("room-local-ip",v.local_ip||"--");
   roomEl("room-role",host?"房主 · 服务端":v.role==="client"?"成员 · 客户端":"--");
-  roomEl("room-path",v.path||"检测中");roomEl("room-ipv6",v.ipv6_available?"IPv6 候选可用":"未检测到 IPv6 候选");
-  roomEl("room-portmap-status","端口映射："+(v.port_mapping||"检测中"));roomEl("room-relay-status","备用中继："+(v.relay_enabled?(v.relay_online?"已就绪（仅在需要时使用）":"正在连接 / 不可达"):"未启用"));
+  roomEl("room-path",v.path||"检测中");roomEl("room-ipv6",v.ipv6_stun_verified?"IPv6 公网探测有响应（直连待验证）":v.ipv6_available?"发现 IPv6 候选，公网未验证":"未检测到 IPv6 候选");
+  roomEl("room-portmap-status","端口映射："+(v.port_mapping||"检测中"));roomEl("room-relay-status","备用中继："+(v.relay_enabled?(v.relay_online?"已就绪（仅在需要时使用）":"正在连接 / 不可达"):"未启用（双 CGNAT 下可能无法连接）")+(v.relay_error?" · "+v.relay_error:""));
+  roomEl("room-nat-status",v.nat_v4_mappings>1?"NAT：多个不同的 IPv4 映射，直连可能受限":"NAT：根据实际 UDP 探测判断");
   roomEl("room-path-health",(Number.isFinite(v.rtt_ms)?"RTT "+Math.round(v.rtt_ms)+" ms · ":"")+"切换 "+(v.path_switches||0)+" 次");
   const code=v.short_code||"";$("room-code").value=/^[0-9]{8}$/.test(code)?code:"";
   roomEl("room-directory-status",v.directory_signals?.length?"数字码公网查询就绪 · "+v.directory_signals.length+" 个公共服务":"等待公共信令，局域网查询或备用邀请链接可用");
@@ -170,7 +171,9 @@ async function startRoom(mode){
           lan={target_ip:value("room-lan-target"),gateway_ip:value("room-lan-gateway")||null,whole_lan:$("room-lan-whole").checked,cidr:value("room-lan-cidr")||null,auto_nat:$("room-lan-nat").checked};
         }
       }
-      status=await send("CreateRoomAdvanced",{options:{network,lan,same_lan,auto_port_mapping:$("host-portmap").checked,relay:value("room-relay-address")||null}});
+      const relay=value("room-relay-address")||null;
+      status=await send("CreateRoomAdvanced",{options:{network,lan,same_lan,auto_port_mapping:$("host-portmap").checked,relay}});
+      try{window.localStorage?.setItem("meshlink.relay",relay||"");}catch{}
     }else{
       const code=roomJoinCode(value("room-join-code"));if(!code)throw Error("请输入完整的 8 位数字连接码或备用邀请链接。");
       const local_ip=value("guest-ip-mode")==="manual"?value("room-preferred-ip"):null;
@@ -231,6 +234,7 @@ for(const id of ["diag-export-connection","room-log-export"])bind(id,exportConne
 bind("diag-copy-connection",async()=>{try{const report=connectionReport();if(report){await copyText(report);toast("已复制本次连接日志");}}catch(e){error(formatError(e));}});
 bind("diag-copy-history",async()=>{try{await copyText($("diag-log-output")?.textContent||"");toast("已复制历史日志");}catch(e){error(formatError(e));}});
 async function boot(){
+  try{const saved=window.localStorage?.getItem("meshlink.relay");if(saved)$("room-relay-address").value=saved;}catch{}
   syncMode();setInterval(()=>{void refreshRoom();void pollInvite();},1200);
   void ensureAgent(true);void refreshRoom();void pollInvite();
   if(listen){try{await listen("meshlink-invite",e=>void applyInvite(e.payload?.value));}catch{}}

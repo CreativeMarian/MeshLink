@@ -2294,6 +2294,7 @@ dependencies = [
  "mesh-common",
  "mesh-ipc",
  "mesh-vnic",
+ "quick-xml",
  "rustls",
  "rustls-native-certs",
  "rustls-pki-types",
@@ -2307,6 +2308,7 @@ dependencies = [
  "tracing-subscriber",
  "transport-api",
  "transport-n2n",
+ "url",
 ]
 
 [[package]]

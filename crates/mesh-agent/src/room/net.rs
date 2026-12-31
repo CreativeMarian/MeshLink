@@ -170,11 +170,14 @@ impl UdpPair {
     }
     pub fn mapping_status(&self)->String{self.mapping.as_ref().map(|m|m.status()).unwrap_or_else(||if self.mapping_enabled{"未检测到可用 IPv4 网关".into()}else{"已关闭".into()})}
     pub fn start_relay(&mut self,address:&str,secret:[u8;32],id:&str,trace:&Trace){
-        trace.info("RELAY_START",format!("已启用备用 TCP 中继 {address}"));
+        trace.info("RELAY_START",format!("已启用备用加密中继 {address}"));
         self.relay=Some(relay::Client::start(address.into(),secret,id));
     }
     pub fn relay_enabled(&self)->bool{self.relay.is_some()}
     pub fn relay_online(&self)->bool{self.relay.as_ref().is_some_and(|r|r.online())}
+    pub fn relay_error(&self)->Option<String>{self.relay.as_ref().and_then(|r|r.last_error())}
+    pub fn ipv6_stun_verified(&self)->bool{self.mapped.values().any(SocketAddr::is_ipv6)}
+    pub fn nat_v4_mappings(&self)->usize{self.mapped.values().filter(|a|a.is_ipv4()).collect::<std::collections::HashSet<_>>().len()}
     pub fn has_v6(&self)->bool{self.v6.is_some()&&self.candidates().iter().any(|a|a.is_ipv6()&&!relay::is_relay(*a))}
     pub fn candidates(&self)->Vec<SocketAddr>{
         // Prefer IPv6 addresses actually reflected by STUN over unverified IPv6
@@ -257,7 +260,7 @@ impl UdpPair {
     }
     pub fn candidate_diagnostic(&self)->String{
         let mut mapped:Vec<_>=self.mapped.iter().map(|(server,addr)|format!("{server} → {addr}")).collect();mapped.sort();
-        format!("本地候选={:?}；STUN 服务={:?} 映射={:?}；端口映射={}；备用中继启用={} 在线={} 收到={}",self.candidates(),self.servers,mapped,self.mapping_status(),self.relay_enabled(),self.relay_online(),self.traffic.borrow().relay_rx)
+        format!("本地候选={:?}；STUN 服务={:?} 映射={:?}；端口映射={}；备用中继启用={} 在线={} 收到={} 错误={:?}",self.candidates(),self.servers,mapped,self.mapping_status(),self.relay_enabled(),self.relay_online(),self.traffic.borrow().relay_rx,self.relay_error())
     }
     pub fn send(&self,to:SocketAddr,data:&[u8])->io::Result<usize>{
         if relay::is_relay(to){return self.relay.as_ref().ok_or_else(||io::Error::new(io::ErrorKind::NotConnected,"relay disabled"))?.send(to,data);}

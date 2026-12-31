@@ -41,10 +41,13 @@ pub struct RoomStatus {
     pub signals:Vec<String>,
     pub signal_pool:Vec<BrokerRank>,
     pub ipv6_available:bool,
+    pub ipv6_stun_verified:bool,
+    pub nat_v4_mappings:usize,
     pub path:String,
     pub port_mapping:String,
     pub relay_enabled:bool,
     pub relay_online:bool,
+    pub relay_error:Option<String>,
     pub error:Option<String>,
     pub rtt_ms:Option<f64>,
     pub path_switches:u32,
@@ -60,7 +63,7 @@ pub struct RoomStatus {
     connection_log:Option<trace::Snapshot>,
 }
 impl Default for RoomStatus {
-    fn default()->Self{Self{active:false,state:"IDLE".into(),role:String::new(),room_id:String::new(),code:None,short_code:None,directory_signals:vec![],local_ip:None,members:vec![],signals:vec![],signal_pool:vec![],ipv6_available:false,path:String::new(),port_mapping:String::new(),relay_enabled:false,relay_online:false,error:None,rtt_ms:None,path_switches:0,max_members:MAX_MEMBERS,network_cidr:None,host_ip:None,vm_alias:None,vm_bridge:None,lan_route:None,lan_status:None,same_lan:false,bridge_status:None,connection_log:None}}
+    fn default()->Self{Self{active:false,state:"IDLE".into(),role:String::new(),room_id:String::new(),code:None,short_code:None,directory_signals:vec![],local_ip:None,members:vec![],signals:vec![],signal_pool:vec![],ipv6_available:false,ipv6_stun_verified:false,nat_v4_mappings:0,path:String::new(),port_mapping:String::new(),relay_enabled:false,relay_online:false,relay_error:None,error:None,rtt_ms:None,path_switches:0,max_members:MAX_MEMBERS,network_cidr:None,host_ip:None,vm_alias:None,vm_bridge:None,lan_route:None,lan_status:None,same_lan:false,bridge_status:None,connection_log:None}}
 }
 struct RunningRoom {
     stop:Arc<AtomicBool>,
@@ -90,7 +93,7 @@ impl RoomService {
     pub fn create_advanced(&self,options:mesh_ipc::proto::RoomCreateOptions,identity:Arc<StaticIdentity>,overlay:Overlay,adapter:String,stun:Vec<SocketAddrV4>,public:bool,loopback:bool)->Result<RoomStatus,String>{
         let code=options.short_code.trim().to_owned();
         let relay=options.relay.as_ref().map(|r|r.trim().to_owned()).filter(|r|!r.is_empty());
-        if relay.as_ref().is_some_and(|r|!crate::relay::valid_address(r)){return Err("中继请输入主机名:端口或 [IPv6]:端口".into());}
+        if relay.as_ref().is_some_and(|r|!crate::relay::valid_address(r)){return Err("中继请输入 wss://公网域名 或 主机名:端口".into());}
         if !code.is_empty()&&!directory::valid(&code){return Err("旧版指定数字码需为完整的 8 位数字".into());}
         if options.same_lan.is_some()&&(options.network.is_some()||options.lan.is_some()){return Err("同网段桥接不能与独立虚拟网段或 LAN 路由同时启用".into());}
         let (network,vm_config)=if let Some(options)=options.network{
@@ -488,7 +491,7 @@ fn run_host(mut net:UdpPair,invite:Invite,vm_config:Option<mesh_ipc::proto::VmBr
     current.candidates=net.candidates();
     {
         let mut v=view.lock().unwrap();
-        v.room_id=invite.room_id();v.code=Some(current.code()?);v.short_code=Some(short_code);v.local_ip=Some(host_ip);v.state="WAITING".into();v.ipv6_available=net.has_v6();v.port_mapping=net.mapping_status();v.relay_enabled=net.relay_enabled();v.relay_online=net.relay_online();
+        v.room_id=invite.room_id();v.code=Some(current.code()?);v.short_code=Some(short_code);v.local_ip=Some(host_ip);v.state="WAITING".into();v.ipv6_available=net.has_v6();v.ipv6_stun_verified=net.ipv6_stun_verified();v.nat_v4_mappings=net.nat_v4_mappings();v.port_mapping=net.mapping_status();v.relay_enabled=net.relay_enabled();v.relay_online=net.relay_online();v.relay_error=net.relay_error();
         v.network_cidr=Some(network.cidr());v.host_ip=Some(host_ip);v.max_members=invite.capacity();v.vm_alias=network.vm_alias;v.vm_bridge=vm.as_ref().map(|b|b.info.clone());v.lan_route=invite.lan;v.lan_status=lan_runtime.as_ref().map(|r|r.info.clone());v.same_lan=invite.same_lan;v.bridge_status=same.as_ref().map(|r|r.status());
     }
     trace.phase("等待成员加入");trace.info("HOST_WAITING",format!("房间已创建；{}",net.diagnostic()));trace.info("HOST_CANDIDATES",net.candidate_diagnostic());
@@ -547,7 +550,7 @@ fn run_host(mut net:UdpPair,invite:Invite,vm_config:Option<mesh_ipc::proto::VmBr
                 trace.info("HOST_CANDIDATES_UPDATED",net.candidate_diagnostic());
             }
             let mut v=view.lock().unwrap();v.members=members(&invite.host_id,host_ip,&peers);
-            v.state=(if v.members.len()>1{"CONNECTED"}else{"WAITING"}).into();v.path=if peers.values().any(|p|p.connected&&p.paths.active().is_some_and(relay::is_relay)){"房主 · 中继".into()}else{"房主直连".into()};v.signals=bus.online();v.directory_signals=directory.online();v.ipv6_available=net.has_v6();v.port_mapping=net.mapping_status();v.relay_enabled=net.relay_enabled();v.relay_online=net.relay_online();
+            v.state=(if v.members.len()>1{"CONNECTED"}else{"WAITING"}).into();v.path=if v.members.len()<=1{"等待成员建立数据通道".into()}else if peers.values().any(|p|p.connected&&p.paths.active().is_some_and(relay::is_relay)){"房主 · 中继".into()}else{"房主直连".into()};v.signals=bus.online();v.directory_signals=directory.online();v.ipv6_available=net.has_v6();v.ipv6_stun_verified=net.ipv6_stun_verified();v.nat_v4_mappings=net.nat_v4_mappings();v.port_mapping=net.mapping_status();v.relay_enabled=net.relay_enabled();v.relay_online=net.relay_online();v.relay_error=net.relay_error();
             v.bridge_status=same.as_ref().map(|r|r.status());v.path_switches=peers.values().map(|p|p.paths.switches()).fold(0u32,u32::saturating_add);status=Instant::now();
         }
         std::thread::sleep(Duration::from_millis(2));
@@ -731,7 +734,7 @@ fn run_guest(mut net:UdpPair,invite:Invite,preferred:Option<Ipv4Addr>,identity:A
     let mut g=Guest{candidates:invite.candidates.iter().copied().filter(|a|!outer_conflicts(&invite,*a)).collect(),request,preferred,handshake:None,channel:None,paths:DirectPaths::default(),local:None,members:vec![],ready:false,seen:Instant::now(),offer_received:false};
     if net.relay_enabled(){merge_candidates(&mut g.candidates,vec![relay::address_for(&invite.host_id)],None);}
     {
-        let mut v=view.lock().unwrap();v.room_id=invite.room_id();v.state="JOINING".into();v.ipv6_available=net.has_v6();v.port_mapping=net.mapping_status();v.relay_enabled=net.relay_enabled();v.relay_online=net.relay_online();
+        let mut v=view.lock().unwrap();v.room_id=invite.room_id();v.state="JOINING".into();v.ipv6_available=net.has_v6();v.ipv6_stun_verified=net.ipv6_stun_verified();v.nat_v4_mappings=net.nat_v4_mappings();v.port_mapping=net.mapping_status();v.relay_enabled=net.relay_enabled();v.relay_online=net.relay_online();v.relay_error=net.relay_error();
         v.network_cidr=Some(invite.network().cidr());v.host_ip=Some(invite.host_ip());v.max_members=invite.capacity();v.vm_alias=invite.network().vm_alias;v.lan_route=invite.lan;v.same_lan=invite.same_lan;
     }
     trace.phase("等待房主回复加入请求");
@@ -748,7 +751,12 @@ fn run_guest(mut net:UdpPair,invite:Invite,preferred:Option<Ipv4Addr>,identity:A
         if let Err(e)=connection_deadline(start,last_ready,now){
             let mut detail=if last_ready.is_some(){e}else{join_failure(g.offer_received,g.channel.is_some(),g.local.is_some(),!bus.online().is_empty(),g.candidates.len())};
             if last_ready.is_none()&&g.channel.is_none()&&net.relay_enabled(){
-                detail.push_str(if net.relay_online(){"；备用 TCP 中继已注册但未完成房主握手，请确认两端连接同一中继"}else{"；备用 TCP 中继不可达，请确认公网地址、TCP 端口及 HTTP CONNECT 代理"});
+                detail.push_str(if net.relay_online(){"；备用中继已注册但未完成房主握手，请确认两端连接同一中继"}else{"；备用中继不可达，请确认公网地址、服务在线状态和代理"});
+            }
+            if last_ready.is_none()&&g.channel.is_none(){
+                if let Some(e)=net.relay_error(){detail.push_str(&format!("；中继错误：{e}"));}
+                if !net.relay_enabled()&&g.offer_received{detail.push_str("；当前房间未启用备用中继，双方均无法打洞时需要房主启用公网中继");}
+                if net.nat_v4_mappings()>1{detail.push_str("；多个 STUN 服务返回不同 IPv4 映射，可能存在严格 NAT");}
             }
             if last_ready.is_none()&&g.channel.is_none()&&net.no_peer_datagrams(){
                 detail.push_str("；本机未收到任何非 STUN UDP 数据，请结合房主日志确认实际网络出口、ISP/路由器及防火墙是否允许双向 UDP");
@@ -821,11 +829,11 @@ fn run_guest(mut net:UdpPair,invite:Invite,preferred:Option<Ipv4Addr>,identity:A
             trace_tick=Instant::now();
         }
         if status.elapsed()>=Duration::from_millis(200){
-            trace.phase(if g.ready&&g.seen.elapsed()<RECONNECT_AFTER&&g.paths.active().is_some(){"已连接"}else if last_ready.is_some(){"重新连接房主"}else if g.local.is_some(){"等待房主确认桥接 / 加入"}else if g.channel.is_some(){"等待房主分配 IP"}else if g.offer_received{if net.relay_enabled()&&start.elapsed()>=Duration::from_secs(5){"尝试直连 / 备用 TCP 中继"}else{"正在尝试 IPv4 / IPv6 UDP 直连"}}else{"等待房主回复加入请求"});
+            trace.phase(if g.ready&&g.seen.elapsed()<RECONNECT_AFTER&&g.paths.active().is_some(){"已连接"}else if last_ready.is_some(){"重新连接房主"}else if g.local.is_some(){"等待房主确认桥接 / 加入"}else if g.channel.is_some(){"等待房主分配 IP"}else if g.offer_received{if net.relay_enabled()&&start.elapsed()>=Duration::from_secs(5){"尝试直连 / 备用加密中继"}else{"正在尝试 IPv4 / IPv6 UDP 直连"}}else{"等待房主回复加入请求"});
             let mut v=view.lock().unwrap();
             v.state=(if g.local.is_some()&&(!g.ready||g.seen.elapsed()>=RECONNECT_AFTER||g.paths.active().is_none()){"RECONNECTING"}else if g.ready{"CONNECTED"}else{"JOINING"}).into();
             v.local_ip=g.local;v.members=g.members.clone();v.path=g.paths.active().map(path).unwrap_or_default();v.signals=bus.online();
-            v.ipv6_available=net.has_v6();v.port_mapping=net.mapping_status();v.relay_enabled=net.relay_enabled();v.relay_online=net.relay_online();v.rtt_ms=g.paths.rtt();v.path_switches=g.paths.switches();status=Instant::now();
+            v.ipv6_available=net.has_v6();v.ipv6_stun_verified=net.ipv6_stun_verified();v.nat_v4_mappings=net.nat_v4_mappings();v.port_mapping=net.mapping_status();v.relay_enabled=net.relay_enabled();v.relay_online=net.relay_online();v.relay_error=net.relay_error();v.rtt_ms=g.paths.rtt();v.path_switches=g.paths.switches();status=Instant::now();
         }
         std::thread::sleep(Duration::from_millis(2));
     }
@@ -928,6 +936,20 @@ mod tests {
         let relay_address=listener.local_addr().unwrap().to_string();
         let stop=Arc::new(AtomicBool::new(false));let quit=stop.clone();
         let server=std::thread::spawn(move||crate::relay::serve(listener,&quit).unwrap());
+        relay_roundtrip(relay_address);
+        stop.store(true,Ordering::Release);server.join().unwrap();
+    }
+    #[cfg(windows)]
+    #[test]
+    fn wss_room_relay_windows_no_udp_then_direct(){
+        use std::{io::{BufRead,BufReader},process::{Command,Stdio}};
+        let script=std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../server/managed-relay/local-fixture.mjs");
+        let mut child=Command::new("node").arg(script).stdout(Stdio::piped()).spawn().expect("start local WSS fixture");
+        struct Fixture(std::process::Child);impl Drop for Fixture{fn drop(&mut self){let _=self.0.kill();let _=self.0.wait();}}
+        let stdout=child.stdout.take().unwrap();let _fixture=Fixture(child);let mut line=String::new();BufReader::new(stdout).read_line(&mut line).unwrap();
+        let port=line.trim().parse::<u16>().expect("fixture port");relay_roundtrip(format!("ws://127.0.0.1:{port}"));
+    }
+    fn relay_roundtrip(relay_address:String){
         let pool=Arc::new(SignalPool::new(std::path::PathBuf::new(),false));
         let host=RoomService::new(pool.clone());let guest=RoomService::new(pool);
         let (mh,mg)=(MockOverlay::default(),MockOverlay::default());
@@ -947,7 +969,7 @@ mod tests {
         host.faults.store(0,Ordering::Release);guest.faults.store(0,Ordering::Release);
         until(||guest.status().state=="CONNECTED"&&matches!(guest.status().path.as_str(),"IPv4"|"IPv6"));
         assert_eq!(guest.status().local_ip,Some(ip));
-        guest.leave();host.leave();stop.store(true,Ordering::Release);server.join().unwrap();
+        guest.leave();host.leave();
     }
     #[test]
     fn full_room_unique_addresses_limit_and_member_exchange(){

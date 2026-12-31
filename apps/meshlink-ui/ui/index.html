@@ -82,9 +82,9 @@
         <p>默认不创建 Windows NAT，请按建房后显示的命令配置虚拟机回程；确认需要时再选择自动 NAT。</p>
       </div>
       <details class="room-advanced"><summary>智能连接 · 端口映射与备用中继</summary><div class="room-settings">
-        <label class="room-check"><input id="host-portmap" type="checkbox" checked> 自动检测路由器 UDP 端口映射</label>
-        <label>备用 TCP 中继（可选）<input id="room-relay-address" class="room-input" placeholder="relay.example.com:34443" spellcheck="false"></label>
-        <p>优先 IPv6 / IPv4 直连，失败后才转发加密游戏数据。留空仅直连；填写自己部署的公网中继地址，房主仍是服务端。</p>
+        <label class="room-check"><input id="host-portmap" type="checkbox" checked> 自动映射 UDP 端口（PCP / NAT-PMP / UPnP）</label>
+        <label>备用公网中继（推荐双 CGNAT 时启用）<input id="room-relay-address" class="room-input" placeholder="wss://relay.example.com 或 主机:34443" spellcheck="false"></label>
+        <p>优先 IPv6 / IPv4 直连，失败后才转发加密游戏数据。留空仅直连；填写已部署的 WSS 公网中继（HTTPS 443）或 TCP 中继，房主仍是服务端。地址会记住；成员只需输入连接码。</p>
       </div></details>
       <button id="room-create" class="launch-button" type="button">创建并生成连接码 ↗</button>
     </article>
@@ -99,8 +99,8 @@
       <label>虚拟 IP 获取方式<select id="guest-ip-mode" class="room-input"><option value="auto" selected>自动获取</option><option value="manual">自定义同网段 IP</option></select></label>
       <label id="guest-ip-field" class="hidden">客户端虚拟 IP<input id="room-preferred-ip" class="room-input" placeholder="例如 192.168.10.201"></label>
       <details class="room-advanced"><summary>智能连接选项</summary><div class="room-settings">
-        <label class="room-check"><input id="guest-portmap" type="checkbox" checked> 自动检测路由器 UDP 端口映射</label>
-        <label class="room-check"><input id="guest-relay" type="checkbox" checked> 允许房主配置的备用 TCP 中继</label>
+        <label class="room-check"><input id="guest-portmap" type="checkbox" checked> 自动映射 UDP 端口（PCP / NAT-PMP / UPnP）</label>
+        <label class="room-check"><input id="guest-relay" type="checkbox" checked> 允许房主配置的备用加密中继</label>
         <p>不改变系统代理；连接优先使用直连。</p>
       </div></details>
       <button id="room-join" type="button" class="btn btn-primary">加入房间</button>
@@ -175,7 +175,7 @@
           <div class="signal-divider"></div>
           <p class="signal-label">可用服务 · 延迟排序</p>
           <div id="room-service-list" class="room-service-list"><p class="signal-empty">等待实测结果</p></div>
-          <div class="direct-note"><strong>智能连接状态</strong><p id="room-portmap-status">端口映射：检测中</p><p id="room-relay-status">备用中继：未启用</p><p>直连优先；仅在房主启用时使用加密 TCP 中继。公共信令不承载游戏数据，成员间由房主转发。</p></div>
+          <div class="direct-note"><strong>智能连接状态</strong><p id="room-nat-status">NAT：检测中</p><p id="room-portmap-status">端口映射：检测中</p><p id="room-relay-status">备用中继：未启用</p><p>直连优先；仅在房主启用时使用加密 WSS / TCP 中继。公共信令不承载游戏数据，成员间由房主转发。</p></div>
         </aside>
       </div>
 
@@ -295,14 +295,14 @@
       <section><h3>公共信令、连接路径与设置</h3><ul>
         <li>「设置 → 后台网络服务」管理本机 MeshLink 后台，不是联机模式。显示异常才使用「刷新/恢复服务」。</li>
         <li>公共 MQTT 信令与 STUN 协助查房和打洞，启动自动检测并按延迟排序，不转发游戏流量；成员间由房主转发。</li>
-        <li>IPv6 优先，IPv4 作为备用，连接路径由系统自动尝试与切换。IPv6 是外部传输通道，房间业务地址仍是 IPv4。PCP / NAT-PMP 自动请求现有 UDP socket 的短期端口租约，退出时释放。</li><li>部署备用中继：在公网可达的设备运行 mesh-relay.exe --listen 0.0.0.0:34443，开放 TCP 34443；建房时填写公网地址:34443。它只转发加密房间帧，不是游戏服务器。没有内置公共中继。</li>
-        <li>双方都处于 CGNAT 时，路由器端口映射及 IPv6 可能仍不可达；此时可配置自己部署的公网 TCP 中继。创建房间时在智能连接中填写地址，成员无需填写中继地址。直连恢复后自动切回。</li>
+        <li>IPv6 优先，IPv4 作为备用，连接路径由系统自动尝试与切换。IPv6 是外部传输通道，房间业务地址仍是 IPv4。PCP / NAT-PMP / UPnP 自动请求现有 UDP socket 的短期端口租约，退出时释放。</li><li>部署备用中继：推荐在 Cloudflare Workers 部署托管 WebSocket 中继（443），填入 wss://实际域名；也可在公网可达的设备运行 mesh-relay.exe --listen 0.0.0.0:34443，开放 TCP 34443；建房时填写公网地址:34443。它只转发加密房间帧，不是游戏服务器。仅使用已部署的可用中继，不将公共信令冒充数据中继。</li>
+        <li>双方都处于 CGNAT 时，路由器端口映射及 IPv6 可能仍不可达；此时可配置已部署的公网 WSS 或 TCP 中继。创建房间时在智能连接中填写地址，成员无需填写中继地址。直连恢复后自动切回。</li>
       </ul></section>
       <section><h3>v2rayN / TUN 网络保护</h3><ol>
         <li>加入房间后，打开「诊断」，填写实际游戏连接 IP，点击「检查路由 / TUN」。</li>
         <li>远程成员访问房间服务器时，应看到 MeshLink 网卡与正确的房间源 IP。房主访问自家实际 LAN 时使用物理网卡通常正常。</li>
         <li>房主与客户端会自动检测系统代理、代理进程及活动 TUN/VPN。发现 TUN 时，MeshLink 尝试仅将自己的 P2P UDP 绑定到可用的非 TUN 默认出口；公共 TLS 信令仍使用系统选路。</li>
-        <li>如果没有非 TUN 出口，启用中继的房间可尝试系统 TCP 或 HTTP CONNECT 代理；网络参数变化或代理仍接管游戏目标路由时，软件会提示失败或停止房间。此时请关闭 TUN 后重新尝试。MeshLink 不修改代理规则、系统默认路由或原有网卡 DNS。</li>
+        <li>如果没有非 TUN 出口，启用中继的房间可尝试系统 TCP、WSS 或 HTTP CONNECT 代理；网络参数变化或代理仍接管游戏目标路由时，软件会提示失败或停止房间。此时请关闭 TUN 后重新尝试。MeshLink 不修改代理规则、系统默认路由或原有网卡 DNS。</li>
       </ol></section>
     </div>
     <section><h3>常见现象及处理</h3><dl class="guide-faq">

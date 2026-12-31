@@ -1,6 +1,7 @@
 //! Optional opaque room relay. The room host remains the only IPAM and
 //! Noise responder. The relay has no virtual network or decryption keys.
 use sha2::{Digest,Sha256};
+mod websocket;
 use std::{collections::HashMap,io::{self,Read,Write},net::{Ipv6Addr,SocketAddr,TcpListener,TcpStream,ToSocketAddrs,Shutdown},sync::{Arc,Mutex,atomic::{AtomicBool,AtomicUsize,Ordering},mpsc::{self,SyncSender,Receiver,TrySendError}},thread,time::{Duration,Instant}};
 type Node=[u8;8];
 type Room=[u8;32];
@@ -23,6 +24,7 @@ fn node_at(addr:SocketAddr)->Option<Node>{
 pub fn is_relay(addr:SocketAddr)->bool{node_at(addr).is_some()}
 pub fn rank(addr:SocketAddr)->u8{if is_relay(addr){2}else if addr.is_ipv6(){0}else{1}}
 pub fn valid_address(s:&str)->bool{
+    if s.starts_with("wss://")||s.starts_with("ws://"){return websocket::config(s).is_some();}
     if s.len()>253||s.is_empty(){return false;}
     if let Ok(a)=s.parse::<SocketAddr>(){return a.port()!=0&&!a.ip().is_unspecified()&&!a.ip().is_multicast();}
     let Some((host,port))=s.rsplit_once(':')else{return false;};
@@ -106,19 +108,22 @@ pub fn serve(listener:TcpListener,stop:&AtomicBool)->io::Result<()>{
     Ok(())
 }
 pub struct Client{
-    own:SocketAddr,online:Arc<AtomicBool>,stop:Arc<AtomicBool>,tx:SyncSender<Frame>,rx:Receiver<Frame>,worker:Option<thread::JoinHandle<()>>,
+    own:SocketAddr,online:Arc<AtomicBool>,last_error:Arc<Mutex<Option<String>>>,stop:Arc<AtomicBool>,tx:SyncSender<Frame>,rx:Receiver<Frame>,worker:Option<thread::JoinHandle<()>>,
 }
 impl Client{
     pub fn start(address:String,secret:[u8;32],id:&str)->Self{
         let id=node(id);let room=token(&secret);let (tx,mut outgoing)=mpsc::sync_channel(QUEUE);let (incoming,rx)=mpsc::sync_channel(QUEUE);
         let online=Arc::new(AtomicBool::new(false));let stop=Arc::new(AtomicBool::new(false));
         let (live,quit)=(online.clone(),stop.clone());
+        let last_error=Arc::new(Mutex::new(None));let failure=last_error.clone();
         let worker=thread::spawn(move||{
             let mut proxy_first=false;
             while !quit.load(Ordering::Acquire){
                 // Discard packets queued for a prior TCP connection.
                 while outgoing.try_recv().is_ok(){}
-                let _=(||->io::Result<()>{
+                let result=if websocket::config(&address).is_some(){
+                    websocket::run(&address,&room,&id,proxy_first,&live,&quit,&mut outgoing,&incoming)
+                }else{ (||->io::Result<()>{
                     let mut stream=if proxy_first{proxy(&address).or_else(|_|connect(&address))?}else{connect(&address).or_else(|_|proxy(&address))?};
                     configure(&stream)?;stream.set_read_timeout(Some(Duration::from_secs(4)))?;
                     let mut hello=b"MLR1".to_vec();hello.extend_from_slice(&room);hello.extend_from_slice(&id);stream.write_all(&hello)?;
@@ -151,15 +156,17 @@ impl Client{
                         stopped.store(true,Ordering::Release);let _=reader.shutdown(Shutdown::Both);
                     });
                     Ok(())
-                })();
+                })() };
+                *failure.lock().unwrap()=result.err().map(|e|e.to_string());
                 live.store(false,Ordering::Release);proxy_first=!proxy_first;
                 for _ in 0..10{if quit.load(Ordering::Acquire){break;}thread::sleep(Duration::from_millis(100));}
             }
         });
-        Self{own:endpoint(id),online,stop,tx,rx,worker:Some(worker)}
+        Self{own:endpoint(id),online,last_error,stop,tx,rx,worker:Some(worker)}
     }
     pub fn own(&self)->SocketAddr{self.own}
     pub fn online(&self)->bool{self.online.load(Ordering::Acquire)}
+    pub fn last_error(&self)->Option<String>{if self.online(){None}else{self.last_error.lock().unwrap().clone()}}
     pub fn send(&self,to:SocketAddr,data:&[u8])->io::Result<usize>{
         let id=node_at(to).ok_or_else(invalid)?;
         if !self.online()||data.is_empty()||data.len()>MAX_FRAME{return Err(io::Error::new(io::ErrorKind::NotConnected,"relay unavailable"));}

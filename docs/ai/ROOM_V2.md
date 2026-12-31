@@ -81,3 +81,10 @@ Get-ChildItem apps/meshlink-ui/tests/*.test.js | ForEach-Object { node $_.FullNa
 - 无默认公共游戏中继。可选择在能被双方访问的公网主机运行随 Windows 包提供的 `mesh-relay.exe --listen 0.0.0.0:34443`，开放 TCP 34443；建房选择智能连接，填写实际公网域名或 IP:34443。IPv6 地址使用方括号。中继是原始 TCP 协议，不是 HTTPS 网站。运营者负责带宽及运行环境，游戏服务器继续运行在房主 LAN / 虚拟机。中继不解密业务数据、不分配 IP、不代理任意目标地址。
 - 远程玩家仍填八位码，允许备用中继或关闭该选项。若系统直连 TCP 失败，自动尝试已配置的 HTTP CONNECT 代理，失败则重新尝试；不修改 v2rayN 或 Windows 的全局代理设置。SOCKS/PAC 自动发现暂不支持，UDP 仍遵循物理出口保护。
 - 如果房主和客户端均处于 CGNAT 且无法直连，必须有双方都能访问的备用中继才能保证存在第三条连接路径；未配置时请先检查 IPv6 / 防火墙 / 实际网络出口。
+
+### 托管 WSS 中继与 UPnP IGD
+
+- 在 PCP / NAT-PMP 失败后，尝试所选物理 IPv4 网关的 UPnP IGD。仅请求 180 秒 UDP 端口租约，拒绝 permanent-only 路由器和其他应用已占用的外部端口；房间退出释放自有映射。网关 WAN 仍在 CGNAT 内则不发布公网候选。
+- `server/managed-relay` 提供 Cloudflare Workers + Durable Object 的 WSS 转发服务（普通 HTTPS 443，可部署到用户自己的 Cloudflare 账号，不需要 VPS）。Windows 采用 WinHTTP TLS 与系统代理自动/显式回退，保留原始 TCP 协议兼容。两端共用房主邀请里的中继地址；真实双向 Noise 握手仍由房主处理。
+- 连接页面区分 IPv6 本地候选与实际 STUN 响应，显示不同 IPv4 映射数和中继最近错误。无连接的房主显示等待数据通道，而不是宣称直连。房主上次选择的中继地址会保留。
+- 先完成部署并实测实际公网 WSS 后才能提供默认地址；尚无内置或随机第三方公共数据中继，游戏流量不会通过 MQTT/STUN。

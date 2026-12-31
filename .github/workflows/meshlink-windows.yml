@@ -50,6 +50,11 @@ jobs:
             node $_.FullName
             if ($LASTEXITCODE -ne 0) { throw "UI tests failed: $($_.Name)" }
           }
+      - name: Managed relay protocol
+        shell: pwsh
+        run: |
+          node server/managed-relay/protocol.test.mjs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Rust compile and test
         shell: pwsh
         run: |
@@ -67,6 +72,8 @@ jobs:
         shell: pwsh
         run: |
           cargo test --locked -p meshlink-ui --bin MeshLink
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked -p mesh-agent --lib relay::websocket::tests::origin_and_frames
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test --locked -p mesh-agent --lib room:: -- --test-threads=1
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

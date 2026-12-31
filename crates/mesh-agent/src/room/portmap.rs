@@ -1,11 +1,12 @@
-//! Finite UDP mappings on the selected IPv4 uplink gateway. PCP, then NAT-PMP.
+//! Finite UDP mappings on the selected IPv4 uplink gateway. PCP, NAT-PMP, then UPnP IGD.
 //! Never change router DHCP, DNS or system routing. CGNAT mappings are not
 //! advertised as Internet-reachable candidates.
 use super::{net::pin_socket,network_guard::UplinkPolicy,Trace};
 use std::{io,net::{IpAddr,Ipv4Addr,Ipv6Addr,SocketAddr,UdpSocket},sync::{Arc,Mutex,atomic::{AtomicBool,Ordering}},thread,time::{Duration,Instant}};
+mod upnp;
 const LIFETIME:u32=180;
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
-enum Protocol{Pcp,NatPmp}
+enum Protocol{Pcp,NatPmp,Upnp}
 #[derive(Clone,Copy,Debug)]
 struct Lease{protocol:Protocol,address:SocketAddr,lifetime:u32,nonce:[u8;12]}
 pub(super) fn public(ip:Ipv4Addr)->bool{
@@ -59,12 +60,18 @@ impl Worker{
                 sock.connect((gateway,5351))?;sock.set_read_timeout(Some(Duration::from_millis(350)))?;
                 let IpAddr::V4(local)=sock.local_addr()?.ip()else{return Err(invalid());};
                 let mut nonce=[0;12];getrandom::getrandom(&mut nonce).map_err(|_|invalid())?;
-                let mut lease=None;
+                let mut lease=None;let mut igd:Option<upnp::Igd>=None;
                 while !quit.load(Ordering::Acquire){
                     let result=match lease{
                         Some(Lease{protocol:Protocol::Pcp,address,nonce,..})=>pcp(&sock,local,port,address.port(),nonce,LIFETIME),
                         Some(Lease{protocol:Protocol::NatPmp,address,..})=>natpmp(&sock,port,address.port(),LIFETIME),
-                        None=>pcp(&sock,local,port,port,nonce,LIFETIME).or_else(|_|natpmp(&sock,port,port,LIFETIME)),
+                        Some(Lease{protocol:Protocol::Upnp,address,..})=>igd.as_ref().ok_or_else(invalid).and_then(|router|router.map(port,address.port(),LIFETIME)).map(|address|Lease{protocol:Protocol::Upnp,address,lifetime:LIFETIME,nonce}),
+                        None=>pcp(&sock,local,port,port,nonce,LIFETIME).or_else(|_|natpmp(&sock,port,port,LIFETIME)).or_else(|e|{
+                            trace.info("PORT_MAPPING_UPNP",format!("PCP/NAT-PMP 未成功 ({e})，尝试物理网关 UPnP IGD"));
+                            let router=upnp::Igd::discover(gateway,local,index,nonce)?;
+                            let address=router.map(port,port,LIFETIME)?;igd=Some(router);
+                            Ok(Lease{protocol:Protocol::Upnp,address,lifetime:LIFETIME,nonce})
+                        }),
                     };
                     let pause=match result{
                         Ok(l)=>{
@@ -85,7 +92,7 @@ impl Worker{
                     while !quit.load(Ordering::Acquire)&&Instant::now()<until{thread::sleep(Duration::from_millis(100));}
                 }
                 if let Some(l)=lease{
-                    let result=match l.protocol{Protocol::Pcp=>pcp(&sock,local,port,l.address.port(),l.nonce,0),Protocol::NatPmp=>natpmp(&sock,port,0,0)};
+                    let result=match l.protocol{Protocol::Pcp=>pcp(&sock,local,port,l.address.port(),l.nonce,0),Protocol::NatPmp=>natpmp(&sock,port,0,0),Protocol::Upnp=>igd.as_ref().ok_or_else(invalid).and_then(|router|router.release(l.address.port(),port)).map(|_|l)};
                     trace.info("PORT_MAPPING_RELEASE",if result.is_ok(){"已释放端口租约"}else{"释放未确认，有限租约将自动过期"});
                 }
                 Ok(())

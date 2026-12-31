@@ -915,6 +915,9 @@ impl Client {
     }
 }
 
+/// Existing user-configured HTTP proxy for WinHTTP's explicit proxy fallback.
+pub fn room_relay_proxy_address()->Option<String>{resolve_proxy().map(|p|format!("{}:{}",p.host,p.port))}
+
 /// Open a configured system proxy CONNECT tunnel for opaque TCP room relay.
 pub fn connect_room_relay_via_proxy(target:&str)->ApiResult<TcpStream>{
     let p=resolve_proxy().ok_or_else(||ApiError::transport("未配置 HTTP CONNECT 代理"))?;
