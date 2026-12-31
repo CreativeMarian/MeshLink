@@ -21,6 +21,7 @@ transport-api.workspace = true
 # 未进 workspace.dependencies 的内部 crate（路径依赖防漂移）
 mesh-vnic = { path = "../mesh-vnic" }
 mesh-lan-gateway = { path = "../mesh-lan-gateway" }
+mesh-l2 = { path = "../mesh-l2" }
 directlink = { path = "../directlink" }
 transport-n2n = { path = "../transport-n2n" }
 secure-store.workspace = true

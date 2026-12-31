@@ -2,7 +2,7 @@ name: Ethernet bridge development checks
 on:
   push:
     branches: [codex/l2-ethernet-bridge]
-    paths: ['crates/mesh-l2/**', 'Cargo.toml', 'Cargo.lock', '.github/workflows/meshlink-l2.yml']
+    paths: ['crates/mesh-l2/**', 'crates/mesh-agent/**', 'Cargo.toml', 'Cargo.lock', '.github/workflows/meshlink-l2.yml']
   workflow_dispatch:
 permissions:
   contents: read
@@ -17,3 +17,5 @@ jobs:
       - run: rustup toolchain install stable --profile minimal
       - run: cargo +stable test --locked -p mesh-l2
       - run: cargo +stable check --locked -p mesh-l2 --all-targets
+      - if: runner.os == 'Windows'
+        run: cargo +stable test --locked -p mesh-agent --lib room::ethernet::tests

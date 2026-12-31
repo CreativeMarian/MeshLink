@@ -1,6 +1,7 @@
 //! Room v2：房主权威 IPAM 与星形 L3 虚拟局域网，不依赖旧 Controller 数据库。
 //! 信令辅助双方发现和打洞；虚拟网卡业务包只经各自 Noise UDP 通道，房主负责房间内转发。
 pub mod signal;
+pub mod ethernet;
 mod net;
 mod network_guard;
 mod bridge;
