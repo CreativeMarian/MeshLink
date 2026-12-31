@@ -80,7 +80,7 @@ if(@(Read-BridgeGuids).Count -ne 0){throw 'Bridge created by another process; re
 $rows=@(Get-MeshLinkBridgePorts)
 if((Adapter-BridgeID $tap $rows) -ne $idTap -or (Adapter-BridgeID $vm $rows) -ne $idVm){throw 'Adapter list changed.'}
 $before=@(Get-NetAdapter -IncludeHidden | ForEach-Object { [string]$_.InterfaceGuid })
-$created=$null;$attempted=$false
+$created=$null;$attempted=$false;$media=@()
 try {
     $attempted=$true
     # Modern Windows netsh help takes positional IDs. Named adapter= forms
@@ -136,6 +136,19 @@ try {
     $new=$new[0];Rename-NetAdapter -InputObject $new -NewName $bridgeName
     $bridge=Exact-Nic $bridgeName
     if($bridge.InterfaceGuid -ne $new.InterfaceGuid){throw 'Bridge adapter identity changed.'}
+    # Creating the bridge rebinds NDIS and drops even previously-open TAP
+    # links. Re-open the exact dedicated TAP(s) after membership stabilizes.
+    # A VM port backed by a TAP (e.g. the isolated CI VM emulator) also needs
+    # media activation; normal VMware/Hyper-V ports use their own link.
+    $media+=@(Open-MeshLinkTapMedia $tapName ([Guid]$tap.InterfaceGuid))
+    if($vm.InterfaceDescription -like '*TAP-Windows*'){$media+=@(Open-MeshLinkTapMedia $vmName $VmAdapterGuid)}
+    for($i=0;$i -lt 40;$i++){
+        $bridge=Exact-Nic $bridgeName
+        if(([Guid]$bridge.InterfaceGuid) -ne ([Guid]$created)){throw 'Bridge identity changed after media activation'}
+        if($bridge.Status -eq 'Up'){break}
+        Start-Sleep -Milliseconds 500
+    }
+    if($bridge.Status -ne 'Up'){throw 'Dedicated bridge media did not become connected after TAP activation'}
     $index=$bridge.InterfaceIndex
     # The new bridge can inherit DHCP in PersistentStore even after
     # Set-NetIPInterface disables it in ActiveStore. Set address and DHCP
@@ -165,7 +178,7 @@ try {
     for($i=0;$i -lt 20;$i++){
         $ipif=Get-NetIPInterface -InterfaceIndex $index -AddressFamily IPv4 -PolicyStore ActiveStore
         $ip=@(Get-NetIPAddress -InterfaceIndex $index -AddressFamily IPv4 -PolicyStore ActiveStore -ErrorAction SilentlyContinue | Where-Object IPAddress -notlike '169.254.*')
-        if($ipif.Dhcp -eq 'Disabled' -and $ip.Count -eq 1 -and $ip[0].IPAddress -eq $HostIPv4.IPAddressToString -and $ip[0].PrefixLength -eq $PrefixLength){$ready=$true;break}
+        if($ipif.Dhcp -eq 'Disabled' -and $ip.Count -eq 1 -and $ip[0].IPAddress -eq $HostIPv4.IPAddressToString -and $ip[0].PrefixLength -eq $PrefixLength -and $ip[0].AddressState -eq 'Preferred'){$ready=$true;break}
         Start-Sleep -Milliseconds 500
     }
     if(-not $ready){
@@ -181,6 +194,7 @@ try {
     if(Get-NetRoute -InterfaceIndex $index -PolicyStore ActiveStore -ErrorAction SilentlyContinue | Where-Object DestinationPrefix -in @('0.0.0.0/0','0.0.0.0/1','128.0.0.0/1','::/0','::/1','8000::/1')){throw 'Unexpected default route on bridge.'}
     Write-Host "Dedicated bridge $bridgeName ready, GUID $created. Confirm the MeshLink host preflight before creating a room."
 }catch{
+    foreach($h in $media){if($h){$h.Dispose()}};$media=@()
     # Only destroy a uniquely identified bridge that we caused to appear. If
     # identity is ambiguous, leave it for a human rather than guess.
     if($attempted -and -not $created){
@@ -216,4 +230,6 @@ try {
         }else{Write-Warning "Unable to roll back created bridge $created; use Network Connections to remove it."}
     }elseif($attempted){Write-Warning 'Bridge identity could not be established; inspect Network Connections, do not delete any unrelated bridge.'}
     throw
+}finally{
+    foreach($h in $media){if($h){$h.Dispose()}}
 }

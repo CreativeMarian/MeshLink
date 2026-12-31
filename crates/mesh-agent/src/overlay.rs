@@ -526,7 +526,7 @@ impl OverlayBackend for ManagedTapOverlay {
             vm_alias:None};
         network.validate().map_err(|e|overlay_err("TAP",e))?;
         let i=tap_config::inventory().map_err(|e|overlay_err("TAP",e))?;
-        let a=if self.host{i.host(network)}else{i.guest()}.map_err(|e|overlay_err("TAP 预检",e))?;
+        let a=if self.host{i.host_preflight(network)}else{i.guest()}.map_err(|e|overlay_err("TAP 预检",e))?;
         if cfg.adapter_name!=TAP_NAME||tap_config::normalized_guid(&a.guid).ok().as_deref()!=Some(self.guid.as_str()){
             return Err(overlay_err("TAP","专用网卡标识发生变化"));
         }
@@ -539,6 +539,34 @@ impl OverlayBackend for ManagedTapOverlay {
         }
         let mut inner=ManualTapOverlay::new(self.guid.clone(),cfg.local_ip);
         inner.bring_up(cfg.clone())?;
+        // A newly attached TAP can take a few seconds to bring the Windows
+        // bridge up and complete host-IP duplicate detection. Never start the
+        // room until the live bridge is proven to be the original isolated
+        // two-port bridge and the exact host IPv4 is Preferred.
+        if self.host {
+            let deadline=std::time::Instant::now()+Duration::from_secs(15);
+            loop {
+                let ready=tap_config::inventory().and_then(|now|{
+                    let tap=now.host(network)?;
+                    if tap_config::normalized_guid(&tap.guid)?!=self.guid{
+                        return Err("专用 TAP 标识发生变化".into());
+                    }
+                    let b=now.bridge.as_ref().ok_or("专用网桥不存在")?;
+                    let expected=i.bridge.as_ref().ok_or("专用网桥不存在")?;
+                    if tap_config::normalized_guid(&b.guid)?!=tap_config::normalized_guid(&expected.guid)?{
+                        return Err("专用网桥标识发生变化".into());
+                    }
+                    let local=mesh_vnic::local_ipv4_interfaces().map_err(|e|e.to_string())?;
+                    if tap_config::guest_overlap(network,local,b.index){return Err("网桥网段与其他网卡重叠".into());}
+                    Ok(())
+                });
+                match ready{
+                    Ok(())=>break,
+                    Err(e) if std::time::Instant::now()>=deadline=>{let _=inner.teardown();return Err(overlay_err("TAP 网桥激活",e));}
+                    Err(_)=>std::thread::sleep(Duration::from_millis(250)),
+                }
+            }
+        }
         // Closing the device on lease failure also disconnects media explicitly.
         if !self.host {
             match tap_config::AddressLease::acquire(a,network,cfg.local_ip){

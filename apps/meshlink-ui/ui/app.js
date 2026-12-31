@@ -239,9 +239,13 @@ async function checkEthernet(role){
     if(!t?.guid)throw Error("未找到 MeshLink Ethernet 专用 TAP，请先准备网卡。");
     if(i.bridge_state_ok!==true)throw Error("无法确认 Windows 网桥成员状态，请检查系统版本。");
     if(!/tap-windows/i.test(t.description||"")||t.default_route||t.dhcp||t.router_discovery||t.dns?.length)throw Error("TAP 驱动或网络配置不符合专用无网关模式。");
-    if(role==="host"&&(!b||!t.bridge_member||!i.vm_lan?.bridge_member||i.bridge_count!==1||i.bridge_members?.length!==2||b.default_route||b.dhcp||b.router_discovery||b.dns?.length))throw Error("未找到符合条件的 MeshLink Bridge；不可桥接上网网卡。");
+    if(role==="host"){
+      const connected=String(b?.status||"").toLowerCase()==="up";
+      const configured=connected?b?.ipv4:b?.persistent_ipv4;
+      if(!b||!t.bridge_member||!i.vm_lan?.bridge_member||i.bridge_count!==1||i.bridge_members?.length!==2||b.default_route||(connected&&b.dhcp)||b.router_discovery||b.dns?.length||!configured?.some(a=>!a.ip.startsWith("169.254.")))throw Error("未找到符合条件的 MeshLink Bridge；不可桥接上网网卡。");
+    }
     if(role==="guest"&&(t.bridge_member||b||t.ipv4?.some(a=>!a.ip.startsWith("169.254."))))throw Error("客户端 TAP 必须独立且无残留 IPv4。");
-    roomEl(result,role==="host"?"已检测专用 TAP 与网桥："+(b.ipv4||[]).map(a=>a.ip+"/"+a.prefix).join("，")+"；创建时再次核对。":"已检测专用 TAP；房主分配地址后才启用。");
+    roomEl(result,role==="host"?"已检测专用 TAP 与网桥："+((String(b.status||"").toLowerCase()==="up"?b.ipv4:b.persistent_ipv4)||[]).map(a=>a.ip+"/"+a.prefix).join("，")+"；创建时激活并再次核对。":"已检测专用 TAP；房主分配地址后才启用。");
     return i;
   }catch(e){roomEl(result,"检测未通过："+formatError(e));throw e;}
 }

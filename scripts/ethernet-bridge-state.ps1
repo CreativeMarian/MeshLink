@@ -23,3 +23,50 @@ function Get-MeshLinkBridgeGuids {
     if($LASTEXITCODE -ne 0){throw 'netsh bridge list is unsupported'}
     @([regex]::Matches(($out -join "`n"),'\{[0-9a-fA-F-]{36}\}') | ForEach-Object {([Guid]$_.Value).ToString('D')} | Select-Object -Unique)
 }
+
+# NDIS rebinds/disconnects the TAP device once a bridge is created/destroyed.
+# Open just an explicitly selected, verified dedicated TAP while applying
+# Windows IP policy. Closing the handle restores the previous idle media state.
+function Open-MeshLinkTapMedia([string]$name,[Guid]$guid) {
+    if($name -cnotin @('MeshLink Ethernet','MeshLink VM LAN')){throw 'Not a MeshLink dedicated TAP name'}
+    $a=@(Get-NetAdapter -IncludeHidden | Where-Object Name -ceq $name)
+    if($a.Count -ne 1 -or ([Guid]$a[0].InterfaceGuid) -ne $guid -or $a[0].InterfaceDescription -notlike '*TAP-Windows*'){throw 'Cannot identify dedicated TAP for media activation'}
+    if(-not ('MeshLink.NativeTapMedia' -as [type])){
+        Add-Type -TypeDefinition @'
+using System;
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+using Microsoft.Win32.SafeHandles;
+namespace MeshLink {
+    public sealed class NativeTapMedia : IDisposable {
+        [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)]
+        private static extern SafeFileHandle CreateFile(string path,uint access,uint share,IntPtr security,uint disposition,uint flags,IntPtr template);
+        [DllImport("kernel32.dll", SetLastError=true)]
+        private static extern bool DeviceIoControl(SafeFileHandle h,uint code,ref uint input,uint inputLen,out uint output,uint outputLen,out uint returned,IntPtr overlapped);
+        private SafeFileHandle handle;
+        public NativeTapMedia(Guid guid) {
+            handle=CreateFile(@"\\.\Global\"+guid.ToString("B")+".tap",0xc0000000,0,IntPtr.Zero,3,0,IntPtr.Zero);
+            if(handle.IsInvalid){int err=Marshal.GetLastWin32Error();handle.Dispose();throw new Win32Exception(err);}
+            try{Set(true);}catch{handle.Dispose();throw;}
+        }
+        private void Set(bool up) {
+            uint state=up?1u:0u,output,bytes;
+            if(!DeviceIoControl(handle,0x00220018,ref state,4,out output,4,out bytes,IntPtr.Zero))throw new Win32Exception(Marshal.GetLastWin32Error());
+        }
+        public void Dispose(){
+            if(handle==null||handle.IsClosed)return;
+            try{Set(false);}catch(Win32Exception){}finally{handle.Dispose();}
+        }
+    }
+}
+'@
+    }
+    # Rebinding can briefly leave the new device path unavailable; never
+    # retry a different device, or acquire an already active TAP.
+    for($i=0;$i -lt 12;$i++){
+        $current=@(Get-NetAdapter -IncludeHidden | Where-Object Name -ceq $name)
+        if($current.Count -ne 1 -or ([Guid]$current[0].InterfaceGuid) -ne $guid -or $current[0].InterfaceDescription -notlike '*TAP-Windows*'){throw 'Dedicated TAP identity changed'}
+        if($current[0].Status -eq 'Up'){return $null}
+        try{return [MeshLink.NativeTapMedia]::new($guid)}catch{if($i -eq 11){throw};Start-Sleep -Milliseconds 500}
+    }
+}

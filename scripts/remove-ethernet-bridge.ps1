@@ -24,7 +24,9 @@ function Assert-MeshLinkBridge{
         if(Get-NetRoute -InterfaceIndex $a.InterfaceIndex -PolicyStore ActiveStore -ErrorAction SilentlyContinue | Where-Object DestinationPrefix -in @('0.0.0.0/0','0.0.0.0/1','128.0.0.0/1','::/0','::/1','8000::/1')){throw 'Default or split route detected; refusing to remove bridge.'}
     }
     $ip=@(Get-NetIPAddress -InterfaceIndex $bridge.InterfaceIndex -AddressFamily IPv4 -PolicyStore ActiveStore -ErrorAction SilentlyContinue | Where-Object IPAddress -notlike '169.254.*')
-    if($ip.Count -ne 1 -or $ip[0].PrefixLength -lt 16 -or $ip[0].PrefixLength -gt 30 -or $ip[0].IPAddress -notmatch '^(10\.|192\.168\.|172\.(1[6-9]|2[0-9]|3[01])\.)'){throw 'Bridge must have one explicit private IPv4.'}
+    $persist=@(Get-NetIPAddress -InterfaceIndex $bridge.InterfaceIndex -AddressFamily IPv4 -PolicyStore PersistentStore -ErrorAction SilentlyContinue | Where-Object {$_.PrefixOrigin -eq 'Manual' -and $_.IPAddress -notlike '169.254.*'})
+    if(-not $ip.Count -and $bridge.Status -eq 'Disconnected'){$ip=$persist}
+    if($ip.Count -ne 1 -or @($persist | Where-Object {$_.IPAddress -ne $ip[0].IPAddress -or $_.PrefixLength -ne $ip[0].PrefixLength}).Count -or $ip[0].PrefixLength -lt 16 -or $ip[0].PrefixLength -gt 30 -or $ip[0].IPAddress -notmatch '^(10\.|192\.168\.|172\.(1[6-9]|2[0-9]|3[01])\.)'){throw 'Bridge must have one explicit private IPv4.'}
     [PSCustomObject]@{Id=$ids[0];IP=$ip[0].IPAddress;Prefix=[int]$ip[0].PrefixLength;TapGuid=([Guid]$tap.InterfaceGuid)}
 }
 $state=Assert-MeshLinkBridge
@@ -43,12 +45,28 @@ $tap=Exact-Nic 'MeshLink Ethernet';$vm=Exact-Nic 'MeshLink VM LAN'
 if(([Guid]$vm.InterfaceGuid) -ne $VmAdapterGuid -or ([Guid]$tap.InterfaceGuid) -ne $state.TapGuid){throw 'Bridge removed, but adapter identity changed. Restore the original dedicated IP manually.'}
 $ports=@(Get-MeshLinkBridgePorts)
 if(@($ports | Where-Object {$_.guid -in @($VmAdapterGuid.ToString('D'),$state.TapGuid.ToString('D')) -and $_.member}).Count){throw 'Bridge removed but a selected port remains bridged.'}
+$media=@()
+try{
+    # netsh bridge destroy also rebinds both ports. Temporarily activate only
+    # the isolated TAP devices so that restoring IPv4 is not done on an
+    # inactive NDIS interface. A real VM port should already have media.
+    $media+=@(Open-MeshLinkTapMedia 'MeshLink Ethernet' $state.TapGuid)
+    if($vm.InterfaceDescription -like '*TAP-Windows*'){$media+=@(Open-MeshLinkTapMedia 'MeshLink VM LAN' $VmAdapterGuid)}
+    for($i=0;$i -lt 30;$i++){
+        $vm=Exact-Nic 'MeshLink VM LAN';$tap=Exact-Nic 'MeshLink Ethernet'
+        if(([Guid]$vm.InterfaceGuid) -ne $VmAdapterGuid -or ([Guid]$tap.InterfaceGuid) -ne $state.TapGuid){throw 'Bridge removed, but adapter identity changed.'}
+        if($vm.Status -eq 'Up' -and $tap.Status -eq 'Up'){break}
+        Start-Sleep -Milliseconds 500
+    }
+    if($vm.Status -ne 'Up' -or $tap.Status -ne 'Up'){throw 'Bridge removed; reconnect the dedicated VM LAN port and restore the address manually.'}
 $existing=@(Get-NetIPAddress -InterfaceIndex $vm.InterfaceIndex -AddressFamily IPv4 -PolicyStore ActiveStore -ErrorAction SilentlyContinue | Where-Object IPAddress -notlike '169.254.*')
 if($existing | Where-Object {$_.IPAddress -ne $state.IP -or $_.PrefixLength -ne $state.Prefix}){throw 'Bridge removed; VM port has an unexpected IP. Its configuration was not overwritten.'}
 $maskNumber=[uint64]4294967296-[uint64][Math]::Pow(2,32-$state.Prefix)
 $mask=((24,16,8,0 | ForEach-Object { ($maskNumber -shr $_) -band 255 }) -join '.')
-& netsh.exe interface ipv4 set address 'name=MeshLink VM LAN' source=static "address=$($state.IP)" "mask=$mask" gateway=none store=persistent
-if($LASTEXITCODE -ne 0){throw 'Bridge removed; restore the dedicated VM LAN address manually.'}
+foreach($store in @('persistent','active')){
+    & netsh.exe interface ipv4 set address 'name=MeshLink VM LAN' source=static "address=$($state.IP)" "mask=$mask" gateway=none "store=$store"
+    if($LASTEXITCODE -ne 0){throw 'Bridge removed; restore the dedicated VM LAN address manually.'}
+}
 foreach($a in @($tap,$vm)){
     Set-NetIPInterface -InterfaceIndex $a.InterfaceIndex -AddressFamily IPv4 -Dhcp Disabled
     if(Get-NetIPInterface -InterfaceIndex $a.InterfaceIndex -AddressFamily IPv6 -ErrorAction SilentlyContinue){Set-NetIPInterface -InterfaceIndex $a.InterfaceIndex -AddressFamily IPv6 -RouterDiscovery Disabled}
@@ -57,3 +75,4 @@ foreach($a in @($tap,$vm)){
 $restored=@(Get-NetIPAddress -InterfaceIndex $vm.InterfaceIndex -AddressFamily IPv4 -PolicyStore ActiveStore -ErrorAction SilentlyContinue | Where-Object {$_.IPAddress -eq $state.IP -and $_.PrefixLength -eq $state.Prefix})
 if($restored.Count -ne 1){throw 'Bridge removed; the restored VM IP is not active. Reconnect the dedicated VM port and verify its IP.'}
 Write-Host "Dedicated bridge removed; restored $($state.IP)/$($state.Prefix) to MeshLink VM LAN. No uplink was modified."
+}finally{foreach($h in $media){if($h){$h.Dispose()}}}

@@ -13,9 +13,10 @@ pub(crate) struct AdapterInfo{
     pub name:String,pub guid:String,pub index:u32,pub description:String,
     pub status:String,pub bridge_member:bool,pub dhcp:bool,pub router_discovery:bool,
     pub default_route:bool,pub dns:Vec<String>,pub ipv4:Vec<Address>,
+    #[serde(default)] pub persistent_ipv4:Vec<Address>,
 }
 #[derive(Debug,Clone,Serialize,Deserialize)]
-pub(crate) struct Address{pub ip:Ipv4Addr,pub prefix:u8}
+pub(crate) struct Address{pub ip:Ipv4Addr,pub prefix:u8,#[serde(default)] pub preferred:bool}
 #[derive(Debug,Clone,Serialize,Deserialize)]
 pub(crate) struct Inventory{pub tap:Option<AdapterInfo>,pub bridge:Option<AdapterInfo>,#[serde(default)] pub vm_lan:Option<AdapterInfo>,#[serde(default)] pub bridge_members:Vec<String>,#[serde(default)] pub bridge_count:usize,#[serde(default)] pub bridge_state_ok:bool}
 
@@ -53,6 +54,12 @@ impl Inventory{
         Ok(a)
     }
     pub(crate) fn host(&self,network:RoomNetwork)->Result<&AdapterInfo,String>{
+        self.host_check(network,true)
+    }
+    pub(crate) fn host_preflight(&self,network:RoomNetwork)->Result<&AdapterInfo,String>{
+        self.host_check(network,false)
+    }
+    fn host_check(&self,network:RoomNetwork,require_live:bool)->Result<&AdapterInfo,String>{
         let a=self.tap()?;
         let b=self.bridge.as_ref().ok_or("缺少专用 Windows 网桥 MeshLink Bridge；请按教程连接专用 VM 网卡与 TAP")?;
         let vm=self.vm_lan.as_ref().ok_or("缺少专用 VM 网卡 MeshLink VM LAN")?;
@@ -68,10 +75,28 @@ impl Inventory{
             || !(desc.contains("bridge")||desc.contains("multiplexor"))||!a.bridge_member{
             return Err("无法确认专用 Windows 网桥与 TAP 的桥接状态".into());
         }
-        if b.default_route||b.dhcp||b.router_discovery||!b.dns.is_empty(){
+        let live=b.status.eq_ignore_ascii_case("Up");
+        // NDIS may report DHCP as enabled while both bridge ports are idle,
+        // even with a persisted manual address. Only permit that pre-open
+        // state if the exact static address is persisted, with no default
+        // routes, DNS, IPv6 discovery, or additional addresses. Room bring_up
+        // then rechecks the live address and DHCP after opening TAP.
+        if b.default_route||b.router_discovery||!b.dns.is_empty()||
+            ((require_live||live)&&b.dhcp)||
+            b.status.eq_ignore_ascii_case("Disabled")||b.status.eq_ignore_ascii_case("Not Present"){
             return Err("专用网桥不能承载上网默认路由、DHCP、IPv6 路由器发现或 DNS".into());
         }
-        if !b.ipv4.iter().any(|ip|ip.ip==network.host&&ip.prefix==network.prefix){
+        let exact=|ip:&Address|ip.ip==network.host&&ip.prefix==network.prefix;
+        let active=b.ipv4.iter().filter(|ip|!ip.ip.is_link_local()).collect::<Vec<_>>();
+        let persistent=b.persistent_ipv4.iter().filter(|ip|!ip.ip.is_link_local()).collect::<Vec<_>>();
+        if active.iter().any(|ip|!exact(ip))||persistent.iter().any(|ip|!exact(ip)){
+            return Err("专用网桥存在其他静态 IPv4，拒绝覆盖".into());
+        }
+        if require_live {
+            if !live||active.len()!=1||!active[0].preferred{
+                return Err(format!("专用网桥地址 {}/{} 尚未激活或重复地址检测失败",network.host,network.prefix));
+            }
+        }else if (live&&active.len()!=1)||(!live&&persistent.len()!=1){
             return Err(format!("请在专用网桥上预配置房主地址 {}/{}",network.host,network.prefix));
         }
         if a.ipv4.iter().any(|ip|!ip.ip.is_link_local()){return Err("房主 TAP 不能同时拥有独立静态 IPv4，地址应配置在网桥上".into());}
@@ -105,10 +130,11 @@ function Read-Adapter([string]$name) {
   $member=($port.Count -eq 1 -and $port[0].member)
   $v4bound=[bool](@($bind | Where-Object { $_.ComponentID -eq 'ms_tcpip' -and $_.Enabled }).Count)
   $v6bound=[bool](@($bind | Where-Object { $_.ComponentID -eq 'ms_tcpip6' -and $_.Enabled }).Count)
-  $ips=@(Get-NetIPAddress -InterfaceIndex $idx -AddressFamily IPv4 -PolicyStore ActiveStore -ErrorAction SilentlyContinue | ForEach-Object { @{ip=[string]$_.IPAddress; prefix=[int]$_.PrefixLength} })
+  $ips=@(Get-NetIPAddress -InterfaceIndex $idx -AddressFamily IPv4 -PolicyStore ActiveStore -ErrorAction SilentlyContinue | ForEach-Object { @{ip=[string]$_.IPAddress; prefix=[int]$_.PrefixLength;preferred=[bool]($_.AddressState -eq 'Preferred')} })
+  $persist=@(Get-NetIPAddress -InterfaceIndex $idx -AddressFamily IPv4 -PolicyStore PersistentStore -ErrorAction SilentlyContinue | Where-Object PrefixOrigin -eq 'Manual' | ForEach-Object { @{ip=[string]$_.IPAddress; prefix=[int]$_.PrefixLength; preferred=$false} })
   $routes=@(Get-NetRoute -InterfaceIndex $idx -PolicyStore ActiveStore -ErrorAction SilentlyContinue | Where-Object { $_.DestinationPrefix -in @('0.0.0.0/0','0.0.0.0/1','128.0.0.0/1','::/0','::/1','8000::/1') })
   $dns=@(Get-DnsClientServerAddress -InterfaceIndex $idx -ErrorAction SilentlyContinue | ForEach-Object { $_.ServerAddresses } | Where-Object { $_ -and $_ -notlike 'fec0:0:0:ffff::*' })
-  [PSCustomObject]@{name=[string]$a.Name;guid=[string]$a.InterfaceGuid;index=[int]$idx;description=[string]$a.InterfaceDescription;status=[string]$a.Status;bridge_member=[bool]$member;dhcp=[bool]((!$member -or $v4bound) -and @($ipif | Where-Object { $_.AddressFamily -eq 'IPv4' -and $_.Dhcp -eq 'Enabled' }).Count);router_discovery=[bool]((!$member -or $v6bound) -and @($ipif | Where-Object { $_.AddressFamily -eq 'IPv6' -and $_.RouterDiscovery -ne 'Disabled' }).Count);default_route=[bool]$routes.Count;dns=[string[]]$dns;ipv4=$ips}
+  [PSCustomObject]@{name=[string]$a.Name;guid=[string]$a.InterfaceGuid;index=[int]$idx;description=[string]$a.InterfaceDescription;status=[string]$a.Status;bridge_member=[bool]$member;dhcp=[bool]((!$member -or $v4bound) -and @($ipif | Where-Object { $_.AddressFamily -eq 'IPv4' -and $_.Dhcp -eq 'Enabled' }).Count);router_discovery=[bool]((!$member -or $v6bound) -and @($ipif | Where-Object { $_.AddressFamily -eq 'IPv6' -and $_.RouterDiscovery -ne 'Disabled' }).Count);default_route=[bool]$routes.Count;dns=[string[]]$dns;ipv4=$ips;persistent_ipv4=$persist}
 }
 [PSCustomObject]@{tap=(Read-Adapter 'MeshLink Ethernet');bridge=(Read-Adapter 'MeshLink Bridge');vm_lan=(Read-Adapter 'MeshLink VM LAN');bridge_state_ok=$bridgeStateOk;bridge_count=$bridgeGuids.Count;bridge_members=[string[]]@($ports | Where-Object member | ForEach-Object {$_.guid})} | ConvertTo-Json -Depth 6 -Compress
 "#);
@@ -164,7 +190,7 @@ impl Drop for AddressLease{fn drop(&mut self){if let Err(e)=self.release(){traci
 mod tests{
     use super::*;
     fn adapter(name:&str,index:u32,desc:&str)->AdapterInfo{
-        AdapterInfo{name:name.into(),guid:format!("01234567-89ab-cdef-0123-{index:012}"),index,description:desc.into(),status:"Disconnected".into(),bridge_member:false,dhcp:false,router_discovery:false,default_route:false,dns:vec![],ipv4:vec![]}
+        AdapterInfo{name:name.into(),guid:format!("01234567-89ab-cdef-0123-{index:012}"),index,description:desc.into(),status:"Disconnected".into(),bridge_member:false,dhcp:false,router_discovery:false,default_route:false,dns:vec![],ipv4:vec![],persistent_ipv4:vec![]}
     }
     fn network()->RoomNetwork{RoomNetwork::from_cidr("192.168.10.0/24","192.168.10.147".parse().unwrap(),None).unwrap()}
     #[test]fn dedicated_tap_guest_and_host_validation(){
@@ -173,13 +199,18 @@ mod tests{
         i.tap.as_mut().unwrap().dhcp=true;assert!(i.guest().is_err());i.tap.as_mut().unwrap().dhcp=false;
         i.tap.as_mut().unwrap().router_discovery=true;assert!(i.guest().is_err());i.tap.as_mut().unwrap().router_discovery=false;
         i.tap.as_mut().unwrap().default_route=true;assert!(i.guest().is_err());i.tap.as_mut().unwrap().default_route=false;
-        i.tap.as_mut().unwrap().ipv4.push(Address{ip:network().host,prefix:24});assert!(i.guest().is_err());i.tap.as_mut().unwrap().ipv4.clear();
+        i.tap.as_mut().unwrap().ipv4.push(Address{ip:network().host,prefix:24,preferred:true});assert!(i.guest().is_err());i.tap.as_mut().unwrap().ipv4.clear();
         i.tap.as_mut().unwrap().bridge_member=true;
-        let mut b=adapter(BRIDGE_NAME,4,"Microsoft MAC Bridge Miniport");b.ipv4.push(Address{ip:network().host,prefix:24});
+        let mut b=adapter(BRIDGE_NAME,4,"Microsoft MAC Bridge Miniport");b.status="Up".into();b.ipv4.push(Address{ip:network().host,prefix:24,preferred:true});
         i.bridge=Some(b);
         let mut vm=adapter("MeshLink VM LAN",5,"Virtual VM LAN");vm.bridge_member=true;
         i.bridge_members=vec![i.tap.as_ref().unwrap().guid.clone(),vm.guid.clone()];
         i.vm_lan=Some(vm);i.bridge_count=1;assert!(i.host(network()).is_ok());assert!(i.guest().is_err());
+        {let b=i.bridge.as_mut().unwrap();b.status="Disconnected".into();b.dhcp=true;b.persistent_ipv4=b.ipv4.clone();b.ipv4[0].preferred=false;}
+        assert!(i.host_preflight(network()).is_ok());assert!(i.host(network()).is_err());
+        i.bridge.as_mut().unwrap().persistent_ipv4.clear();assert!(i.host_preflight(network()).is_err());
+        {let b=i.bridge.as_mut().unwrap();b.status="Up".into();b.dhcp=false;b.ipv4[0].preferred=true;}
+        assert!(i.host(network()).is_ok());
         i.bridge_members.push("01234567-89ab-cdef-0123-000000000006".into());assert!(i.host(network()).is_err());i.bridge_members.pop();
         i.bridge.as_mut().unwrap().default_route=true;assert!(i.host(network()).is_err());
         i.tap.as_mut().unwrap().description="Intel Wi-Fi".into();assert!(i.tap().is_err());
@@ -226,10 +257,10 @@ fn native_host_bridge_ethernet_round_trip(){
     assert_ne!(vm_guid,host_guid);
     // Bring both fresh test ports up BEFORE writing their IP policy. Some
     // Windows builds keep the disconnected TAP in DHCP mode regardless of
-    // Set-NetIPInterface or netsh. The handles must remain open while bridging.
-    let mut vm=mesh_l2::tap::Tap::open(&vm_guid).expect("open VM-side TAP port");
-    let mut host=mesh_l2::tap::Tap::open(&host_guid).expect("open room-side TAP port");
+    // Set-NetIPInterface or netsh. Close the handles before NDIS rebinds them.
     if std::env::var("MESHLINK_NATIVE_BRIDGE_SETUP").as_deref()==Ok("1"){
+        let mut vm=mesh_l2::tap::Tap::open(&vm_guid).expect("open VM-side TAP port");
+        let mut host=mesh_l2::tap::Tap::open(&host_guid).expect("open room-side TAP port");
         let path=std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/prepare-ethernet-bridge.ps1");
         let setup=r#"
 $ErrorActionPreference='Stop'
@@ -251,16 +282,29 @@ foreach($role in @(@{Name='MeshLink Ethernet';Guid=$tapGuid},@{Name='MeshLink VM
   Set-DnsClientServerAddress -InterfaceIndex $idx -ResetServerAddresses
   Get-NetIPInterface -InterfaceIndex $idx -PolicyStore ActiveStore | Format-Table InterfaceAlias,AddressFamily,Dhcp,RouterDiscovery | Out-Host
 }
-& $env:MESHLINK_NATIVE_BRIDGE_SCRIPT -VmAdapterGuid $vmGuid -HostIPv4 172.30.251.147 -PrefixLength 24 -Confirm:$false
 "#;
         let output=std::process::Command::new("powershell.exe")
             .args(["-NoProfile","-NonInteractive","-ExecutionPolicy","Bypass","-Command",setup])
-            .env("MESHLINK_NATIVE_BRIDGE_SCRIPT",path)
+            .env("MESHLINK_NATIVE_BRIDGE_SCRIPT",&path)
+            .output().expect("run actual bridge setup");
+        eprintln!("port preparation:\n{}\n{}",String::from_utf8_lossy(&output.stdout),String::from_utf8_lossy(&output.stderr));
+        assert!(output.status.success(),"native port IP preparation failed");
+        host.disconnect().expect("release pre-rebind room TAP");vm.disconnect().expect("release pre-rebind VM TAP");
+        drop(host);drop(vm);
+        let output=std::process::Command::new("powershell.exe")
+            .args(["-NoProfile","-NonInteractive","-ExecutionPolicy","Bypass","-Command","& $env:MESHLINK_NATIVE_BRIDGE_SCRIPT -VmAdapterGuid ([Guid]$env:MESHLINK_VM_TAP_TEST_GUID) -HostIPv4 172.30.251.147 -PrefixLength 24 -Confirm:$false"])
+            .env("MESHLINK_NATIVE_BRIDGE_SCRIPT",&path)
             .output().expect("run actual bridge setup");
         eprintln!("bridge setup:\n{}\n{}",String::from_utf8_lossy(&output.stdout),String::from_utf8_lossy(&output.stderr));
         assert!(output.status.success(),"native bridge setup failed");
     }
-    let i=inventory().expect("enumerate configured bridge");
+    let mut vm=mesh_l2::tap::Tap::open(&vm_guid).expect("reopen VM-side TAP after bridge rebind");
+    let mut host=mesh_l2::tap::Tap::open(&host_guid).expect("reopen room-side TAP after bridge rebind");
+    let deadline=Instant::now()+Duration::from_secs(20);
+    let i=loop{
+        let i=inventory().expect("enumerate configured bridge");
+        match i.host(network){Ok(_)=>break i,Err(e)=>{assert!(Instant::now()<deadline,"bridge did not activate after re-open: {e}; {i:?}");std::thread::sleep(Duration::from_millis(300));}}
+    };
     let a=i.host(network).expect("verify isolated host bridge");
     assert_eq!(normalized_guid(&a.guid).unwrap(),host_guid);
     let mut arp=mesh_l2::arp::probe(vm.mac(),"172.30.251.201".parse().unwrap()).unwrap();
@@ -360,8 +404,6 @@ fn native_host_bridge_room_round_trip(){
 fn native_remove_dedicated_bridge(){
     let vm_guid=normalized_guid(&std::env::var("MESHLINK_VM_TAP_TEST_GUID").expect("VM TAP GUID")).unwrap();
     let host_guid=normalized_guid(&std::env::var("MESHLINK_TAP_TEST_GUID").expect("room TAP GUID")).unwrap();
-    let mut vm=mesh_l2::tap::Tap::open(&vm_guid).expect("VM-side TAP");
-    let mut host=mesh_l2::tap::Tap::open(&host_guid).expect("room-side TAP");
     let i=inventory().expect("enumerate real bridge");
     let bridge=i.bridge.expect("dedicated bridge before explicit removal");
     let path=std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/remove-ethernet-bridge.ps1");
@@ -379,7 +421,15 @@ if(($before -join '|') -ne ($after -join '|')){throw 'Removal changed unrelated 
         .output().expect("native removal script");
     eprintln!("bridge removal:\n{}\n{}",String::from_utf8_lossy(&output.stdout),String::from_utf8_lossy(&output.stderr));
     assert!(output.status.success(),"native dedicated bridge removal failed");
-    let i=inventory().expect("inventory after removal");
+    let mut vm=mesh_l2::tap::Tap::open(&vm_guid).expect("reopen VM-side TAP after removal");
+    let mut host=mesh_l2::tap::Tap::open(&host_guid).expect("reopen room-side TAP after removal");
+    let deadline=std::time::Instant::now()+std::time::Duration::from_secs(15);
+    let i=loop{
+        let i=inventory().expect("inventory after removal");
+        if i.guest().is_ok()&&i.vm_lan.as_ref().is_some_and(|a|a.ipv4.iter().any(|ip|ip.ip==Ipv4Addr::new(172,30,251,147)&&ip.prefix==24&&ip.preferred)){break i;}
+        assert!(std::time::Instant::now()<deadline,"restored VM IP not active: {i:?}");
+        std::thread::sleep(std::time::Duration::from_millis(300));
+    };
     assert!(i.bridge.is_none() && i.bridge_count==0 && i.bridge_state_ok);
     assert!(i.guest().is_ok());
     let vm_adapter=i.vm_lan.expect("VM-side adapter preserved");

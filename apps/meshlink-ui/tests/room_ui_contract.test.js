@@ -13,11 +13,11 @@ get("host-portmap").checked=true;get("guest-portmap").checked=true;get("guest-re
 let room={active:false,state:"IDLE",signal_pool:[{address:"slow.example:8883",rtt_ms:91},{address:"fast.example:8883",rtt_ms:12}]},calls=[],ticks=[],copied=[];
 const savedPrefs=new Map([["meshlink.relay", ""]]);
 const storage={getItem:k=>savedPrefs.has(k)?savedPrefs.get(k):null,setItem:(k,v)=>savedPrefs.set(k,v)};
-let ethernetInventory={bridge_state_ok:true,bridge_count:1,bridge_members:["01234567-89ab-cdef-0123-456789abcdef","21234567-89ab-cdef-0123-456789abcdef"],vm_lan:{guid:"21234567-89ab-cdef-0123-456789abcdef",name:"MeshLink VM LAN",bridge_member:true},tap:{guid:"01234567-89ab-cdef-0123-456789abcdef",description:"TAP-Windows Adapter V9",bridge_member:true},bridge:{guid:"11234567-89ab-cdef-0123-456789abcdef",ipv4:[{ip:"192.168.10.147",prefix:24}]}};
+let ethernetInventory={bridge_state_ok:true,bridge_count:1,bridge_members:["01234567-89ab-cdef-0123-456789abcdef","21234567-89ab-cdef-0123-456789abcdef"],vm_lan:{guid:"21234567-89ab-cdef-0123-456789abcdef",name:"MeshLink VM LAN",bridge_member:true},tap:{guid:"01234567-89ab-cdef-0123-456789abcdef",description:"TAP-Windows Adapter V9",bridge_member:true},bridge:{guid:"11234567-89ab-cdef-0123-456789abcdef",status:"Up",ipv4:[{ip:"192.168.10.147",prefix:24,preferred:true}]}};
 const hook={};const win={confirm:()=>true,localStorage:storage,__MESHLINK_TEST__:hook,__TAURI__:{core:{invoke:async(name,args)=>{
   calls.push([name,args]);if(name==="ensure_agent_running")return {ok:true,data:{state:"READY"}};if(name==="take_pending_invite")return null;
   if(name==="prepare_ethernet_driver")return "TAP prepared";
-  if(name==="prepare_ethernet_bridge"){ethernetInventory={...ethernetInventory,bridge_count:1,bridge_members:[ethernetInventory.tap.guid,ethernetInventory.vm_lan.guid],vm_lan:{...ethernetInventory.vm_lan,bridge_member:true},tap:{...ethernetInventory.tap,bridge_member:true},bridge:{guid:"11234567-89ab-cdef-0123-456789abcdef",ipv4:[{ip:"192.168.10.147",prefix:24}]}};return "bridge prepared";}
+  if(name==="prepare_ethernet_bridge"){ethernetInventory={...ethernetInventory,bridge_count:1,bridge_members:[ethernetInventory.tap.guid,ethernetInventory.vm_lan.guid],vm_lan:{...ethernetInventory.vm_lan,bridge_member:true},tap:{...ethernetInventory.tap,bridge_member:true},bridge:{guid:"11234567-89ab-cdef-0123-456789abcdef",status:"Up",ipv4:[{ip:"192.168.10.147",prefix:24,preferred:true}]}};return "bridge prepared";}
   if(name==="probe_game_route")return {interface_alias:"sing-box",description:"Wintun",destination_prefix:"192.168.1.0/24",source_ip:"172.19.0.1",suspected_proxy_route:true,tun_adapters:["sing-box"],proxy_processes:["v2rayN"]};
   if(name==="check_update")return {current:"0.4.0",latest:"v0.5.0",available:true};
   if(name==="probe_managed_relay")return {protocol:"MLR1-WSS",version:1,elapsed_ms:45};
@@ -131,6 +131,12 @@ vm.createContext(context);vm.runInContext(app,context);
   hook.chooseMode("ethernet");
   assert(!get("room-ethernet-fields").classList.contains("hidden"));assert(get("room-custom-fields").classList.contains("hidden"));
   get("ethernet-cidr").value="192.168.10.0/24";get("ethernet-host").value="192.168.10.147";get("ethernet-pool-start").value="192.168.10.200";get("ethernet-pool-end").value="192.168.10.230";
+  // Disconnected bridge must have the exact persisted IPv4; the agent
+  // checks active DHCP/DAD again once its TAP is opened.
+  ethernetInventory.bridge={guid:bridgeGuid,status:"Disconnected",dhcp:true,persistent_ipv4:[]};
+  const beforeRoom=calls.filter(([n,a])=>n==="ipc_request"&&a.cmd==="CreateEthernetRoom").length;
+  await hook.startRoom("host");assert.equal(calls.filter(([n,a])=>n==="ipc_request"&&a.cmd==="CreateEthernetRoom").length,beforeRoom);
+  ethernetInventory.bridge.persistent_ipv4=[{ip:"192.168.10.147",prefix:24}];
   await hook.startRoom("host");const l2=calls.find(([n,a])=>n==="ipc_request"&&a.cmd==="CreateEthernetRoom")[1].payload.options;
   assert.equal(l2.tap_guid,"01234567-89ab-cdef-0123-456789abcdef");assert.equal(l2.pool_end,"192.168.10.230");assert(!("short_code" in l2));
   assert(get("room-subtitle").textContent.includes("二层网桥"));assert(!get("room-ethernet-panel").classList.contains("hidden"));await hook.leaveRoom();
