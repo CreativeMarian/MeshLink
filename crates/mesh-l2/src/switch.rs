@@ -26,10 +26,11 @@ pub struct Switch {
     learned: HashMap<Key, Entry>,
     // Guests have a single pinned NIC MAC, across VLANs, until leaving.
     guests: HashMap<PortId, Mac>,
+    last_expire: Option<Instant>,
 }
 impl Default for Switch {
     fn default() -> Self {
-        Self { ports: BTreeSet::from([HOST]), learned: HashMap::new(), guests: HashMap::new() }
+        Self { ports: BTreeSet::from([HOST]), learned: HashMap::new(), guests: HashMap::new(), last_expire: None }
     }
 }
 impl Switch {
@@ -48,6 +49,7 @@ impl Switch {
     }
     pub fn expire(&mut self, now: Instant) {
         self.learned.retain(|_, entry| now.saturating_duration_since(entry.last) < MAC_TTL);
+        self.last_expire=Some(now);
     }
     /// Return output port IDs; application forwards the original bytes unchanged.
     /// No forwarding back to ingress. Block STP/EAPOL/LLDP control MACs.
@@ -56,7 +58,7 @@ impl Switch {
         if !self.ports.contains(&port) { return Err(SwitchError::UnknownPort); }
         let frame = Frame::parse(bytes).map_err(SwitchError::Frame)?;
         if frame::link_local_control(frame.destination) { return Ok(vec![]); }
-        self.expire(now);
+        if self.last_expire.is_none_or(|t|now.saturating_duration_since(t)>=Duration::from_secs(1)){self.expire(now);}
         // Keep all remote single-NIC pins exclusive even after forwarding aging.
         if self.guests.iter().any(|(&owner, &mac)| owner != port && mac == frame.source) {
             return Err(SwitchError::SourceConflict);

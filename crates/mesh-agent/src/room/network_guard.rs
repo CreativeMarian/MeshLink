@@ -260,6 +260,19 @@ mod tests{
     fn adapter(index:u32,name:&str,description:&str)->Adapter{
         Adapter{index,guid:format!("guid-{index}"),name:name.into(),description:description.into(),up:true}
     }
+    #[test]
+    fn tap_requires_matching_driver_guid_and_no_default_route(){
+        let mut s=baseline();
+        s.adapters.push(adapter(20,"MeshLink Lab TAP","TAP-Windows Adapter V9"));
+        let guid=s.adapters.last().unwrap().guid.clone();
+        assert!(NetworkGuard::from_tap_snapshot("MeshLink Lab TAP",&guid,s.clone(),false).is_ok());
+        assert!(NetworkGuard::from_tap_snapshot("MeshLink Lab TAP","different",s.clone(),false).is_err());
+        let mut bad=s.clone();
+        bad.adapters.last_mut().unwrap().description="Intel Ethernet".into();
+        assert!(NetworkGuard::from_tap_snapshot("MeshLink Lab TAP",&guid,bad,false).is_err());
+        s.routes.push(Route{index:20,alias:"MeshLink Lab TAP".into(),prefix:"0.0.0.0/0".into(),next:"10.77.0.1".into(),metric:1});
+        assert!(NetworkGuard::from_tap_snapshot("MeshLink Lab TAP",&guid,s,false).is_err());
+    }
     fn baseline()->Snapshot{
         Snapshot{
             adapters:vec![adapter(4,"Ethernet","Intel Ethernet"),adapter(7,"Wi-Fi","Wireless LAN"),adapter(9,"vEthernet","Hyper-V Virtual Ethernet Adapter")],
