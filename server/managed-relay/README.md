@@ -17,7 +17,8 @@
 
 - `node protocol.test.mjs` 验证地址、帧边界、源 ID 重写与隔离所需的协议字段。
 - Windows CI 运行 loopback Node WebSocket fixture 与完整 MeshLink Room 测试：人为禁用 IPv4/IPv6 UDP，验证两个用户经中继加入、双向 IP 数据包、恢复 UDP 后自动切回直连且 IP 不变。实际 Cloudflare HTTPS/TLS、不同运营商、代理和真实桥接 VM 必须在部署后追加验证。
-- `/health` 只证明服务版本，不证明房间数据通道可用。真实的双向 Noise 握手和游戏数据是最终验收标准。
+- 本地模拟真实 Durable Object：`npm install --no-save --no-package-lock miniflare@5.20261217.1`，再执行 `node worker.integration.test.mjs`（仅测试，不需 Cloudflare 登录）。
+- 公网服务部署后运行 `node check-live.mjs https://实际部署域名`（Node 22+），实测 TLS、WebSocket 双向转发、心跳和跨房间隔离。`/health` 只证明服务版本，不证明房间数据通道可用。实际跨网 Noise 握手和游戏数据是最终验收标准。
 - 托管服务存在请求/消息及其他资源配额，并非无限带宽；高频或多人游戏必须实测延迟、吞吐和额度。若配额或区域网络可达性不适合游戏，可继续使用现有专用 TCP 中继或同协议自建 WSS 服务。没有验证过的公开中继地址不会被预填。
 
 官方文档：<https://developers.cloudflare.com/durable-objects/best-practices/websockets/>、<https://developers.cloudflare.com/workers/ci-cd/builds/>。

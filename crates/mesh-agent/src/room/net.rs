@@ -15,8 +15,7 @@ struct Traffic{sent_v4:u64,sent_v6:u64,rx_v4:u64,rx_v6:u64,peer_rx_v4:u64,peer_r
 struct PendingStun { server:SocketAddr, started:Instant, next:Instant, attempts:u8 }
 const STUN_DEADLINE:Duration=Duration::from_secs(3);
 #[cfg(windows)]
-pub(super) fn pin_socket(socket:&UdpSocket,index:u32,v6:bool)->io::Result<()>{
-    use std::os::windows::io::AsRawSocket;
+pub(super) fn pin_socket<S:std::os::windows::io::AsRawSocket+?Sized>(socket:&S,index:u32,v6:bool)->io::Result<()>{
     #[link(name="Ws2_32")]
     extern "system"{
         fn setsockopt(s:usize,level:i32,optname:i32,optval:*const u8,optlen:i32)->i32;
@@ -29,7 +28,7 @@ pub(super) fn pin_socket(socket:&UdpSocket,index:u32,v6:bool)->io::Result<()>{
     if result==0{Ok(())}else{Err(io::Error::from_raw_os_error(unsafe{WSAGetLastError()}))}
 }
 #[cfg(not(windows))]
-pub(super) fn pin_socket(_socket:&UdpSocket,_index:u32,_v6:bool)->io::Result<()>{Err(io::Error::new(io::ErrorKind::Unsupported,"Windows only"))}
+pub(super) fn pin_socket<S:?Sized>(_socket:&S,_index:u32,_v6:bool)->io::Result<()>{Err(io::Error::new(io::ErrorKind::Unsupported,"Windows only"))}
 
 pub struct UdpPair {
     relay:Option<relay::Client>,

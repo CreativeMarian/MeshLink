@@ -7,14 +7,22 @@ use url::Url;
 const MAX_BODY:usize=256*1024;
 const IO:Duration=Duration::from_millis(800);
 #[derive(Clone,Debug)]
-pub(super) struct Igd{gateway:Ipv4Addr,control:Url,service:String,local:Ipv4Addr,description:String}
+pub(super) struct Igd{gateway:Ipv4Addr,control:Url,service:String,local:Ipv4Addr,index:Option<u32>,description:String}
 fn local_url(url:&Url,gateway:Ipv4Addr)->bool{
     url.scheme()=="http"&&url.host_str().and_then(|h|h.parse::<Ipv4Addr>().ok())==Some(gateway)&&url.username().is_empty()&&url.password().is_none()&&url.fragment().is_none()
 }
-fn http(url:&Url,gateway:Ipv4Addr,method:&str,soap:Option<(&str,&str)>)->io::Result<(u16,String)>{
+fn http(url:&Url,gateway:Ipv4Addr,local:Ipv4Addr,index:Option<u32>,method:&str,soap:Option<(&str,&str)>)->io::Result<(u16,String)>{
     if !local_url(url,gateway){return Err(invalid());}
     let port=url.port_or_known_default().ok_or_else(invalid)?;
-    let mut socket=TcpStream::connect_timeout(&SocketAddr::new(gateway.into(),port),IO)?;
+    let mut socket:TcpStream=if let Some(index)=index{
+        // UPnP SOAP must follow the same physical adapter as SSDP. Binding
+        // only the source IP is not enough when TUN installs competing routes.
+        let socket=socket2::Socket::new(socket2::Domain::IPV4,socket2::Type::STREAM,Some(socket2::Protocol::TCP))?;
+        socket.bind(&SocketAddr::new(local.into(),0).into())?;
+        super::pin_socket(&socket,index,false)?;
+        socket.connect_timeout(&SocketAddr::new(gateway.into(),port).into(),IO)?;
+        socket.into()
+    }else{TcpStream::connect_timeout(&SocketAddr::new(gateway.into(),port),IO)?};
     socket.set_read_timeout(Some(IO))?;socket.set_write_timeout(Some(IO))?;
     let path=if let Some(q)=url.query(){format!("{}?{q}",url.path())}else{url.path().to_owned()};
     let mut request=format!("{method} {path} HTTP/1.0\r\nHost: {gateway}:{port}\r\nConnection: close\r\n");
@@ -68,9 +76,9 @@ impl Igd{
         let deadline=Instant::now()+Duration::from_millis(1600);let mut seen=Vec::new();let mut buf=[0u8;8192];
         while Instant::now()<deadline{match socket.recv_from(&mut buf){Ok((n,src)) if src.ip()==std::net::IpAddr::V4(gateway)=>{
             let Some(url)=location(&buf[..n],gateway)else{continue;};if seen.contains(&url){continue;}seen.push(url.clone());
-            if let Ok((200,xml))=http(&url,gateway,"GET",None){if let Some((control,service))=service(&xml,&url,gateway){
+            if let Ok((200,xml))=http(&url,gateway,local,Some(index),"GET",None){if let Some((control,service))=service(&xml,&url,gateway){
                 let description=format!("MeshLink-{}",nonce.iter().map(|b|format!("{b:02x}")).collect::<String>());
-                return Ok(Self{gateway,control,service,local,description});
+                return Ok(Self{gateway,control,service,local,index:Some(index),description});
             }}
         },Ok(_)=>{},Err(e) if matches!(e.kind(),io::ErrorKind::TimedOut|io::ErrorKind::WouldBlock)=>{},Err(e)=>return Err(e)}}
         Err(io::Error::new(io::ErrorKind::TimedOut,"未发现物理网关的 UPnP IGD 服务"))
@@ -78,7 +86,7 @@ impl Igd{
     fn action(&self,name:&str,args:&str)->io::Result<(u16,String)>{
         let action=format!("{}#{name}",self.service);
         let body=format!("<?xml version=\"1.0\"?><s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\" s:encodingStyle=\"http://schemas.xmlsoap.org/soap/encoding/\"><s:Body><u:{name} xmlns:u=\"{}\">{args}</u:{name}></s:Body></s:Envelope>",self.service);
-        http(&self.control,self.gateway,"POST",Some((&action,&body)))
+        http(&self.control,self.gateway,self.local,self.index,"POST",Some((&action,&body)))
     }
     fn external(&self)->io::Result<Ipv4Addr>{let (code,xml)=self.action("GetExternalIPAddress","")?;if code!=200{return Err(invalid());}xml_field(&xml,b"NewExternalIPAddress").and_then(|s|s.parse().ok()).ok_or_else(invalid)}
     fn key(port:u16)->String{format!("<NewRemoteHost></NewRemoteHost><NewExternalPort>{port}</NewExternalPort><NewProtocol>UDP</NewProtocol>")}
@@ -109,4 +117,33 @@ impl Igd{
 mod tests{
     use super::*;
     #[test]fn discovery_only_gateway(){let gw=Ipv4Addr::new(192,168,1,1);let url=Url::parse("http://192.168.1.1:5000/root.xml").unwrap();assert!(location(b"HTTP/1.1 200 OK\r\nLOCATION: http://192.168.1.1:5000/root.xml\r\n",gw).is_some());assert!(location(b"HTTP/1.1 200 OK\r\nLOCATION: http://192.168.1.2/other.xml\r\n",gw).is_none());let xml="<root><service><serviceType>urn:schemas-upnp-org:service:WANIPConnection:1</serviceType><controlURL>/upnp/control</controlURL></service></root>";assert_eq!(service(xml,&url,gw).unwrap().0.as_str(),"http://192.168.1.1:5000/upnp/control");assert_eq!(xml_field("<x:Fault><x:errorCode>714</x:errorCode></x:Fault>",b"errorCode").as_deref(),Some("714"));}
+    #[test]
+    fn finite_mapping_and_owned_release_against_fake_igd(){
+        use std::{net::TcpListener,thread};
+        let server=TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint=server.local_addr().unwrap();
+        let fake=thread::spawn(move||{
+            let mut active=false;
+            // External IP, existing-entry check, add, ownership check, delete.
+            for _ in 0..5{
+                let (mut socket,_)=server.accept().unwrap();socket.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+                let mut reader=BufReader::new(socket.try_clone().unwrap());let mut headers=String::new();
+                loop{let mut line=String::new();reader.read_line(&mut line).unwrap();if line.trim().is_empty(){break;}headers.push_str(&line);}
+                let len=headers.lines().find_map(|s|s.strip_prefix("Content-Length: ")).unwrap().parse::<usize>().unwrap();let mut bytes=vec![0;len];reader.read_exact(&mut bytes).unwrap();let body=String::from_utf8(bytes).unwrap();
+                let (status,response)=if headers.contains("#GetExternalIPAddress"){
+                    ("200 OK","<NewExternalIPAddress>8.8.8.8</NewExternalIPAddress>")
+                }else if headers.contains("#GetSpecificPortMappingEntry"){
+                    if active{("200 OK","<NewInternalClient>127.0.0.1</NewInternalClient><NewInternalPort>51999</NewInternalPort><NewPortMappingDescription>MeshLink-test</NewPortMappingDescription>")}
+                    else{("500 Internal Server Error","<errorCode>714</errorCode>")}
+                }else if headers.contains("#AddPortMapping"){
+                    assert!(body.contains("<NewLeaseDuration>180</NewLeaseDuration>"));assert!(body.contains("<NewInternalPort>51999</NewInternalPort>"));assert!(!active);active=true;("200 OK","")
+                }else{assert!(headers.contains("#DeletePortMapping"));assert!(active);active=false;("200 OK","")};
+                write!(socket,"HTTP/1.0 {status}\r\nContent-Length: {}\r\n\r\n{response}",response.len()).unwrap();
+            }
+            assert!(!active);
+        });
+        let router=Igd{gateway:Ipv4Addr::LOCALHOST,control:Url::parse(&format!("http://{endpoint}/control")).unwrap(),service:"urn:schemas-upnp-org:service:WANIPConnection:1".into(),local:Ipv4Addr::LOCALHOST,index:None,description:"MeshLink-test".into()};
+        let mapped=router.map(51999,51999,180).unwrap();assert_eq!(mapped,"8.8.8.8:51999".parse().unwrap());router.release(51999,51999).unwrap();fake.join().unwrap();
+    }
+
 }
