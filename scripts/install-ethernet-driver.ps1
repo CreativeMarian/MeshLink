@@ -51,29 +51,26 @@ try{
     $tapctl=@(Get-ChildItem -LiteralPath $extract -Recurse -Force -File -Filter 'tapctl.exe')
     if($tapctl.Count -ne 1){throw 'Could not uniquely locate vendor tapctl in extracted MSI'}
     Assert-OpenVPNSignature $tapctl[0].FullName
-    # Match the exact hardware ID rather than importing every VPN driver's INF.
-    # Some MSI driver merge modules are extracted as CABs rather than loose
-    # files. Expand only vendor-signed MSI contents into temporary directories.
-    $cabs=@(Get-ChildItem -LiteralPath $extract -Recurse -Force -File -Filter '*.cab')
-    foreach($cab in $cabs){
-        $dest=Join-Path $extract ('cab-'+[Guid]::NewGuid().ToString('N'))
-        New-Item -ItemType Directory -Path $dest | Out-Null
-        & "$env:SystemRoot\System32\expand.exe" $cab.FullName '-F:*' $dest | Out-Host
-        if($LASTEXITCODE -ne 0){throw 'Vendor cabinet extraction failed'}
-    }
-    $allInf=@(Get-ChildItem -LiteralPath $extract -Recurse -Force -File -Filter '*.inf')
-    # TAP-Windows INF versions use either tap0901 or ROOT\tap0901 as
-    # the exact hardware ID in the Models section.
+    # Administrative MSI extraction intentionally provides tapctl only. The
+    # upstream TAP-Windows6 release also provides the signed driver package
+    # as a standalone Windows 10/11 archive. Download that official asset
+    # separately rather than installing the entire OpenVPN product.
+    $driverUri='https://github.com/OpenVPN/tap-windows6/releases/download/9.27.0/dist.win10.zip'
+    $zip=Join-Path $work 'tap-windows6.zip'
+    $driver=Join-Path $work 'driver'
+    Invoke-WebRequest -UseBasicParsing -Uri $driverUri -OutFile $zip -TimeoutSec 120 -MaximumRedirection 5
+    if((Get-Item -LiteralPath $zip).Length -lt 10KB -or (Get-Item -LiteralPath $zip).Length -gt 50MB){throw 'Unexpected TAP archive size'}
+    # Windows catalog signature and PnP package integrity are both checked below.
+    Expand-Archive -LiteralPath $zip -DestinationPath $driver
+    $allInf=@(Get-ChildItem -LiteralPath $driver -Recurse -Force -File -Filter '*.inf')
     $inf=@($allInf | Where-Object {
+        $_.FullName -match '(?i)[\\/](?:amd64|x64)[\\/]' -and
         (Get-Content -LiteralPath $_.FullName -Raw) -match '(?im)^\s*[^;\r\n]+?=\s*[^,\r\n]+,\s*(?:root\\)?tap0901\s*(?:[,;\r\n]|$)'
     })
     if($inf.Count -ne 1){
-        Write-Host "Extracted file names: $((Get-ChildItem -LiteralPath $extract -Recurse -Force -File | Select-Object -ExpandProperty Name) -join ', ')"
-        Write-Host "Extracted INF files: $($allInf.Name -join ', ')"
-        foreach($file in $allInf){
-            Select-String -LiteralPath $file.FullName -Pattern 'tap0901' | ForEach-Object {Write-Host "$($file.Name): $($_.Line.Trim())"}
-        }
-        throw 'Could not uniquely identify TAP-Windows6 INF'
+        Write-Host "Extracted INF files: $($allInf.FullName -join ', ')"
+        foreach($file in $allInf){Select-String -LiteralPath $file.FullName -Pattern 'tap0901' | ForEach-Object {Write-Host "$($file.Name): $($_.Line.Trim())"}}
+        throw 'Could not uniquely identify x64 TAP-Windows6 INF'
     }
     $catalogName=@([regex]::Matches((Get-Content -LiteralPath $inf[0].FullName -Raw),'(?im)^\s*CatalogFile(?:\.NTamd64)?\s*=\s*([a-z0-9._-]+\.cat)\s*(?:;[^\r\n]*)?$') | ForEach-Object {$_.Groups[1].Value} | Select-Object -Unique)
     if($catalogName.Count -ne 1){throw 'TAP driver INF does not declare a unique catalog'}
