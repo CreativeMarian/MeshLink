@@ -35,13 +35,16 @@ struct IpInterface { index:u32, family:String, metric:u32, dhcp:String, automati
 #[derive(Clone,Debug,Deserialize,PartialEq,Eq)]
 struct Dns { index:u32, family:String, servers:Vec<String> }
 
-fn looks_tun(a:&Adapter)->bool {
-    let name=a.name.to_ascii_lowercase();
-    let desc=a.description.to_ascii_lowercase();
-    ["wintun","sing-box","mihomo","clash","v2ray","wireguard","warp tunnel","tailscale","openvpn","tap-windows","tun2socks"]
-        .iter().any(|s|name.contains(s)||desc.contains(s))
-        || name=="tun" || name.starts_with("tun-")
+/// Windows proxy adapters use inconsistent names, e.g. sing-box, sing_box,
+/// singbox_tun, TUN-1, and Wintun. Normalize separators before matching.
+pub(super) fn proxy_adapter_name(raw:&str)->bool{
+    let lower=raw.to_ascii_lowercase();
+    let compact:String=lower.chars().filter(|c|c.is_ascii_alphanumeric()).collect();
+    ["wintun","singbox","mihomo","clash","v2ray","wireguard","warptunnel","tailscale","openvpn","tapwindows","tun2socks","nekoray","hiddify"]
+        .iter().any(|needle|compact.contains(needle))
+        || lower.split(|c:char|!c.is_ascii_alphanumeric()).any(|part|part=="tun"||part.strip_prefix("tun").is_some_and(|tail|!tail.is_empty()&&tail.bytes().all(|b|b.is_ascii_digit())))
 }
+fn looks_tun(a:&Adapter)->bool{proxy_adapter_name(&a.name)||proxy_adapter_name(&a.description)}
 fn owned(a:&Adapter,name:&str)->bool{a.name.eq_ignore_ascii_case(name)}
 fn snapshot()->Result<Snapshot,String>{
     let raw=super::bridge::powershell(r#"
@@ -273,6 +276,19 @@ mod tests{
         assert!(NetworkGuard::from_snapshot("MeshLink",broken).is_err());
         s.adapters[3].up=false;assert!(!NetworkGuard::from_snapshot("MeshLink",s.clone()).unwrap().uplink_policy().pin);
         s.adapters.push(adapter(13,"MeshLink","Intel Ethernet"));assert!(NetworkGuard::from_snapshot("MeshLink",s).is_err());
+    }
+    #[test]fn log_repro_singbox_tun_is_not_a_physical_uplink(){
+        let mut s=baseline();
+        s.adapters.push(adapter(44,"singbox_tun","Virtual Network Adapter"));
+        s.addresses.push(Address{index:44,ip:"172.18.0.1".into(),prefix:30});
+        s.routes.push(Route{index:44,alias:"singbox_tun".into(),prefix:"0.0.0.0/0".into(),next:"172.18.0.2".into(),metric:0});
+        s.ip_interfaces.push(IpInterface{index:44,family:"IPv4".into(),metric:0,dhcp:"Disabled".into(),automatic_metric:"Disabled".into()});
+        s.proxy_processes=vec!["sing-box".into(),"v2rayN".into(),"xray".into()];s.system_proxy=true;
+        let guard=NetworkGuard::from_snapshot("MeshLink",s.clone()).unwrap();let policy=guard.uplink_policy();
+        assert!(policy.pin);assert_eq!(policy.v4,Some(4));assert_eq!(policy.gateway_v4,Some("192.168.10.1".parse().unwrap()));
+        assert!(policy.excluded.contains(&"172.18.0.1".parse().unwrap()));assert!(!policy.allowed.contains(&"172.18.0.1".parse().unwrap()));assert!(guard.check_lan(44).is_err());
+        for name in ["singbox_tun","sing_box","Sing-Box","TUN-1","Wintun","tun1"]{assert!(proxy_adapter_name(name),"{name}");}
+        assert!(!proxy_adapter_name("Intel Ethernet Controller"));assert!(!proxy_adapter_name("WLAN"));
     }
     #[test]fn proxy_process_without_tun_still_selects_real_default_route(){
         let mut s=baseline();s.system_proxy=true;s.env_proxy=true;s.proxy_processes.push("v2rayN".into());

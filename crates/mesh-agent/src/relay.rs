@@ -107,7 +107,7 @@ pub struct Client{
 }
 impl Client{
     pub fn start(address:String,secret:[u8;32],id:&str)->Self{
-        let id=node(id);let room=token(&secret);let (tx,outgoing)=mpsc::sync_channel(QUEUE);let (incoming,rx)=mpsc::sync_channel(QUEUE);
+        let id=node(id);let room=token(&secret);let (tx,mut outgoing)=mpsc::sync_channel(QUEUE);let (incoming,rx)=mpsc::sync_channel(QUEUE);
         let online=Arc::new(AtomicBool::new(false));let stop=Arc::new(AtomicBool::new(false));
         let (live,quit)=(online.clone(),stop.clone());
         let worker=thread::spawn(move||{
@@ -125,7 +125,7 @@ impl Client{
                     live.store(true,Ordering::Release);
                     let stopped=AtomicBool::new(false);
                     thread::scope(|scope|{
-                        let flag=&stopped;let quit=&quit;let outgoing=&outgoing;
+                        let flag=&stopped;let quit=&quit;let outgoing=&mut outgoing;
                         scope.spawn(move||{
                             let mut last=Instant::now();
                             while !flag.load(Ordering::Acquire)&&!quit.load(Ordering::Acquire){

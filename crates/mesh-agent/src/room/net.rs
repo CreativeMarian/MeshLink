@@ -95,6 +95,15 @@ impl UdpPair {
                     }
                 }
             }
+            // Some proxy DNS servers suppress AAAA. These last-observed public
+            // STUN endpoints are probes only, never advertised as peer addresses.
+            // DNS results always win; actual responses determine reachability.
+            if v6.is_some()&&!servers.iter().any(SocketAddr::is_ipv6){
+                for fallback in ["[2606:4700:49::]:3478","[2001:4860:4864:5:8000::1]:19302"]{
+                    if let Ok(a)=fallback.parse(){servers.push(a);}
+                }
+                if let Some(t)=trace{t.warn("STUN_IPV6_DNS_FALLBACK","DNS 未返回 IPv6 STUN 地址，尝试最近实测过的备用地址；仅验证真实响应");}
+            }
         }
         servers.retain(|a|if a.is_ipv6(){v6.is_some()}else{v4.is_some()});
         let mut this=Self{relay:None,mapping:None,mapping_enabled:false,v4,v6,hosts:vec![],loopback,room_networks:vec![],policy:policy.cloned(),traffic:RefCell::new(Traffic::default()),#[cfg(test)] faults:None,servers,pending:HashMap::new(),mapped:HashMap::new(),stun_timeouts:0,stun_responses:0};
@@ -142,7 +151,7 @@ impl UdpPair {
         }else if let Ok(ifaces)=local_ip_address::list_afinet_netifas(){
             for (name,ip) in ifaces{
                 let name=name.to_lowercase();
-                if name.contains("meshlink")||name.contains("wintun")||name.contains("loopback")||["v2ray","sing-box","mihomo","clash"].iter().any(|s|name.contains(s))||ip.is_loopback(){continue;}
+                if name.contains("meshlink")||name.contains("loopback")||super::network_guard::proxy_adapter_name(&name)||ip.is_loopback(){continue;}
                 // Do not feed the room's own overlay subnet back into its UDP transport.
                 if matches!(ip,IpAddr::V4(v) if self.room_networks.iter().any(|&(net,prefix)|super::wire::same_net(v,net,prefix))){continue;}
                 if let Some(port)=if ip.is_ipv6(){p6}else{p4}{

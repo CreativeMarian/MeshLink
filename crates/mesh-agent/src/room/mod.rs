@@ -747,6 +747,9 @@ fn run_guest(mut net:UdpPair,invite:Invite,preferred:Option<Ipv4Addr>,identity:A
         if g.ready&&g.seen.elapsed()<RECONNECT_AFTER&&g.paths.active().is_some(){last_ready=Some(now);}
         if let Err(e)=connection_deadline(start,last_ready,now){
             let mut detail=if last_ready.is_some(){e}else{join_failure(g.offer_received,g.channel.is_some(),g.local.is_some(),!bus.online().is_empty(),g.candidates.len())};
+            if last_ready.is_none()&&g.channel.is_none()&&net.relay_enabled(){
+                detail.push_str(if net.relay_online(){"；备用 TCP 中继已注册但未完成房主握手，请确认两端连接同一中继"}else{"；备用 TCP 中继不可达，请确认公网地址、TCP 端口及 HTTP CONNECT 代理"});
+            }
             if last_ready.is_none()&&g.channel.is_none()&&net.no_peer_datagrams(){
                 detail.push_str("；本机未收到任何非 STUN UDP 数据，请结合房主日志确认实际网络出口、ISP/路由器及防火墙是否允许双向 UDP");
             }

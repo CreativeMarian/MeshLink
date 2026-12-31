@@ -92,7 +92,7 @@
   </div>
 </section>
 <section id="view-join" class="view">
-  <div class="room-header"><div><h1>加入房间</h1><p>输入房主提供的 8 位码，由房主分配或确认 IP。</p></div></div>
+  <div class="room-header"><div><h1>加入房间</h1><p>输入 8 位连接码即可加入，无需房主手动同意；房主后台自动分配或检查 IP。</p></div></div>
   <div class="create-room-grid">
     <article class="glass-panel join-panel">
       <div class="form-heading"><span class="launch-icon join-icon enter-symbol" aria-hidden="true"></span><h2>房间连接码</h2></div><textarea id="room-join-code" aria-label="房间连接码" class="room-textarea" rows="2" maxlength="8192" autocomplete="off" spellcheck="false" placeholder="例如 01234567，或备用邀请链接"></textarea><p class="field-help">支持 8 位数字和完整备用邀请链接。</p>
@@ -105,7 +105,7 @@
       </div></details>
       <button id="room-join" type="button" class="btn btn-primary">加入房间</button>
     </article>
-    <article class="glass-panel connection-explanation join-explanation"><h2>连接前确认</h2><ol class="join-steps"><li><strong>获取连接码</strong><p>房主需要保持在线，将 8 位连接码或备用邀请链接发送给你。</p></li><li><strong>分配 IP</strong><p>建议自动获取；手动设置必须属于房主网段并且是空闲地址。</p></li><li><strong>启动游戏</strong><p>连接成功后，按房主选定的模式填写游戏服务端 IP。若本机真实网段重叠，可请房主尝试真实 LAN 路由。</p></li></ol><button id="guide-join" class="btn btn-secondary">查看加入房间教程</button></article>
+    <article class="glass-panel connection-explanation join-explanation"><h2>连接前确认</h2><ol class="join-steps"><li><strong>获取连接码</strong><p>房主保持在线即可，收到 8 位连接码后直接加入，不需要房主手动审批。</p></li><li><strong>分配 IP</strong><p>建议自动获取；手动设置必须属于房主网段并且是空闲地址。</p></li><li><strong>启动游戏</strong><p>连接成功后，按房主选定的模式填写游戏服务端 IP。若本机真实网段重叠，可请房主尝试真实 LAN 路由。</p></li></ol><button id="guide-join" class="btn btn-secondary">查看加入房间教程</button></article>
   </div>
 </section>
 <section id="view-room" class="view">

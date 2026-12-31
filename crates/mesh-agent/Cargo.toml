@@ -1,5 +1,6 @@
 [package]
 name = "mesh-agent"
+default-run = "mesh-agent"
 version.workspace = true
 edition.workspace = true
 
