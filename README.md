@@ -37,7 +37,7 @@ MeshLink 的房主程序运行在 Windows 宿主机，远程成员运行 Windows
 
 ## 软件界面
 
-界面基于 v0.4.0 验证基线的实际客户端 UI 渲染；示例房间数据仅用于展示界面，不代表实时网络状态。
+以下为 v0.4.0 正式构建中使用 Windows Edge 渲染的真实客户端界面；示例房间数据仅用于展示界面，不代表实时网络状态。
 
 ### 首页 · 创建与加入
 
@@ -54,6 +54,20 @@ MeshLink 的房主程序运行在 Windows 宿主机，远程成员运行 Windows
 <summary>查看房间仪表盘</summary>
 
 ![MeshLink 房间、成员 IP 及连接路径](docs/images/room.png)
+
+</details>
+
+<details>
+<summary>查看内置使用教程</summary>
+
+![MeshLink 内置教程](docs/images/guide.png)
+
+</details>
+
+<details>
+<summary>查看更新检查与软件设置</summary>
+
+![MeshLink 设置](docs/images/settings.png)
 
 </details>
 
@@ -215,7 +229,7 @@ flowchart TD
 
 **是不是所有端口都能用？** 无需配置逐端口映射，客户端主动发起的 TCP、UDP 连接按真实目标 IP 和端口转发，另支持实际 ICMP Echo。目标必须可被宿主访问、监听并允许连接。任意 IP 协议、VM 主动回连及完整二层广播不属于默认免配置能力。
 
-**能自动搜到所有局域网房间吗？** 独立虚拟局域网支持房间内尽力广播/组播；v0.4.0 新增可选的指定 UDP 端口广播查询代理，但不透传真实物理网卡的完整二层广播、ARP/DHCP。虚拟机游戏建议直接填写服务端 IP；完整 Ethernet 二层网桥另行开发。
+**能自动搜到所有局域网房间吗？** 独立虚拟局域网支持房间内尽力广播/组播；v0.4.0 新增可选的指定 UDP 端口广播查询代理，但不透传真实物理网卡的完整二层广播、ARP/DHCP。虚拟机游戏建议直接填写服务端 IP；完整 Ethernet 二层网桥在[独立开发分支](https://github.com/CreativeMarian/MeshLink/tree/codex/l2-ethernet-bridge)继续开发，当前尚未纳入正式版。
 
 **它是唯一能够访问异地虚拟机内网 IP 的工具吗？** 不是。Tailscale 的 [Subnet routers](https://tailscale.com/kb/1019/subnets) 和 SoftEther 的 [Local Bridges](https://www.softether.org/4-docs/1-manual/3/3.6_Local_Bridges) 等方案也具有访问实际 LAN 或桥接网络的能力。Tailscale 的子网路由同样允许在目标虚拟机不安装客户端的情况下访问其内网 IP。MeshLink 的差异化定位不是独占这种网络技术，而是将组网收敛到 Windows 宿主建房、八位随机码加入、自定义同网段 IP 与目标设备默认免配置的操作流程，面向游戏、小型团队及临时项目演示。
 
