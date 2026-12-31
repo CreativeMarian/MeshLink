@@ -1235,6 +1235,40 @@ mod tests {
         let stdout=child.stdout.take().unwrap();let _fixture=Fixture(child);let mut line=String::new();BufReader::new(stdout).read_line(&mut line).unwrap();
         let port=line.trim().parse::<u16>().expect("fixture port");relay_roundtrip(format!("ws://127.0.0.1:{port}"));
     }
+    #[cfg(windows)]
+    #[test]
+    fn ethernet_room_websocket_relay_to_direct(){
+        use crate::overlay::EthernetMock;
+        use std::{io::{BufRead,BufReader},process::{Command,Stdio}};
+        let script=std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../server/managed-relay/local-fixture.mjs");
+        let mut child=Command::new("node").arg(script).stdout(Stdio::piped()).spawn().expect("start local WS fixture");
+        struct Fixture(std::process::Child);
+        impl Drop for Fixture{fn drop(&mut self){let _=self.0.kill();let _=self.0.wait();}}
+        let stdout=child.stdout.take().unwrap();let _fixture=Fixture(child);
+        let mut line=String::new();BufReader::new(stdout).read_line(&mut line).unwrap();
+        let port=line.trim().parse::<u16>().expect("fixture port");
+        let pool=Arc::new(SignalPool::new(PathBuf::new(),false));
+        let host=RoomService::new(pool.clone());let guest=RoomService::new(pool);
+        let mh=EthernetMock::default();let mg=EthernetMock::default();
+        let backend=|m:&EthernetMock|->Overlay{Arc::new(Mutex::new(Box::new(m.clone())))};
+        host.faults.store(3,Ordering::Release);guest.faults.store(3,Ordering::Release);
+        host.create_ethernet_smart("10.78.0.0/24","10.78.0.1".parse().unwrap(),identity("ethernet-relay-host"),
+            backend(&mh),"Mock".into(),vec![],false,true,false,Some(format!("ws://127.0.0.1:{port}"))).unwrap();
+        until(||host.status().code.is_some()&&host.status().relay_online);
+        guest.join(&host.status().code.unwrap(),identity("ethernet-relay-guest"),backend(&mg),"Mock".into(),vec![],false,true).unwrap();
+        until(||guest.status().state=="CONNECTED"&&guest.status().path=="TCP 中继"&&host.status().members.len()==2);
+        let ip=guest.status().local_ip;
+        let gm=[2,0,0,0,0,77];let vm=[2,0,0,0,0,88];
+        let mut request=vec![255;6];request.extend(gm);request.extend([0x08,0x06]);request.extend([3;28]);
+        mg.outgoing(request.clone());until(||mh.incoming().contains(&request));
+        let mut reply=gm.to_vec();reply.extend(vm);reply.extend([0x86,0xdd]);reply.extend([7;1500]);
+        mh.outgoing(reply.clone());until(||mg.incoming().contains(&reply));
+        host.faults.store(0,Ordering::Release);guest.faults.store(0,Ordering::Release);
+        until(||guest.status().state=="CONNECTED"&&matches!(guest.status().path.as_str(),"IPv4"|"IPv6"));
+        assert_eq!(guest.status().local_ip,ip);
+        reply[20]^=1;mh.outgoing(reply.clone());until(||mg.incoming().contains(&reply));
+        guest.leave();host.leave();
+    }
     fn relay_roundtrip(relay_address:String){
         let pool=Arc::new(SignalPool::new(std::path::PathBuf::new(),false));
         let host=RoomService::new(pool.clone());let guest=RoomService::new(pool);
