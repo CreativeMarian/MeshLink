@@ -86,5 +86,5 @@ Get-ChildItem apps/meshlink-ui/tests/*.test.js | ForEach-Object { node $_.FullNa
 
 - 在 PCP / NAT-PMP 失败后，尝试所选物理 IPv4 网关的 UPnP IGD。仅请求 180 秒 UDP 端口租约，拒绝 permanent-only 路由器和其他应用已占用的外部端口；房间退出释放自有映射。网关 WAN 仍在 CGNAT 内则不发布公网候选。
 - `server/managed-relay` 提供 Cloudflare Workers + Durable Object 的 WSS 转发服务（普通 HTTPS 443，可部署到用户自己的 Cloudflare 账号，不需要 VPS）。Windows 采用 WinHTTP TLS 与系统代理自动/显式回退，保留原始 TCP 协议兼容。两端共用房主邀请里的中继地址；真实双向 Noise 握手仍由房主处理。
-- 连接页面区分 IPv6 本地候选与实际 STUN 响应，显示不同 IPv4 映射数和中继最近错误。无连接的房主显示等待数据通道，而不是宣称直连。房主上次选择的中继地址会保留。
+- 连接页面区分 IPv6 本地候选与实际 STUN 响应，显示不同 IPv4 映射数和中继最近错误。无连接的房主显示等待数据通道，而不是宣称直连。客户端默认提供已部署且经公网健康检查、双向传输及房间隔离烟雾测试通过的 WSS 中继；房主可切换自定义地址或仅直连，上次选择会保留。公网中继仍需真实 Windows 跨网游戏联机验证。
 - 先完成部署并实测实际公网 WSS 后才能提供默认地址；尚无内置或随机第三方公共数据中继，游戏流量不会通过 MQTT/STUN。

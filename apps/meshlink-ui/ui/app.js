@@ -2,8 +2,9 @@
 const {invoke}=window.__TAURI__.core;
 const listen=window.__TAURI__.event?.listen;
 const $=id=>document.getElementById(id);
+const DEFAULT_RELAY="wss://meshlink-relay.dx19920210.workers.dev";
 const S={view:"home",roomStatus:null,busy:false,polling:false,sequence:0,failures:0,lastRetry:0,pendingInvite:null,agentReady:false};
-const STATES={IDLE:"未连接",STARTING:"正在准备",CHECKING_CODE:"生成连接码",RESOLVING:"正在查找房间",WAITING:"等待成员",JOINING:"正在建立直连",CONNECTED:"已连接",RECONNECTING:"自动重连",FAILED:"连接失败",CLOSING:"正在退出",CLOSED:"已退出"};
+const STATES={IDLE:"未连接",STARTING:"正在准备",CHECKING_CODE:"生成连接码",RESOLVING:"正在查找房间",WAITING:"等待成员",JOINING:"正在建立连接",CONNECTED:"已连接",RECONNECTING:"自动重连",FAILED:"连接失败",CLOSING:"正在退出",CLOSED:"已退出"};
 const MODES={
   same:{title:"同网段 IPv4 桥接",fit:"适合游戏服务端在房主桥接虚拟机或真实局域网设备。玩家在相同网段内拥有独立 IP，直接使用游戏服务端真实地址。",nodes:["远程玩家","同网段 IP","房主","代理 ARP","真实 LAN / 虚拟机","实际 IP"],limit:"物理网卡须实际连接该网段。客户端本地物理网段若重叠，请改用路由模式。只桥接 IPv4 单播，不宣称完整以太网广播。"},
   room:{title:"独立虚拟局域网",fit:"适合所有游戏参与者均运行 MeshLink，例如房主直接启动游戏服务端，或成员之间互联。",nodes:["远程玩家","虚拟 IP","房主","房间转发","房间成员","虚拟 IP"],limit:"房间与物理 LAN 独立，不能访问房主物理 LAN 的其他设备。"},
@@ -58,6 +59,26 @@ function syncMode(){
   if($("mode-icon"))$("mode-icon").className="mode-symbol symbol-"+m;
 }
 function chooseMode(m){if(!MODES[m])return;$("room-route-mode").value=m;syncMode();show("create");}
+function syncRelayMode(){
+  const mode=value("room-relay-mode")||"auto";
+  roomVisible("room-relay-default-note",mode==="auto");
+  roomVisible("room-relay-custom-field",mode==="custom");
+  roomEl("room-relay-default-address",DEFAULT_RELAY);
+}
+function readRelayPrefs(storage){
+  let saved="",mode=null;
+  try{saved=(storage?.getItem("meshlink.relay")||"").trim();mode=storage?.getItem("meshlink.relay.mode");}catch{}
+  if(!["auto","custom","off"].includes(mode))mode=saved&&saved!==DEFAULT_RELAY?"custom":"auto";
+  return {mode,address:saved};
+}
+function selectedRelay(){
+  const mode=value("room-relay-mode")||"auto";
+  if(mode==="off")return null;
+  if(mode==="custom"){
+    const address=value("room-relay-address");if(!address)throw Error("请填写自定义中继地址，或选择自动中继 / 仅直连。");return address;
+  }
+  return DEFAULT_RELAY;
+}
 function roomList(id,items,render,empty){
   const el=$(id);if(!el)return;el.replaceChildren();
   if(!items.length){const p=document.createElement("p");p.className="muted";p.textContent=empty;el.appendChild(p);return;}
@@ -171,9 +192,9 @@ async function startRoom(mode){
           lan={target_ip:value("room-lan-target"),gateway_ip:value("room-lan-gateway")||null,whole_lan:$("room-lan-whole").checked,cidr:value("room-lan-cidr")||null,auto_nat:$("room-lan-nat").checked};
         }
       }
-      const relay=value("room-relay-address")||null;
+      const relay=selectedRelay();
       status=await send("CreateRoomAdvanced",{options:{network,lan,same_lan,auto_port_mapping:$("host-portmap").checked,relay}});
-      try{window.localStorage?.setItem("meshlink.relay",relay||"");}catch{}
+      try{window.localStorage?.setItem("meshlink.relay.mode",value("room-relay-mode")||"auto");window.localStorage?.setItem("meshlink.relay",value("room-relay-address"));}catch{}
     }else{
       const code=roomJoinCode(value("room-join-code"));if(!code)throw Error("请输入完整的 8 位数字连接码或备用邀请链接。");
       const local_ip=value("guest-ip-mode")==="manual"?value("room-preferred-ip"):null;
@@ -213,6 +234,7 @@ function bind(id,fn){$(id)?.addEventListener("click",fn);}
 document.querySelectorAll(".nav-btn").forEach(b=>b.addEventListener("click",()=>{error("");if(b.dataset.view==="guide")showGuide(S.guideTopic);else show(b.dataset.view);}));
 document.querySelectorAll(".select-mode").forEach(b=>b.addEventListener("click",()=>chooseMode(b.dataset.mode)));
 for(const id of ["room-route-mode","room-lan-whole"])$(id).addEventListener("change",syncMode);
+$("room-relay-mode").addEventListener("change",syncRelayMode);
 $("guest-ip-mode").addEventListener("change",()=>roomVisible("guest-ip-field",value("guest-ip-mode")==="manual"));
 for(const id of ["btn-new-room","idle-create"])bind(id,()=>openRoom("host"));
 for(const id of ["btn-enter-room","idle-join"])bind(id,()=>openRoom("join"));
@@ -234,10 +256,10 @@ for(const id of ["diag-export-connection","room-log-export"])bind(id,exportConne
 bind("diag-copy-connection",async()=>{try{const report=connectionReport();if(report){await copyText(report);toast("已复制本次连接日志");}}catch(e){error(formatError(e));}});
 bind("diag-copy-history",async()=>{try{await copyText($("diag-log-output")?.textContent||"");toast("已复制历史日志");}catch(e){error(formatError(e));}});
 async function boot(){
-  try{const saved=window.localStorage?.getItem("meshlink.relay");if(saved)$("room-relay-address").value=saved;}catch{}
+  let relayPrefs;try{relayPrefs=readRelayPrefs(window.localStorage);}catch{relayPrefs=readRelayPrefs(null);}$("room-relay-mode").value=relayPrefs.mode;$("room-relay-address").value=relayPrefs.address;syncRelayMode();
   syncMode();setInterval(()=>{void refreshRoom();void pollInvite();},1200);
   void ensureAgent(true);void refreshRoom();void pollInvite();
   if(listen){try{await listen("meshlink-invite",e=>void applyInvite(e.payload?.value));}catch{}}
 }
 boot();
-if(window.__MESHLINK_TEST__)Object.assign(window.__MESHLINK_TEST__,{S,MODES,show,showGuide,chooseMode,startRoom,refreshRoom,leaveRoom,runProbe,runRouteProbe,roomJoinCode,renderRoom,formatError,connectionReport,exportConnectionLog,loadLogs});
+if(window.__MESHLINK_TEST__)Object.assign(window.__MESHLINK_TEST__,{S,MODES,DEFAULT_RELAY,readRelayPrefs,selectedRelay,show,showGuide,chooseMode,startRoom,refreshRoom,leaveRoom,runProbe,runRouteProbe,roomJoinCode,renderRoom,formatError,connectionReport,exportConnectionLog,loadLogs});

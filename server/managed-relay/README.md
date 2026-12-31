@@ -7,7 +7,7 @@
 1. 使用真正的 Cloudflare 账号登录终端，进入仓库 `server/managed-relay` 目录。
 2. 执行 `npx wrangler login`，在浏览器完成授权，然后 `npx wrangler deploy`。配置包含 SQLite-backed Durable Object 首次迁移。
 3. Wrangler 会显示真实的 Worker URL，比如 `https://meshlink-relay.<你的子域>.workers.dev`。访问该 URL 加 `/health` 时应返回 `{"service":"MeshLink relay","protocol":"MLR1-WSS","version":1}`。
-4. MeshLink 创建房间 → 智能连接 → 备用公网中继，填写同一 URL 的 `wss://` origin，不要加 `/health` 或房间路径。软件记住地址，客户端只需要八位随机连接码。
+4. MeshLink 创建房间 → 智能连接 → 备用公网中继，选择自定义中继，填写同一 URL 的 `wss://` origin，不要加 `/health` 或房间路径。软件记住地址，客户端只需要八位随机连接码。
 
 ## 部署方式 B：Cloudflare Workers Builds（GitHub）
 
@@ -23,6 +23,6 @@
 - Windows CI 运行 loopback Node WebSocket fixture 与完整 MeshLink Room 测试：人为禁用 IPv4/IPv6 UDP，验证两个用户经中继加入、双向 IP 数据包、恢复 UDP 后自动切回直连且 IP 不变。实际 Cloudflare HTTPS/TLS、不同运营商、代理和真实桥接 VM 必须在部署后追加验证。
 - 本地模拟真实 Durable Object：`npm install --no-save --no-package-lock miniflare@5.20261217.1`，再执行 `node worker.integration.test.mjs`（仅测试，不需 Cloudflare 登录）。
 - 公网服务部署后运行 `node check-live.mjs https://实际部署域名`（Node 22+），实测 TLS、WebSocket 双向转发、心跳和跨房间隔离。`/health` 只证明服务版本，不证明房间数据通道可用。实际跨网 Noise 握手和游戏数据是最终验收标准。
-- 托管服务存在请求/消息及其他资源配额，并非无限带宽；高频或多人游戏必须实测延迟、吞吐和额度。若配额或区域网络可达性不适合游戏，可继续使用现有专用 TCP 中继或同协议自建 WSS 服务。没有验证过的公开中继地址不会被预填。
+- 托管服务存在请求/消息及其他资源配额，并非无限带宽；高频或多人游戏必须实测延迟、吞吐和额度。若配额或区域网络可达性不适合游戏，可继续使用现有专用 TCP 中继或同协议自建 WSS 服务。没有验证过的公开中继地址不会被预填。当前测试客户端默认提供已通过 `check-live.mjs` 的 `wss://meshlink-relay.dx19920210.workers.dev`（2026-12-31）；可以选择自定义或关闭。此校验不代表两台实际 Windows 客户端、不同运营商和桥接虚拟机的游戏链路均已验证。
 
 官方文档：<https://developers.cloudflare.com/durable-objects/best-practices/websockets/>、<https://developers.cloudflare.com/workers/ci-cd/builds/>。

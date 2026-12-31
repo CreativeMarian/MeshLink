@@ -11,7 +11,9 @@ const get=id=>elements.get(id);const views=[...elements.values()].filter(e=>e.id
 const nav=[...html.matchAll(/data-view="([^"]+)"/g)].map(m=>{const e=new Elem();e.dataset.view=m[1];return e;});
 get("host-portmap").checked=true;get("guest-portmap").checked=true;get("guest-relay").checked=true;get("room-route-mode").value="same";get("guest-ip-mode").value="auto";
 let room={active:false,state:"IDLE",signal_pool:[{address:"slow.example:8883",rtt_ms:91},{address:"fast.example:8883",rtt_ms:12}]},calls=[],ticks=[],copied=[];
-const hook={};const win={__MESHLINK_TEST__:hook,__TAURI__:{core:{invoke:async(name,args)=>{
+const savedPrefs=new Map([["meshlink.relay", ""]]);
+const storage={getItem:k=>savedPrefs.has(k)?savedPrefs.get(k):null,setItem:(k,v)=>savedPrefs.set(k,v)};
+const hook={};const win={localStorage:storage,__MESHLINK_TEST__:hook,__TAURI__:{core:{invoke:async(name,args)=>{
   calls.push([name,args]);if(name==="ensure_agent_running")return {ok:true,data:{state:"READY"}};if(name==="take_pending_invite")return null;
   if(name==="probe_game_route")return {interface_alias:"sing-box",description:"Wintun",destination_prefix:"192.168.1.0/24",source_ip:"172.19.0.1",suspected_proxy_route:true,tun_adapters:["sing-box"],proxy_processes:["v2rayN"]};
   if(name==="probe_game_tcp")return {reachable:true,elapsed_ms:3,local_ip:"192.168.10.200"};
@@ -49,12 +51,21 @@ vm.createContext(context);vm.runInContext(app,context);
   get("same-cidr").value="192.168.10.0/24";get("same-host").value="192.168.10.147";get("same-pool-start").value="192.168.10.200";get("same-pool-end").value="192.168.10.230";
   await hook.startRoom("host");
   const opts=calls.find(([n,a])=>n==="ipc_request"&&a.cmd==="CreateRoomAdvanced")[1].payload.options;
-  assert.equal(opts.same_lan.cidr,"192.168.10.0/24");assert.equal(opts.same_lan.host_lan_ip,"192.168.10.147");assert(!("short_code" in opts));assert(opts.auto_port_mapping);assert.equal(opts.relay,null);assert.equal(get("room-code").value,"00012345");
+  assert.equal(opts.same_lan.cidr,"192.168.10.0/24");assert.equal(opts.same_lan.host_lan_ip,"192.168.10.147");assert(!("short_code" in opts));assert(opts.auto_port_mapping);assert.equal(opts.relay,"wss://meshlink-relay.dx19920210.workers.dev");assert.equal(savedPrefs.get("meshlink.relay.mode"),"auto");assert.equal(get("room-code").value,"00012345");
   assert(!get("room-leave").classList.contains("hidden"));assert(get("room-status-pill").classList.contains("mode-warning"));
   await get("room-copy").handlers.click();assert.equal(copied[0],"00012345");assert.equal(get("ui-toast").textContent,"已复制到剪贴板");
   hook.showGuide("same");assert(get("view-guide").classList.contains("active"));
   assert(hook.S.roomStatus.active);assert.equal(get("room-code").value,"00012345");
   await hook.leaveRoom();assert(get("room-leave").classList.contains("hidden"));hook.show("join");assert(get("view-join").classList.contains("active"));assert(!get("view-create").classList.contains("active"));
+  assert.equal(hook.readRelayPrefs({getItem:()=>null}).mode,"auto");
+  assert.equal(hook.readRelayPrefs({getItem:k=>k==="meshlink.relay"?"relay.example:34443":null}).mode,"custom");
+  get("room-relay-mode").value="custom";get("room-relay-mode").handlers.change();
+  assert(!get("room-relay-custom-field").classList.contains("hidden"));assert.throws(()=>hook.selectedRelay(),/自定义中继地址/);
+  get("room-relay-address").value="relay.example:34443";assert.equal(hook.selectedRelay(),"relay.example:34443");
+  await hook.startRoom("host");assert.equal(calls.filter(([n,a])=>n==="ipc_request"&&a.cmd==="CreateRoomAdvanced").at(-1)[1].payload.options.relay,"relay.example:34443");assert.equal(hook.readRelayPrefs(storage).mode,"custom");await hook.leaveRoom();
+  get("room-relay-mode").value="off";get("room-relay-mode").handlers.change();assert(get("room-relay-custom-field").classList.contains("hidden"));
+  await hook.startRoom("host");assert.equal(calls.filter(([n,a])=>n==="ipc_request"&&a.cmd==="CreateRoomAdvanced").at(-1)[1].payload.options.relay,null);assert.equal(hook.readRelayPrefs(storage).mode,"off");assert.equal(hook.readRelayPrefs(storage).address,"relay.example:34443");await hook.leaveRoom();
+  get("room-relay-mode").value="auto";get("room-relay-mode").handlers.change();assert.equal(hook.selectedRelay(),hook.DEFAULT_RELAY);hook.show("join");
   get("room-join-code").value="00012345";get("guest-ip-mode").value="manual";get("room-preferred-ip").value="192.168.10.201";
   await hook.startRoom("join");assert(calls.some(([n,a])=>n==="ipc_request"&&a.cmd==="JoinRoomSmart"&&a.payload.local_ip==="192.168.10.201"&&a.payload.code==="00012345"));
   await hook.leaveRoom();get("guest-ip-mode").value="auto";await hook.startRoom("join");assert(calls.some(([n,a])=>n==="ipc_request"&&a.cmd==="JoinRoomSmart"&&a.payload.local_ip===null));
