@@ -530,6 +530,13 @@ impl OverlayBackend for ManagedTapOverlay {
         if cfg.adapter_name!=TAP_NAME||tap_config::normalized_guid(&a.guid).ok().as_deref()!=Some(self.guid.as_str()){
             return Err(overlay_err("TAP","专用网卡标识发生变化"));
         }
+        if self.host{
+            let bridge=i.bridge.as_ref().ok_or_else(||overlay_err("TAP","专用网桥不存在"))?;
+            let local=mesh_vnic::local_ipv4_interfaces().map_err(|e|overlay_err("TAP",e))?;
+            if tap_config::guest_overlap(network,local,bridge.index){
+                return Err(overlay_err("TAP","房主专用网桥网段与其他网卡重叠；不要把现有上网网段自动改成二层模式"));
+            }
+        }
         let mut inner=ManualTapOverlay::new(self.guid.clone(),cfg.local_ip);
         inner.bring_up(cfg.clone())?;
         // Closing the device on lease failure also disconnects media explicitly.

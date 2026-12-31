@@ -13,13 +13,22 @@ $sig=Get-AuthenticodeSignature -LiteralPath $tapctl
 if($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notmatch 'OpenVPN'){throw 'tapctl must have a valid OpenVPN Authenticode signature. Use the official installer.'}
 if(Get-NetAdapter -IncludeHidden | Where-Object Name -eq $name){throw 'MeshLink Ethernet already exists. Inspect it in MeshLink; this script never reconfigures an existing adapter.'}
 if(-not $PSCmdlet.ShouldProcess($name,'Create isolated TAP-Windows6 adapter with no IPv4 DHCP or IPv6 router discovery')){return}
-$guidText=(& $tapctl create --name $name | Out-String).Trim()
+$guidText=(& $tapctl create --hwid 'root\tap0901' --name $name | Out-String).Trim()
 if($LASTEXITCODE -ne 0){throw 'tapctl could not create a dedicated TAP; check installed driver.'}
 $guid=[Guid]::Empty
 if(-not [Guid]::TryParse($guidText,[ref]$guid)){throw 'tapctl returned an unrecognized identifier. Inspect the new adapter manually; no other adapter will be modified.'}
 try{
-  $adapter=@(Get-NetAdapter -IncludeHidden | Where-Object { $_.InterfaceGuid -eq $guid -and $_.Name -ceq $name -and $_.InterfaceDescription -like '*TAP-Windows*' })
-  if($adapter.Count -ne 1){throw 'Created adapter identity or TAP driver did not match.'}
+  # PnP installation is asynchronous and InterfaceGuid may be formatted with braces.
+  $adapter=@()
+  for($n=0;$n -lt 40;$n++){
+    $adapter=@(Get-NetAdapter -IncludeHidden | Where-Object { $_.InterfaceGuid -and ([Guid]$_.InterfaceGuid) -eq $guid })
+    if($adapter.Count -eq 1 -and $adapter[0].Name -ceq $name -and $adapter[0].InterfaceDescription -like '*TAP-Windows*'){break}
+    Start-Sleep -Milliseconds 500
+  }
+  if($adapter.Count -ne 1 -or $adapter[0].Name -cne $name -or $adapter[0].InterfaceDescription -notlike '*TAP-Windows*'){
+    $found=($adapter | Select-Object Name,InterfaceDescription,InterfaceGuid,Status | ConvertTo-Json -Compress)
+    throw "Created adapter identity or TAP driver did not match GUID $guid. Observed: $found"
+  }
   $idx=$adapter[0].InterfaceIndex
   Set-NetIPInterface -InterfaceIndex $idx -AddressFamily IPv4 -Dhcp Disabled
   $v6=Get-NetIPInterface -InterfaceIndex $idx -AddressFamily IPv6 -ErrorAction SilentlyContinue

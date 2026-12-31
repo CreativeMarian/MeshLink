@@ -1076,7 +1076,7 @@ mod tests {
         let b=RoomService::new(pool.clone());let incompatible=RoomService::new(pool.clone());let duplicate=RoomService::new(pool);
         let (mh,ma,mb,md)=(EthernetMock::default(),EthernetMock::default(),EthernetMock::default(),EthernetMock::default());
         let backend=|m:&EthernetMock|->Overlay{Arc::new(Mutex::new(Box::new(m.clone())))};
-        host.create_ethernet("10.77.0.0/24","10.77.0.1".parse().unwrap(),identity("ethernet-host"),backend(&mh),"Mock".into(),vec![],false,true).unwrap();
+        host.create_ethernet_pooled("10.77.0.0/24","10.77.0.1".parse().unwrap(),identity("ethernet-host"),backend(&mh),"Mock".into(),vec![],false,true,false,None,Some(("10.77.0.150".parse().unwrap(),"10.77.0.160".parse().unwrap()))).unwrap();
         until(||host.status().short_code.is_some());
         let short=host.status().short_code.unwrap();
         assert_eq!(short.len(),8);
@@ -1090,6 +1090,9 @@ mod tests {
         assert!(incompatible.status().error.unwrap().contains("网卡不匹配"));
         until(||a.status().state=="CONNECTED"&&b.status().state=="CONNECTED"&&host.status().members.len()==3);
         assert!(a.status().ethernet && b.status().ethernet);
+        let ia=a.status().local_ip.unwrap();let ib=b.status().local_ip.unwrap();assert_ne!(ia,ib);
+        assert!([ia,ib].iter().all(|ip|(150..=160).contains(&ip.octets()[3])));
+
         // A simulated physical LAN device claims the preferred IP in response
         // to an actual host ARP probe. This must not become a connected member.
         let occupied:Ipv4Addr="10.77.0.155".parse().unwrap();
