@@ -265,6 +265,7 @@ pub struct SameLanPlan{
     end:Ipv4Addr,
     zero_config:bool,
     reserved_pool:bool,
+    pub(super) discovery_ports:[u16;8],
 }
 impl SameLanPlan{
     pub(super) fn interface_index(&self)->u32{self.index}
@@ -290,6 +291,8 @@ impl SameLanPlan{
         if start==end && start==*host{return Err("地址池不能只包含房主地址".into());}
         let reserved_pool=config.pool_start.is_some();
         if reserved_pool&&start<=*host&&*host<=end{return Err("预留成员地址池不能包含房主实际 IP".into());}
+        if config.discovery_ports.len()>8||config.discovery_ports.contains(&0)||config.discovery_ports.iter().enumerate().any(|(i,p)|config.discovery_ports[..i].contains(p))||(!config.zero_config&&!config.discovery_ports.is_empty()){return Err("UDP 搜房仅支持免配置模式，最多 8 个有效端口".into());}
+        let mut discovery_ports=[0;8];discovery_ports[..config.discovery_ports.len()].copy_from_slice(&config.discovery_ports);
         let seed=wire::random::<1>()?[0];
         let transit=(0..=255u8).find_map(|i|{
             let third=seed.wrapping_add(i);
@@ -297,7 +300,7 @@ impl SameLanPlan{
             if wire::same_net(subnet,n,prefix.min(24))||interfaces.iter().any(|(ip,p,_)|wire::same_net(*ip,n,(*p).min(24))){return None;}
             Some(RoomNetwork{subnet:n,prefix:24,host:Ipv4Addr::new(10,253,third,1),vm_alias:None})
         }).ok_or("无法找到不冲突的内部转发网段")?;
-        Ok(Self{network,transit,index:*index,start,end,zero_config:config.zero_config,reserved_pool})
+        Ok(Self{network,transit,index:*index,start,end,zero_config:config.zero_config,reserved_pool,discovery_ports})
     }
 }
 #[derive(Debug,Clone,Serialize)]
@@ -701,7 +704,7 @@ mod tests{
         let dll=std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../third_party/wintun/bin/amd64/wintun.dll");
         let net=RoomNetwork::from_cidr("10.218.179.0/24",physical,None).unwrap();
         let mut lan=MeshVnic::create_room_with_dll(&dll,config("MeshLinkSameLanSide",net)).unwrap();
-        let plan=SameLanPlan::prepare(&mesh_ipc::proto::SameLanOptions{cidr:net.cidr(),host_lan_ip:Some(physical),pool_start:None,pool_end:None,zero_config:false},false).unwrap();
+        let plan=SameLanPlan::prepare(&mesh_ipc::proto::SameLanOptions{cidr:net.cidr(),host_lan_ip:Some(physical),pool_start:None,pool_end:None,zero_config:false,discovery_ports:vec![]},false).unwrap();
         let mut room=MeshVnic::create_room_with_dll(&dll,config("MeshLinkSameLanTransit",plan.transit)).unwrap();
         let previous=powershell(&format!("(Get-NetIPInterface -InterfaceIndex {} -AddressFamily IPv4 -PolicyStore ActiveStore).Forwarding",plan.index)).unwrap();
         let mut runtime=SameLanRuntime::activate(plan,false).expect("prepare Windows same-prefix routing");
@@ -744,7 +747,7 @@ mod tests{
         let dll=std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../third_party/wintun/bin/amd64/wintun.dll");
         let cfg=VnicConfig{adapter_name:"MeshLinkZeroConfigLan".into(),tunnel_type:"MeshLink".into(),ring_capacity:0x400000,virtual_ip:physical,prefix_len:24,overlay_net:ip("10.217.179.0"),overlay_prefix:24,tx_queue_len:1024,shutdown_timeout:Duration::from_secs(5),requested_guid:None};
         let mut lan=MeshVnic::create_room_with_dll(&dll,cfg).unwrap();
-        let plan=SameLanPlan::prepare(&mesh_ipc::proto::SameLanOptions{cidr:"10.217.179.0/24".into(),host_lan_ip:Some(physical),pool_start:None,pool_end:None,zero_config:true},false).unwrap();
+        let plan=SameLanPlan::prepare(&mesh_ipc::proto::SameLanOptions{cidr:"10.217.179.0/24".into(),host_lan_ip:Some(physical),pool_start:None,pool_end:None,zero_config:true,discovery_ports:vec![]},false).unwrap();
         assert_eq!(plan.gateway_binding(),Some((physical,plan.index)));
         let previous=powershell(&format!("(Get-NetIPInterface -InterfaceIndex {} -AddressFamily IPv4 -PolicyStore ActiveStore).Forwarding",plan.index)).unwrap();
         let mut g=mesh_lan_gateway::Gateway::new(physical,plan.index,1234).expect("native socket on selected LAN adapter");
@@ -762,7 +765,7 @@ mod tests{
     #[test]
     fn explicitly_reserved_pool_cannot_include_host(){
         let ip=|s:&str|s.parse::<Ipv4Addr>().unwrap();
-        let mut opt=mesh_ipc::proto::SameLanOptions{cidr:"192.168.10.0/24".into(),host_lan_ip:Some(ip("192.168.10.147")),pool_start:Some(ip("192.168.10.140")),pool_end:Some(ip("192.168.10.150")),zero_config:true};
+        let mut opt=mesh_ipc::proto::SameLanOptions{cidr:"192.168.10.0/24".into(),host_lan_ip:Some(ip("192.168.10.147")),pool_start:Some(ip("192.168.10.140")),pool_end:Some(ip("192.168.10.150")),zero_config:true,discovery_ports:vec![]};
         assert!(SameLanPlan::prepare(&opt,true).is_err());opt.pool_start=Some(ip("192.168.10.200"));opt.pool_end=Some(ip("192.168.10.207"));let p=SameLanPlan::prepare(&opt,true).unwrap();let r=SameLanRuntime::activate(p,true).unwrap();assert_eq!(r.status().return_mode,"gateway");assert!(r.status().reserved_pool);assert_eq!(r.status().proxy_count,0);
     }
 

@@ -10,7 +10,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV
 use std::time::{Duration, Instant};
 
 #[derive(Default,Debug)]
-struct Traffic{sent_v4:u64,sent_v6:u64,rx_v4:u64,rx_v6:u64,peer_rx_v4:u64,peer_rx_v6:u64,relay_rx:u64,send_errors:u64,receive_errors:u64,excluded:u64,last_error:Option<String>}
+struct Traffic{transport:TransportStats,sent_v4:u64,sent_v6:u64,rx_v4:u64,rx_v6:u64,peer_rx_v4:u64,peer_rx_v6:u64,relay_rx:u64,send_errors:u64,receive_errors:u64,excluded:u64,last_error:Option<String>}
 #[derive(Clone,Copy)]
 struct PendingStun { server:SocketAddr, started:Instant, next:Instant, attempts:u8 }
 const STUN_DEADLINE:Duration=Duration::from_secs(3);
@@ -30,6 +30,12 @@ pub(super) fn pin_socket<S:std::os::windows::io::AsRawSocket+?Sized>(socket:&S,i
 #[cfg(not(windows))]
 pub(super) fn pin_socket<S:?Sized>(_socket:&S,_index:u32,_v6:bool)->io::Result<()>{Err(io::Error::new(io::ErrorKind::Unsupported,"Windows only"))}
 
+#[derive(Debug,Default,Clone,serde::Serialize)]
+pub struct TransportStats {
+    pub direct_tx_bytes:u64, pub direct_rx_bytes:u64,
+    pub relay_tx_bytes:u64, pub relay_rx_bytes:u64,
+    pub relay_send_errors:u64,
+}
 pub struct UdpPair {
     relay:Option<relay::Client>,
     mapping:Option<portmap::Worker>,
@@ -253,16 +259,17 @@ impl UdpPair {
     pub fn no_peer_datagrams(&self)->bool{
         let stats=self.traffic.borrow();stats.peer_rx_v4==0&&stats.peer_rx_v6==0&&stats.relay_rx==0
     }
-    pub fn record_peer_receive(&self,from:SocketAddr){
+    pub fn transport_stats(&self)->TransportStats{self.traffic.borrow().transport.clone()}
+    pub fn record_peer_receive(&self,from:SocketAddr,len:usize){
         let mut stats=self.traffic.borrow_mut();
-        if relay::is_relay(from){stats.relay_rx+=1;}else if from.is_ipv6(){stats.peer_rx_v6+=1;}else{stats.peer_rx_v4+=1;}
+        if relay::is_relay(from){stats.relay_rx+=1;stats.transport.relay_rx_bytes+=len as u64;}else{stats.transport.direct_rx_bytes+=len as u64;if from.is_ipv6(){stats.peer_rx_v6+=1;}else{stats.peer_rx_v4+=1;}}
     }
     pub fn candidate_diagnostic(&self)->String{
         let mut mapped:Vec<_>=self.mapped.iter().map(|(server,addr)|format!("{server} → {addr}")).collect();mapped.sort();
         format!("本地候选={:?}；STUN 服务={:?} 映射={:?}；端口映射={}；备用中继启用={} 在线={} 收到={} 错误={:?}",self.candidates(),self.servers,mapped,self.mapping_status(),self.relay_enabled(),self.relay_online(),self.traffic.borrow().relay_rx,self.relay_error())
     }
     pub fn send(&self,to:SocketAddr,data:&[u8])->io::Result<usize>{
-        if relay::is_relay(to){return self.relay.as_ref().ok_or_else(||io::Error::new(io::ErrorKind::NotConnected,"relay disabled"))?.send(to,data);}
+        if relay::is_relay(to){let result=self.relay.as_ref().ok_or_else(||io::Error::new(io::ErrorKind::NotConnected,"relay disabled")).and_then(|r|r.send(to,data));let mut stats=self.traffic.borrow_mut();match &result{Ok(n)=>stats.transport.relay_tx_bytes+=*n as u64,Err(_)=>stats.transport.relay_send_errors+=1};return result;}
         let result=(||{
             if !usable_endpoint(&to){return Err(io::Error::new(io::ErrorKind::InvalidInput,"底层 UDP 端点不是可用路由地址"));}
             if self.excluded(to){return Err(io::Error::new(io::ErrorKind::InvalidInput,"底层 UDP 端点与虚拟网段冲突"));}
@@ -272,7 +279,7 @@ impl UdpPair {
         })();
         let mut stats=self.traffic.borrow_mut();
         match &result{
-            Ok(_)=>if to.is_ipv6(){stats.sent_v6+=1;}else{stats.sent_v4+=1;},
+            Ok(n)=>{stats.transport.direct_tx_bytes+=*n as u64;if to.is_ipv6(){stats.sent_v6+=1;}else{stats.sent_v4+=1;}},
             Err(e)=>{stats.send_errors+=1;stats.last_error=Some(format!("{to}: {e}"));}
         }
         result

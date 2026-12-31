@@ -234,6 +234,9 @@ pub struct Stats {
     pub udp_responses: u64,
     pub to_lan_bytes: u64,
     pub from_lan_bytes: u64,
+    pub discovery_queries: u64,
+    pub discovery_replies: u64,
+    pub discovery_dropped: u64,
     pub echo_ok: u64,
     pub echo_failed: u64,
     pub dropped: u64,
@@ -264,6 +267,7 @@ pub struct Gateway {
     ports: HashMap<SocketAddrV4, UdpPort>,
     stats: Stats,
     echo: echo::Worker,
+    discovery: Option<discovery::Discovery>,
     udp_buffer: Vec<u8>,
 }
 impl Gateway {
@@ -295,6 +299,7 @@ impl Gateway {
             ports: HashMap::new(),
             stats: Stats::default(),
             echo: echo::Worker::new(source),
+            discovery: None,
             udp_buffer: vec![0; MAX_DATAGRAM],
         })
     }
@@ -313,6 +318,28 @@ impl Gateway {
     }
     pub fn pop(&mut self) -> Option<Vec<u8>> {
         self.device.tx.pop_front()
+    }
+    pub fn enable_discovery(
+        &mut self,
+        subnet: Ipv4Addr,
+        prefix: u8,
+        ports: &[u16],
+    ) -> io::Result<()> {
+        if !ports.is_empty() {
+            self.discovery = Some(discovery::Discovery::new(
+                self.source,
+                self.index,
+                subnet,
+                prefix,
+                ports,
+            )?);
+        }
+        Ok(())
+    }
+    pub fn discovery_input(&mut self, bytes: &[u8]) {
+        if let Some(d) = self.discovery.as_mut() {
+            d.input(bytes, &mut self.stats);
+        }
     }
     pub fn input(&mut self, bytes: &[u8]) {
         let Ok(ip) = Ipv4Packet::new_checked(bytes) else {
@@ -498,6 +525,9 @@ impl Gateway {
             .tx
             .retain(|p| p.get(16..20) != Some(client.octets().as_slice()));
         self.echo.remove_client(client);
+        if let Some(d) = self.discovery.as_mut() {
+            d.remove(client);
+        }
         // Discard pending UDP payloads/replies belonging to the departing IP.
         // Recreate listeners on next input; other flows retain native sockets.
         let ports = std::mem::take(&mut self.ports);
@@ -712,6 +742,9 @@ impl Gateway {
             }
         });
         self.poll_stack();
+        if let Some(d) = self.discovery.as_mut() {
+            d.tick(&mut self.device.tx, &mut self.stats);
+        }
         while let Some((target, reply)) = self.echo.poll() {
             match reply {
                 Some(p) => {
@@ -728,6 +761,7 @@ impl Gateway {
         }
     }
 }
+mod discovery;
 mod echo;
 
 #[cfg(test)]

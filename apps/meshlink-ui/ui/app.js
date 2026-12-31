@@ -58,6 +58,7 @@ function syncMode(){
   for(const [i,id] of ["mode-node-source","mode-node-source-note","mode-node-host","mode-node-host-note","mode-node-target","mode-node-target-note"].entries())roomEl(id,d.nodes[i]);
   if($("mode-icon"))$("mode-icon").className="mode-symbol symbol-"+m;
   const sameRoute=value("same-return-mode")==="route",lanMode=value("lan-return-mode")||"gateway";
+  roomVisible("same-discovery-fields",!sameRoute);
   roomEl("same-mode-note",sameRoute?"通过代理 ARP 或回程路由保留成员原始 IP，可供虚拟机主动访问成员；部分 Wi-Fi/VMware 环境需要在虚拟机配置回程。":"游戏服务器无需安装软件或添加路由，玩家仍访问原始 IP 和任意 TCP/UDP 端口；服务端看到宿主 LAN IP。");
   roomEl("lan-mode-note",lanMode==="route"?"虚拟机需执行回程命令以保留成员真实房间 IP。":lanMode==="nat"?"系统 WinNAT 可能不可用；若失败请切换免配置转发或手动回程。":"默认用宿主机 LAN IP 转发所有 TCP/UDP 端口，不依赖 WinNAT 或虚拟机回程路由。");
   if(m==="same"&&sameRoute)roomEl("mode-node-host-note","原始 IP 路由");if(m==="lan"&&lanMode!=="gateway")roomEl("mode-node-host-note",lanMode==="nat"?"系统 NAT":"原始 IP 路由");
@@ -92,7 +93,40 @@ function statusPill(id,state){const pill=$(id);if(!pill)return;pill.classList.to
 function setProgress(id,count,capacity){const p=$(id);if(p){p.max=capacity;p.value=Math.min(count,capacity);}}
 let toastTimer;
 function toast(message){roomEl("ui-toast",message);roomVisible("ui-toast",true);window.clearTimeout?.(toastTimer);toastTimer=window.setTimeout?.(()=>roomVisible("ui-toast",false),2400);}
-function memberRow(m){const row=document.createElement("div");row.className="room-member-row";const avatar=document.createElement("span");avatar.className="member-avatar";avatar.textContent=m.path==="房主"?"主":"●";const info=document.createElement("div");const n=document.createElement("strong"),ip=document.createElement("span"),path=document.createElement("span");n.textContent=m.path==="房主"?"房主":String(m.id||"成员").slice(0,12);ip.textContent=m.ip||"--";info.append(n,ip);path.className="path-tag";path.textContent=(m.path||"--")+(Number.isFinite(m.rtt_ms)?" · "+Math.round(m.rtt_ms)+" ms":"");row.append(avatar,info,path);return row;}
+async function kickMember(m){
+  const v=S.roomStatus;if(S.kicking||!v?.active||v.role!=="host"||!v.room_id||!m.id||m.path==="房主")return;
+  if(!window.confirm("移除成员 "+m.ip+"？此设备在当前房间内无法重新加入。"))return;
+  S.kicking=true;try{const next=await send("KickRoomMember",{room_id:v.room_id,member_id:m.id});renderRoom(next);toast("成员已移除");}catch(e){error(formatError(e));}finally{S.kicking=false;}
+}
+function memberRow(m){const row=document.createElement("div");row.className="room-member-row";const avatar=document.createElement("span");avatar.className="member-avatar";avatar.textContent=m.path==="房主"?"主":"●";const info=document.createElement("div");const n=document.createElement("strong"),ip=document.createElement("span"),path=document.createElement("span");n.textContent=m.path==="房主"?"房主":String(m.id||"成员").slice(0,12);ip.textContent=m.ip||"--";info.append(n,ip);path.className="path-tag";path.textContent=(m.path||"--")+(Number.isFinite(m.rtt_ms)?" · "+Math.round(m.rtt_ms)+" ms":"");if(Number.isFinite(m.probe_loss_pct))path.title="未应答探测 "+m.probe_loss_pct.toFixed(1)+"%（"+m.probe_samples+" 个样本）";row.append(avatar,info,path);if(S.roomStatus?.role==="host"&&m.path!=="房主"&&m.id){const b=document.createElement("button");b.type="button";b.className="btn btn-secondary btn-sm member-remove";b.textContent="移除";b.addEventListener("click",()=>void kickMember(m));row.appendChild(b);}return row;}
+function byteSize(n){if(!Number.isFinite(n))return "--";let i=0;const units=["B","KB","MB","GB","TB"];while(n>=1024&&i<units.length-1){n/=1024;i++;}return n.toFixed(i?1:0)+" "+units[i];}
+function renderQuality(v,now=Date.now()){
+  const t=v.transport||{},keys=["direct_tx_bytes","direct_rx_bytes","relay_tx_bytes","relay_rx_bytes"];
+  const valid=keys.every(k=>Number.isFinite(t[k])&&t[k]>=0),prev=S.qualitySample;
+  let rate="等待采样";if(valid&&prev?.id===v.room_id&&now-prev.time>=300&&keys.every(k=>t[k]>=prev.data[k])){
+    const dt=(now-prev.time)/1000,tx=(t.direct_tx_bytes+t.relay_tx_bytes-prev.data.direct_tx_bytes-prev.data.relay_tx_bytes)/dt,rx=(t.direct_rx_bytes+t.relay_rx_bytes-prev.data.direct_rx_bytes-prev.data.relay_rx_bytes)/dt;
+    rate=byteSize(tx)+"/s / "+byteSize(rx)+"/s";
+  }
+  S.qualitySample=valid&&v.active?{id:v.room_id,time:now,data:{...t}}:null;
+  roomEl("quality-rate",valid?rate:"--");roomEl("quality-loss",(Number.isFinite(v.rtt_ms)?Math.round(v.rtt_ms)+" ms":"--")+" / "+(Number.isFinite(v.probe_loss_pct)?v.probe_loss_pct.toFixed(1)+"%（"+v.probe_samples+" 样本）":"等待探测"));
+  roomEl("quality-direct",valid?byteSize(t.direct_tx_bytes)+" / "+byteSize(t.direct_rx_bytes):"--");
+  roomEl("quality-relay",valid?byteSize(t.relay_tx_bytes)+" / "+byteSize(t.relay_rx_bytes):"--");
+  roomEl("room-relay-traffic",valid?"中继入队 / 接收："+byteSize(t.relay_tx_bytes)+" / "+byteSize(t.relay_rx_bytes)+" · 发送失败 "+(t.relay_send_errors||0):"中继流量：--");
+}
+const PROFILE_FIELDS=["room-route-mode","same-cidr","same-host","same-pool-start","same-pool-end","same-return-mode","same-discovery-ports","room-cidr","room-host-ip","room-lan-target","room-lan-gateway","room-lan-cidr","lan-return-mode","room-relay-mode","room-relay-address"];
+const PROFILE_CHECKS=["room-lan-whole","host-portmap"];
+function discoveryPorts(raw){
+  const v=String(raw||"").trim();if(!v)return [];
+  const parts=v.split(/[,，]/).map(s=>s.trim());
+  if(parts.length>8||parts.some(s=>!/^\d{1,5}$/.test(s)||Number(s)<1||Number(s)>65535))throw Error("请输入最多 8 个有效 UDP 端口（1–65535），用逗号分隔。");
+  const ports=parts.map(Number);if(new Set(ports).size!==ports.length)throw Error("UDP 搜房端口不能重复。");
+  return ports;
+}
+function saveProfile(){try{const data={version:1,fields:{},checks:{}};for(const id of PROFILE_FIELDS)data.fields[id]=value(id);for(const id of PROFILE_CHECKS)data.checks[id]=!!$(id).checked;window.localStorage.setItem("meshlink.profile",JSON.stringify(data));roomEl("profile-result","已保存本机房间配置，不保存连接码。");}catch(e){roomEl("profile-result","保存失败："+formatError(e));}}
+function loadProfile(){try{const data=JSON.parse(window.localStorage.getItem("meshlink.profile")||"null");if(data?.version!==1)throw Error("尚未保存配置");for(const id of PROFILE_FIELDS){const val=data.fields?.[id];if(typeof val==="string"&&val.length<=512&&$(id))$(id).value=val;}for(const id of PROFILE_CHECKS)if(typeof data.checks?.[id]==="boolean")$(id).checked=data.checks[id];syncMode();syncRelayMode();roomEl("profile-result","已载入，请核对本机实际 IP 后创建房间。");}catch(e){roomEl("profile-result",formatError(e));}}
+async function checkUpdate(){if(S.updateBusy)return;S.updateBusy=true;roomVisible("update-install",false);roomEl("update-status","正在检查 GitHub 正式版本…");try{const r=await invoke("check_update");S.update=r;if(r?.available){roomEl("update-status","当前 "+r.current+" · 新版本 "+r.latest);roomVisible("update-install",true);}else if(r?.current){roomEl("update-status","当前 "+r.current+" · "+(r.latest?"已是最新或测试版本":"未发现正式版"));}else roomEl("update-status","暂未获取版本信息");}catch(e){roomEl("update-status","检查失败："+formatError(e));}finally{S.updateBusy=false;}}
+async function checkRelayHealth(){if(S.healthBusy)return;S.healthBusy=true;roomEl("relay-health-result","默认中继 HTTPS 健康：检测中…");try{const r=await invoke("probe_managed_relay");if(r?.protocol!=="MLR1-WSS")throw Error("健康响应无效");roomEl("relay-health-result","默认中继 HTTPS 健康："+r.elapsed_ms+" ms（仅服务探测）");}catch(e){roomEl("relay-health-result","默认中继健康检测失败："+formatError(e));}finally{S.healthBusy=false;}}
+async function installUpdate(){if(S.updateBusy||S.roomStatus?.active||S.busy){toast("请先退出活动房间，再安装更新");return;}if(!S.update?.available||!window.confirm("下载并校验正式安装包，成功后退出 MeshLink 并启动安装程序？"))return;S.updateBusy=true;try{roomEl("update-status","正在下载并校验，请勿关闭软件…");await invoke("install_update",{version:S.update.latest});}catch(e){roomEl("update-status","更新失败："+formatError(e));}finally{S.updateBusy=false;}}
 function serviceRow(v){const r=document.createElement("div");r.className="room-service-row";const a=document.createElement("span"),b=document.createElement("strong");a.textContent=v.address;a.title=v.address;b.textContent=Number.isFinite(v.rtt_ms)?Math.round(v.rtt_ms)+" ms":"已连接";r.append(a,b);return r;}
 function logLine(e){
   const dt=new Date(Number(e.time_ms));
@@ -148,7 +182,7 @@ function renderDiag(){
 function renderRoom(v){
   if(!v||typeof v.state!=="string")return;
   if(S.roomStatus?.connection_log?.attempt_id!==v.connection_log?.attempt_id){roomEl("room-log-export-result","");roomEl("diag-export-result","");}
-  S.roomStatus=v;const active=!!v.active,host=v.role==="host",members=Array.isArray(v.members)?v.members:[],signals=Array.isArray(v.signals)?v.signals:[];
+  S.roomStatus=v;renderQuality(v);const active=!!v.active,host=v.role==="host",members=Array.isArray(v.members)?v.members:[],signals=Array.isArray(v.signals)?v.signals:[];
   roomVisible("room-live",active);roomVisible("room-idle",!active);roomVisible("room-leave",active);
   roomVisible("room-code-panel",active&&host&&!!v.code);
   roomEl("room-title",active?(host?"我的房间 · 房主":"我的房间 · 成员"):"我的房间");
@@ -158,6 +192,7 @@ function renderRoom(v){
   statusPill("room-status-pill",!active?"offline":v.state==="CONNECTED"?"ok":"warning");
   roomEl("home-room-count",members.length);roomEl("home-room-capacity","/ "+capacity);setProgress("home-room-progress",members.length,capacity);setProgress("room-member-progress",members.length,capacity);
   roomEl("home-room-summary",active?(STATES[v.state]||v.state):"暂无活动房间");
+  roomVisible("room-blocked-info",active&&host&&!!v.blocked_members);roomEl("room-blocked-info","本房间已移除 "+(v.blocked_members||0)+" 位设备。");
   roomEl("room-member-count",members.length);roomEl("room-capacity","最多 "+(v.max_members||32)+" 人");roomEl("room-local-ip",v.local_ip||"--");
   roomEl("room-role",host?"房主 · 服务端":v.role==="client"?"成员 · 客户端":"--");
   roomEl("room-path",v.path||"检测中");roomEl("room-ipv6",v.ipv6_stun_verified?"IPv6 公网探测有响应（直连待验证）":v.ipv6_available?"发现 IPv6 候选，公网未验证":"未检测到 IPv6 候选");
@@ -175,6 +210,7 @@ function renderRoom(v){
   const g=v.lan_gateway;roomVisible("room-gateway-panel",active&&host&&!!g);
   roomEl("room-gateway-state",g?.last_success?"目标已有响应":g?.last_error?"连接异常":"等待实际业务测试");
   roomEl("room-gateway-flows",`${g?.tcp_connected||0} / ${g?.udp_responses||0}`);roomEl("room-gateway-echo",`${g?.echo_ok||0} / ${g?.echo_failed||0}`);roomEl("room-gateway-target",g?.last_success||"--");roomEl("room-gateway-bytes",`${g?.to_lan_bytes||0} / ${g?.from_lan_bytes||0} 字节`);roomEl("room-gateway-error",g?.last_error?`最近错误（累计 ${g.failures||0} 次）：${g.last_error}`:"");roomVisible("room-gateway-error",!!g?.last_error);
+  roomEl("room-gateway-discovery",`${g?.discovery_queries||0} / ${g?.discovery_replies||0} / ${g?.discovery_dropped||0}`);
   const services=Array.isArray(v.signal_pool)?v.signal_pool.filter(x=>Number.isFinite(x.rtt_ms)).sort((a,b)=>a.rtt_ms-b.rtt_ms):[];
   roomEl("home-signal-count",services.length);
   roomList("room-idle-service-list",services,serviceRow,"尚无实测可用服务");roomList("room-service-list",[...services,...signals.filter(a=>!services.some(x=>x.address===a)).map(address=>({address}))],serviceRow,"尚无可用公共信令");
@@ -204,7 +240,7 @@ async function startRoom(mode){
         if(!value("same-cidr"))throw Error("请填写宿主实际 LAN 网段，例如 192.168.10.0/24。");
         const start=value("same-pool-start"),end=value("same-pool-end");
         if(!!start!==!!end)throw Error("地址池起始和结束 IP 请同时填写，或全部留空。");
-        same_lan={cidr:value("same-cidr"),host_lan_ip:value("same-host")||null,pool_start:start||null,pool_end:end||null,zero_config:value("same-return-mode")!=="route"};
+        same_lan={cidr:value("same-cidr"),host_lan_ip:value("same-host")||null,pool_start:start||null,pool_end:end||null,zero_config:value("same-return-mode")!=="route",discovery_ports:value("same-return-mode")!=="route"?discoveryPorts(value("same-discovery-ports")):[]};
       }else{
         if(!value("room-cidr")||!value("room-host-ip"))throw Error("请填写虚拟网段和房主 IP。");
         network={cidr:value("room-cidr"),host_ip:value("room-host-ip"),vm_bridge:null};
@@ -266,6 +302,7 @@ bind("guide-create-current",()=>showGuide(value("room-route-mode")));
 bind("guide-diag",()=>showGuide("troubleshoot"));
 bind("guide-create",()=>openRoom("host"));bind("guide-join-now",()=>openRoom("join"));
 bind("btn-open-room",()=>openRoom());for(const id of ["more-modes","home-modes"])bind(id,()=>show("modes"));
+bind("relay-health-check",checkRelayHealth);bind("profile-save",saveProfile);bind("profile-load",loadProfile);bind("update-check",checkUpdate);bind("update-install",installUpdate);
 bind("room-create",()=>startRoom("host"));bind("room-join",()=>startRoom("join"));bind("room-leave",leaveRoom);
 for(const [id,fn] of [["same-copy-return-win",()=>sameReturnRoutes(S.roomStatus).win],["same-copy-return-linux",()=>sameReturnRoutes(S.roomStatus).linux],["same-copy-cleanup-win",()=>sameReturnRoutes(S.roomStatus).cleanWin],["same-copy-cleanup-linux",()=>sameReturnRoutes(S.roomStatus).cleanLinux],["room-copy",()=>S.roomStatus?.short_code],["room-copy-link",()=>S.roomStatus?.code?"meshlink://room/"+S.roomStatus.code:""],["room-copy-lan-ip",()=>S.roomStatus?.lan_route?.target],["room-copy-lan-win",()=>S.roomStatus?.lan_status?.windows_route],["room-copy-lan-linux",()=>S.roomStatus?.lan_status?.linux_route],["room-copy-vm-ip",()=>S.roomStatus?.vm_alias],["room-copy-win-route",()=>S.roomStatus?.vm_bridge?.windows_route],["room-copy-linux-route",()=>S.roomStatus?.vm_bridge?.linux_route],["diag-copy",()=>$("diag-status").textContent]])bind(id,async()=>{try{const content=fn();if(!content)return;await copyText(content);toast("已复制到剪贴板");}catch(e){error(formatError(e));}});
 for(const id of ["agent-retry","settings-retry"])bind(id,async()=>{await ensureAgent(true);await refreshRoom();});
@@ -280,7 +317,8 @@ async function boot(){
   let relayPrefs;try{relayPrefs=readRelayPrefs(window.localStorage);}catch{relayPrefs=readRelayPrefs(null);}$("room-relay-mode").value=relayPrefs.mode;$("room-relay-address").value=relayPrefs.address;syncRelayMode();
   syncMode();setInterval(()=>{void refreshRoom();void pollInvite();},1200);
   void ensureAgent(true);void refreshRoom();void pollInvite();
+  void checkUpdate();
   if(listen){try{await listen("meshlink-invite",e=>void applyInvite(e.payload?.value));}catch{}}
 }
 boot();
-if(window.__MESHLINK_TEST__)Object.assign(window.__MESHLINK_TEST__,{S,MODES,DEFAULT_RELAY,readRelayPrefs,selectedRelay,sameReturnRoutes,show,showGuide,chooseMode,startRoom,refreshRoom,leaveRoom,runProbe,runRouteProbe,roomJoinCode,renderRoom,formatError,connectionReport,exportConnectionLog,loadLogs});
+if(window.__MESHLINK_TEST__)Object.assign(window.__MESHLINK_TEST__,{S,MODES,DEFAULT_RELAY,readRelayPrefs,selectedRelay,sameReturnRoutes,show,showGuide,chooseMode,startRoom,refreshRoom,leaveRoom,runProbe,runRouteProbe,roomJoinCode,renderRoom,formatError,connectionReport,exportConnectionLog,loadLogs,saveProfile,loadProfile,renderQuality,kickMember,checkUpdate});

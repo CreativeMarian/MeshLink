@@ -13,13 +13,16 @@ get("host-portmap").checked=true;get("guest-portmap").checked=true;get("guest-re
 let room={active:false,state:"IDLE",signal_pool:[{address:"slow.example:8883",rtt_ms:91},{address:"fast.example:8883",rtt_ms:12}]},calls=[],ticks=[],copied=[];
 const savedPrefs=new Map([["meshlink.relay", ""]]);
 const storage={getItem:k=>savedPrefs.has(k)?savedPrefs.get(k):null,setItem:(k,v)=>savedPrefs.set(k,v)};
-const hook={};const win={localStorage:storage,__MESHLINK_TEST__:hook,__TAURI__:{core:{invoke:async(name,args)=>{
+const hook={};const win={confirm:()=>true,localStorage:storage,__MESHLINK_TEST__:hook,__TAURI__:{core:{invoke:async(name,args)=>{
   calls.push([name,args]);if(name==="ensure_agent_running")return {ok:true,data:{state:"READY"}};if(name==="take_pending_invite")return null;
   if(name==="probe_game_route")return {interface_alias:"sing-box",description:"Wintun",destination_prefix:"192.168.1.0/24",source_ip:"172.19.0.1",suspected_proxy_route:true,tun_adapters:["sing-box"],proxy_processes:["v2rayN"]};
+  if(name==="check_update")return {current:"0.3.0",latest:"v0.4.0",available:true};
+  if(name==="probe_managed_relay")return {protocol:"MLR1-WSS",version:1,elapsed_ms:45};
   if(name==="probe_game_tcp")return {reachable:true,elapsed_ms:3,local_ip:"192.168.10.200"};
   if(name==="export_connection_log")return "logs/connection.txt";if(name!=="ipc_request")return {lines:[]};
   if(args.cmd==="GetRoomStatus")return {ok:true,data:room};
   if(args.cmd==="CreateRoomAdvanced"){room={active:true,state:"WAITING",role:"host",short_code:"00012345",code:"ML2-test",same_lan:true,network_cidr:"192.168.10.0/24",host_ip:"192.168.10.147",local_ip:"192.168.10.147",members:[]};return {ok:true,data:room};}
+  if(args.cmd==="KickRoomMember"){room={...room,members:room.members.filter(m=>m.id!==args.payload.member_id),blocked_members:1};return {ok:true,data:room};}
   if(args.cmd==="LeaveRoom"){room={active:false,state:"CLOSED"};return {ok:true,data:room};}
   if(args.cmd==="JoinRoomSmart"){room={active:true,state:"JOINING",role:"client",members:[]};return {ok:true,data:room};}
   return {ok:false,error:{message:"unexpected command"}};
@@ -49,9 +52,10 @@ vm.createContext(context);vm.runInContext(app,context);
   get("guide-create-current").handlers.click();assert.equal(hook.S.guideTopic,"same");
   hook.show("create");assert(get("view-create").classList.contains("active"));assert(!get("view-join").classList.contains("active"));
   get("same-cidr").value="192.168.10.0/24";get("same-host").value="192.168.10.147";get("same-pool-start").value="192.168.10.200";get("same-pool-end").value="192.168.10.230";
+  get("same-discovery-ports").value="27015,27016";hook.saveProfile();get("same-discovery-ports").value="";get("same-cidr").value="10.99.0.0/24";hook.loadProfile();assert.equal(get("same-cidr").value,"192.168.10.0/24");
   await hook.startRoom("host");
   const opts=calls.find(([n,a])=>n==="ipc_request"&&a.cmd==="CreateRoomAdvanced")[1].payload.options;
-  assert.equal(opts.same_lan.cidr,"192.168.10.0/24");assert.equal(opts.same_lan.host_lan_ip,"192.168.10.147");assert(!("short_code" in opts));assert(opts.auto_port_mapping);assert.equal(opts.same_lan.zero_config,true);assert.equal(opts.relay,"wss://meshlink-relay.dx19920210.workers.dev");assert.equal(savedPrefs.get("meshlink.relay.mode"),"auto");assert.equal(get("room-code").value,"00012345");
+  assert.equal(opts.same_lan.cidr,"192.168.10.0/24");assert.equal(opts.same_lan.host_lan_ip,"192.168.10.147");assert(!("short_code" in opts));assert(opts.auto_port_mapping);assert.equal(opts.same_lan.zero_config,true);assert.equal(Array.from(opts.same_lan.discovery_ports).join(","),"27015,27016");assert.equal(opts.relay,"wss://meshlink-relay.dx19920210.workers.dev");assert.equal(savedPrefs.get("meshlink.relay.mode"),"auto");assert.equal(get("room-code").value,"00012345");
   assert(!get("room-leave").classList.contains("hidden"));assert(get("room-status-pill").classList.contains("mode-warning"));
   await get("room-copy").handlers.click();assert.equal(copied[0],"00012345");assert.equal(get("ui-toast").textContent,"已复制到剪贴板");
   hook.showGuide("same");assert(get("view-guide").classList.contains("active"));
@@ -81,6 +85,12 @@ vm.createContext(context);vm.runInContext(app,context);
   assert.equal(pool.linux,"sudo ip route add 192.168.10.200/29 via 192.168.10.147\nsudo ip route add 192.168.10.254/32 via 192.168.10.147");
   hook.renderRoom({active:true,state:"CONNECTED",role:"host",same_lan:true,host_ip:"192.168.10.147",bridge_status:{host_lan_ip:"192.168.10.147",return_mode:"gateway",proxy_count:0},members:[{ip:"192.168.10.254",path:"IPv6"}],lan_gateway:{tcp_connected:1,udp_responses:2,echo_ok:1,last_success:"192.168.10.155"}});
   assert(get("room-same-return").classList.contains("hidden"));assert(!get("room-gateway-panel").classList.contains("hidden"));assert.equal(get("room-gateway-state").textContent,"目标已有响应");assert.equal(get("room-gateway-target").textContent,"192.168.10.155");
+  room={active:true,state:"CONNECTED",room_id:"active-room",role:"host",members:[{id:"guest",ip:"192.168.10.254",path:"IPv6"}]};hook.renderRoom(room);
+  await hook.kickMember(room.members[0]);assert(calls.some(([n,a])=>n==="ipc_request"&&a.cmd==="KickRoomMember"&&a.payload.room_id==="active-room"));assert(get("room-blocked-info").textContent.includes("1"));
+  hook.renderQuality({active:true,room_id:"rate-room",transport:{direct_tx_bytes:0,direct_rx_bytes:0,relay_tx_bytes:0,relay_rx_bytes:0}},1000);
+  hook.renderQuality({active:true,room_id:"rate-room",transport:{direct_tx_bytes:2048,direct_rx_bytes:1024,relay_tx_bytes:1024,relay_rx_bytes:0},probe_loss_pct:20,probe_samples:5},2000);
+  assert(get("quality-rate").textContent.includes("3.0 KB/s"));assert(get("quality-loss").textContent.includes("20.0%"));
+  await hook.checkUpdate();assert(!get("update-install").classList.contains("hidden"));await get("relay-health-check").handlers.click();assert(get("relay-health-result").textContent.includes("45 ms"));
   hook.renderRoom({active:false,state:"FAILED",role:"client",code:"ML2-secret",short_code:"12345678",error:"UDP handshake timed out",connection_log:{attempt_id:"test-attempt",role:"client",phase:"连接失败",elapsed_ms:45000,events:[{time_ms:1,elapsed_ms:45000,level:"ERROR",code:"ROOM_FAILED",message:"UDP handshake timed out"}]}});
   assert(!get("room-connection-log").classList.contains("hidden"));
   assert(get("room-log-preview").textContent.includes("ROOM_FAILED"));

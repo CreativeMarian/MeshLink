@@ -1,6 +1,6 @@
 //! Room data-plane PathManager: authenticated per-endpoint UDP probes, IPv6 preference and
 //! stable failover without replacing the Noise channel or the virtual IP.
-use std::collections::HashMap;
+use std::collections::{HashMap,VecDeque};
 use std::net::SocketAddr;
 use std::time::{Duration,Instant};
 use crate::relay::rank;
@@ -15,11 +15,13 @@ struct Health {
     good_since:Option<Instant>,
     rtt_ms:f64,
     outstanding:Option<(u64,Instant)>,
+    samples:VecDeque<bool>,
 }
 impl Default for Health {
-    fn default()->Self{Self{last_ok:None,good_since:None,rtt_ms:f64::INFINITY,outstanding:None}}
+    fn default()->Self{Self{last_ok:None,good_since:None,rtt_ms:f64::INFINITY,outstanding:None,samples:VecDeque::new()}}
 }
 impl Health {
+    fn result(&mut self,ok:bool){if self.samples.len()==30{self.samples.pop_front();}self.samples.push_back(ok);}
     fn fresh(&self,now:Instant)->bool{self.last_ok.is_some_and(|t|now.saturating_duration_since(t)<DEAD)}
     fn success(&mut self,now:Instant,ms:Option<f64>){
         if !self.fresh(now){self.good_since=Some(now);}
@@ -63,7 +65,9 @@ impl DirectPaths{
         for a in targets {
             self.serial=self.serial.wrapping_add(1);
             let n=self.serial;
-            self.paths.get_mut(&a).unwrap().outstanding=Some((n,now));
+            let h=self.paths.get_mut(&a).unwrap();
+            if h.outstanding.is_some(){h.result(false);}
+            h.outstanding=Some((n,now));
             out.push((a,n.to_be_bytes()));
         }
         out
@@ -74,7 +78,7 @@ impl DirectPaths{
         let Some(h)=self.paths.get_mut(&addr)else{return false;};
         let Some((expected,sent))=h.outstanding else{return false;};
         if expected!=n||now.saturating_duration_since(sent)>=DEAD{return false;}
-        h.outstanding=None;
+        h.outstanding=None;h.result(true);
         h.success(now,Some(now.saturating_duration_since(sent).as_secs_f64()*1000.0));
         true
     }
@@ -98,6 +102,7 @@ impl DirectPaths{
     }
     pub fn active(&self)->Option<SocketAddr>{self.active}
     pub fn rtt(&self)->Option<f64>{self.active.and_then(|a|self.paths.get(&a)).map(|h|h.rtt_ms).filter(|x|x.is_finite())}
+    pub fn probe_quality(&self)->(Option<f64>,usize){let Some(h)=self.active.and_then(|a|self.paths.get(&a))else{return (None,0);};let n=h.samples.len();((n>0).then(||100.0*h.samples.iter().filter(|ok|!**ok).count() as f64/n as f64),n)}
     pub fn switches(&self)->u32{self.switches}
 }
 
@@ -123,6 +128,15 @@ mod tests{
             assert_eq!(p.choose(now+Duration::from_millis(20)),Some(want));
         }
         assert_eq!(p.switches(),2);
+    }
+    #[test]
+    fn probe_quality_counts_confirmed_and_missed_round_trips(){
+        let a="127.0.0.1:1001".parse().unwrap();let t=Instant::now();
+        let mut p=DirectPaths::default();p.initial(a,t);assert_eq!(p.probe_quality(),(None,0));
+        let token=p.probes(&[a],t)[0].1;p.ack(a,&token,t+Duration::from_millis(5));
+        p.probes(&[a],t+Duration::from_secs(2));
+        let token=p.probes(&[a],t+Duration::from_secs(4))[0].1;p.ack(a,&token,t+Duration::from_secs(4)+Duration::from_millis(10));
+        assert_eq!(p.probe_quality(),(Some(100.0/3.0),3));
     }
     #[test]
     fn alternate_traffic_without_roundtrip_does_not_activate(){

@@ -80,6 +80,12 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test --locked -p mesh-agent --lib room:: -- --test-threads=1
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Multi-member local data-plane soak
+        shell: pwsh
+        run: |
+          $env:MESHLINK_SOAK_SECONDS = '30'
+          cargo test --locked -p mesh-agent --lib room::tests::room_traffic_soak -- --ignored --test-threads=1 --nocapture
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Agent IPC and transport integration
         shell: pwsh
         run: |

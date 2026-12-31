@@ -13,6 +13,7 @@ mod ipc;
 mod supervisor;
 mod invite;
 mod diagnostics;
+mod update;
 
 use tauri::Manager;
 
@@ -34,6 +35,9 @@ fn main() {
             ipc::agent_connect,
             ipc::ensure_agent_running,
             ipc::ipc_request,
+            update::check_update,
+            update::probe_managed_relay,
+            update::install_update,
             diagnostics::probe_game_tcp,
             diagnostics::probe_game_route,
             ipc::read_log_files,

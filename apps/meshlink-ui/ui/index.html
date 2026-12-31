@@ -65,6 +65,7 @@
         <label>宿主机 LAN IP（留空自动识别）<input id="same-host" class="room-input" placeholder="例如 192.168.10.147" spellcheck="false"></label>
         <label>虚拟机通信方式<select id="same-return-mode" class="room-input"><option value="gateway" selected>免配置转发（推荐）</option><option value="route">保留成员原始 IP · 回程路由</option></select></label>
         <p id="same-mode-note" class="field-help">游戏服务器不需要安装软件或添加路由，远程玩家仍访问原始 IP 和任意 TCP/UDP 端口。服务端看到宿主机 LAN IP。</p>
+        <details id="same-discovery-fields" class="room-advanced"><summary>UDP 广播搜房（实验，可选）</summary><div class="room-settings"><label>游戏广播查询端口<input id="same-discovery-ports" class="room-input" placeholder="例如 27015,27016" spellcheck="false"></label><p>仅转发指定 UDP 广播查询及原地址单播回复；最多 8 个端口。留空关闭。不是完整二层网桥，部分游戏无法自动搜房，建议直接输入 IP。</p></div></details>
         <details class="room-advanced"><summary>预留成员地址池（可选）</summary><div class="room-settings">
           <label>起始 IP<input id="same-pool-start" class="room-input" placeholder="例如 192.168.10.200"></label>
           <label>结束 IP<input id="same-pool-end" class="room-input" placeholder="例如 192.168.10.230"></label>
@@ -80,7 +81,7 @@
         <label class="room-check"><input id="room-lan-whole" type="checkbox"> 路由整个真实 LAN 网段</label>
         <label id="room-lan-cidr-field" class="hidden">真实 LAN 网段（留空自动识别）<input id="room-lan-cidr" class="room-input" placeholder="192.168.1.0/24"></label>
         <label>宿主机 LAN IP（留空自动识别）<input id="room-lan-gateway" class="room-input" placeholder="192.168.1.100"></label>
-        <label>虚拟机通信方式<select id="lan-return-mode" class="room-input"><option value="gateway" selected>免配置转发（推荐）</option><option value="route">保留成员原始 IP · 手动路由</option><option value="nat">系统 WinNAT（兼容性实验）</option></select></label>
+        <label>虚拟机通信方式<select id="lan-return-mode" class="room-input"><option value="gateway" selected>免配置转发（推荐）</option><option value="route">保留成员原始 IP · 手动路由</option></select></label>
         <p id="lan-mode-note" class="field-help">默认用宿主机 LAN IP 转发所有 TCP/UDP 端口，不依赖 WinNAT 或虚拟机回程路由。</p>
       </div>
       <details class="room-advanced"><summary>智能连接 · 端口映射与备用中继</summary><div class="room-settings">
@@ -90,7 +91,7 @@
         <label id="room-relay-custom-field" class="hidden">自定义中继<input id="room-relay-address" class="room-input" placeholder="wss://relay.example.com 或 主机:34443" spellcheck="false"></label>
         <p>优先 IPv6 / IPv4 直连，不通时才通过中继转发加密游戏数据；直连恢复后自动切回。房主仍是服务端，成员只需输入连接码。</p>
       </div></details>
-      <button id="room-create" class="launch-button" type="button">创建并生成连接码 ↗</button>
+      <div class="action-row"><button id="profile-save" type="button" class="btn btn-secondary">保存当前配置</button><button id="profile-load" type="button" class="btn btn-secondary">载入已保存配置</button></div><p id="profile-result" class="muted" role="status"></p><button id="room-create" class="launch-button" type="button">创建并生成连接码 ↗</button>
     </article>
     <article class="glass-panel connection-explanation mode-explanation"><div class="form-heading"><span class="mode-symbol symbol-same" id="mode-icon" aria-hidden="true"></span><h2 id="mode-title">同网段 IPv4 桥接</h2></div><p id="mode-fit"></p><div class="mode-diagram diagram-preview" id="mode-diagram"><div class="network-node"><span class="node-icon node-client" aria-hidden="true"></span><strong id="mode-node-source">远程玩家</strong><small id="mode-node-source-note">同网段 IP</small></div><span class="node-link" aria-hidden="true"></span><div class="network-node"><span class="node-icon node-host" aria-hidden="true"></span><strong id="mode-node-host">房主</strong><small id="mode-node-host-note">免配置转发</small></div><span class="node-link" aria-hidden="true"></span><div class="network-node"><span class="node-icon node-server" aria-hidden="true"></span><strong id="mode-node-target">虚拟机</strong><small id="mode-node-target-note">真实 LAN IP</small></div></div><div class="limit-note"><strong>使用条件</strong><p id="mode-limit" class="muted"></p></div><div class="action-row"><button id="guide-create-current" class="btn btn-primary">查看当前模式教程</button><button id="more-modes" class="btn btn-secondary">比较全部连接方式</button></div></article>
   </div>
@@ -134,7 +135,15 @@
           </article>
           <article class="glass-panel members-panel">
             <div class="panel-title-row"><h2>房间成员</h2><span class="muted">实时连接状态</span></div>
-            <div id="room-members" class="room-members"><p class="muted">等待其他成员加入...</p></div>
+            <p id="room-blocked-info" class="muted hidden"></p><div id="room-members" class="room-members"><p class="muted">等待其他成员加入...</p></div>
+          </article>
+          <article class="glass-panel" id="room-quality-panel">
+            <div class="panel-title-row"><div><h2>网络质量</h2><p>实际通道采样 · 房主为当前成员汇总</p></div></div>
+            <div class="room-network-row"><span>发送 / 接收速率</span><strong id="quality-rate">--</strong></div>
+            <div class="room-network-row"><span>RTT / 探测未应答率</span><strong id="quality-loss">--</strong></div>
+            <div class="room-network-row"><span>累计直连发送 / 接收</span><strong id="quality-direct">--</strong></div>
+            <div class="room-network-row"><span>累计中继入队 / 接收</span><strong id="quality-relay">--</strong></div>
+            <p class="muted" id="quality-note">探测失败率不是游戏协议精确丢包率。速率含数据、信令和探测；入队不代表对端已经收到。</p>
           </article>
           <article id="room-network-panel" class="glass-panel hidden">
             <div class="panel-title-row"><h2>虚拟网络</h2><span id="room-network-cidr" class="path-tag">--</span></div>
@@ -186,6 +195,7 @@
             <div class="room-network-row"><span>实际 Ping 成功 / 失败</span><strong id="room-gateway-echo">0 / 0</strong></div>
             <div class="room-network-row"><span>最近验证的 LAN IP</span><strong id="room-gateway-target">--</strong></div>
             <div class="room-network-row"><span>业务数据发送 / 接收</span><strong id="room-gateway-bytes">0 / 0 字节</strong></div>
+            <div class="room-network-row"><span>UDP 搜房查询 / 回复 / 丢弃</span><strong id="room-gateway-discovery">0 / 0 / 0</strong></div>
             <p id="room-gateway-error" class="muted hidden"></p>
             <p>使用客户端诊断测试实际游戏端口；已验证一个端口不代表该设备全部端口开放。</p>
           </article>
@@ -197,7 +207,7 @@
           <div class="signal-divider"></div>
           <p class="signal-label">可用服务 · 延迟排序</p>
           <div id="room-service-list" class="room-service-list"><p class="signal-empty">等待实测结果</p></div>
-          <div class="direct-note"><strong>智能连接状态</strong><p id="room-nat-status">NAT：检测中</p><p id="room-portmap-status">端口映射：检测中</p><p id="room-relay-status">备用中继：未启用</p><p>直连优先；仅在房主启用时使用加密 WSS / TCP 中继。公共信令不承载游戏数据，成员间由房主转发。</p></div>
+          <div class="direct-note"><strong>智能连接状态</strong><p id="room-nat-status">NAT：检测中</p><p id="room-portmap-status">端口映射：检测中</p><p id="room-relay-status">备用中继：未启用</p><p id="room-relay-traffic">中继流量：--</p><p id="relay-health-result" role="status">默认中继 HTTPS 健康：待检查</p><button id="relay-health-check" type="button" class="btn btn-secondary btn-sm">检查默认中继</button><p>直连优先；仅在房主启用时使用加密 WSS / TCP 中继。公共信令不承载游戏数据，成员间由房主转发。</p></div>
         </aside>
       </div>
 
@@ -240,7 +250,7 @@
         <li>数字码查找失败时，可让房主复制「备用邀请链接」再粘贴加入。</li>
       </ol></section>
     </div>
-    <div class="guide-note"><strong>IP 与房间</strong><p>房间最多 32 人（含房主）。支持私有 IPv4 /16–/30 网段，不能使用网络地址、广播地址、重复地址或与本机冲突的地址。成员退房只断开自己；房主退房会关闭房间。房间模式由房主统一决定，成员不用重复选择。</p></div>
+    <div class="guide-note"><strong>IP 与房间</strong><p>房间最多 32 人（含房主）。支持私有 IPv4 /16–/30 网段，不能使用网络地址、广播地址、重复地址或与本机冲突的地址。成员退房只断开自己；房主退房会关闭房间。房间模式由房主统一决定，成员不用重复选择。房主可保存配置并在下次建房时载入，连接码每次随机生成。房主也可在成员列表移除成员；该设备在当前房间不能再次加入。</p></div>
     <div class="action-row"><button id="guide-create" class="btn btn-secondary">前往创建房间</button><button id="guide-join-now" class="btn btn-primary">前往加入房间</button></div>
   </article>
   <article id="guide-page-same" class="guide-page glass-panel hidden">
@@ -262,7 +272,7 @@
         <dt>客户端游戏连接 IP</dt><dd><code>192.168.10.155</code></dd>
       </dl><h3>客户端操作</h3><p>输入连接码，自动获取 IP 或指定同网段空闲 IP。已连接后，在游戏里直接填虚拟机真实 IP 与原端口。</p></section>
     </div>
-    <div class="guide-note"><strong>注意</strong><p>网段应与房主实际网卡一致（例如 /24 对应 255.255.255.0），不能随意设置成另一个网段。客户端物理 LAN 不得与房主真实网段重叠。地址冲突探测不能保证发现离线设备或未来 DHCP 冲突。免配置转发支持客户端主动发起的 TCP/UDP 和 ICMP Echo，不支持虚拟机主动连接远程成员、物理 LAN 广播或任意 IP 协议。若必须保留成员原始 IP，请选择回程路由模式，并按房间页面生成的 Windows/Linux 路由配置（预留地址池可一次配置）。</p></div>
+    <div class="guide-note"><strong>注意</strong><p>网段应与房主实际网卡一致（例如 /24 对应 255.255.255.0），不能随意设置成另一个网段。客户端物理 LAN 不得与房主真实网段重叠。地址冲突探测不能保证发现离线设备或未来 DHCP 冲突。免配置转发支持客户端主动发起的 TCP/UDP 和 ICMP Echo，不支持虚拟机主动连接远程成员、完整物理 LAN 广播或任意 IP 协议。实验性 UDP 搜房仅代理配置端口的广播查询及单播回复，不保证所有游戏可用。若必须保留成员原始 IP，请选择回程路由模式，并按房间页面生成的 Windows/Linux 路由配置（预留地址池可一次配置）。</p></div>
     <button id="guide-use-same" class="btn btn-primary select-mode" data-mode="same">使用此方式创建房间</button>
   </article>
   <article id="guide-page-room" class="guide-page glass-panel hidden">
@@ -340,7 +350,7 @@
 </section>
 <section id="view-settings" class="view">
   <div class="room-header"><div><h1>设置</h1><p>后台服务与运行诊断。</p></div></div>
-  <div class="settings-grid"><article class="glass-panel settings-card"><div class="form-heading"><span class="mode-symbol symbol-room" aria-hidden="true"></span><h2>后台网络服务</h2></div><p>这是 MeshLink 的本机后台程序，不是连接模式。正常时无需手动操作。</p><div class="settings-state"><span class="mode-pill mode-warning" id="settings-agent-pill"><span class="mode-dot"></span><span id="settings-agent">正在启动...</span></span></div><div class="action-row"><button id="settings-retry" class="btn btn-secondary">刷新/恢复服务</button><button id="settings-diag" class="btn btn-primary">打开诊断</button></div></article>
+  <div class="settings-grid"><article class="glass-panel settings-card"><div class="form-heading"><span class="mode-symbol symbol-room" aria-hidden="true"></span><h2>软件更新</h2></div><p>启动后自动检查 GitHub 正式版本；下载后校验 SHA-256，确认退出房间再安装。</p><p id="update-status" class="muted" role="status">正在检查版本…</p><div class="action-row"><button id="update-check" class="btn btn-secondary" type="button">检查更新</button><button id="update-install" class="btn btn-primary hidden" type="button">下载并安装</button></div></article><article class="glass-panel settings-card"><div class="form-heading"><span class="mode-symbol symbol-room" aria-hidden="true"></span><h2>后台网络服务</h2></div><p>这是 MeshLink 的本机后台程序，不是连接模式。正常时无需手动操作。</p><div class="settings-state"><span class="mode-pill mode-warning" id="settings-agent-pill"><span class="mode-dot"></span><span id="settings-agent">正在启动...</span></span></div><div class="action-row"><button id="settings-retry" class="btn btn-secondary">刷新/恢复服务</button><button id="settings-diag" class="btn btn-primary">打开诊断</button></div></article>
   <article class="glass-panel settings-help settings-card"><div class="form-heading"><span class="mode-symbol symbol-lan" aria-hidden="true"></span><h2>使用教程</h2></div><p>三种连接方式、房主与成员配置、虚拟机、IP 分配和 v2rayN/TUN 排查。</p><button id="settings-guide" class="btn btn-primary">打开完整教程</button></article></div>
 </section>
 <section id="view-diag" class="view">

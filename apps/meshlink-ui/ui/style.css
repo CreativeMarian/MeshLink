@@ -404,3 +404,8 @@ progress::-moz-progress-bar {background:#8aa746;border-radius:8px;}
 .connection-output {max-height:440px;min-height:140px;margin-top:12px;}
 .log-path {overflow-wrap:anywhere;white-space:pre-wrap;margin-top:8px;}
 .log-category {width:auto;min-width:115px;max-width:100%;padding:8px 12px;}
+
+#room-members .room-member-row { flex-wrap:wrap; }
+.member-remove{margin-left:auto;white-space:nowrap;}
+#room-quality-panel .room-network-row strong { text-align:right; overflow-wrap:anywhere; }
+#room-quality-panel .room-network-row { gap:12px; }

@@ -120,6 +120,7 @@ pub(crate) enum CommandKind {
     JoinRoomConfigured { code:String, local_ip:Ipv4Addr },
     JoinRoomSmart { code:String, local_ip:Option<Ipv4Addr>, auto_port_mapping:bool, allow_relay:bool },
     LeaveRoom,
+    KickRoomMember { room_id: String, member_id: String },
     CancelSession,
     DisconnectPeer { peer: String },
     CreateFriendInvite { ttl: String, max_uses: i64 },
@@ -625,6 +626,15 @@ impl AgentCore {
                 let _ = reply.send(match result {
                     Ok(v) => ok(serde_json::to_value(v).unwrap_or_default()),
                     Err(e) => error_response(id, "ROOM_START_FAILED", e),
+                });
+            }
+            CommandKind::KickRoomMember {room_id, member_id} => {
+                let room=self.clone();
+                let result=tokio::task::spawn_blocking(move || room.room.kick(&room_id,&member_id)).await;
+                let _=reply.send(match result {
+                    Ok(Ok(()))=>ok(serde_json::to_value(self.room.status()).unwrap_or_default()),
+                    Ok(Err(e))=>error_response(id,"ROOM_KICK_FAILED",e),
+                    Err(e)=>error_response(id,"ROOM_KICK_FAILED",e.to_string()),
                 });
             }
             CommandKind::LeaveRoom => {
@@ -1442,7 +1452,7 @@ impl AgentHandle {
     /// 处理一条 IPC 请求（同步：查询直读共享状态，动作经命令通道）。
     pub fn request(&self, req: Request) -> Response {
         let Request { id, command } = req;
-        if room_only()&&!matches!(&command,Command::GetStatus|Command::GetDiagnostics|Command::GetRoomStatus|Command::GetSignalServices|Command::CreateRoom|Command::CreateRoomConfigured{..}|Command::CreateRoomAdvanced{..}|Command::JoinRoom{..}|Command::JoinRoomConfigured{..}|Command::JoinRoomSmart{..}|Command::LeaveRoom|Command::Shutdown){
+        if room_only()&&!matches!(&command,Command::GetStatus|Command::GetDiagnostics|Command::GetRoomStatus|Command::GetSignalServices|Command::CreateRoom|Command::CreateRoomConfigured{..}|Command::CreateRoomAdvanced{..}|Command::JoinRoom{..}|Command::JoinRoomConfigured{..}|Command::JoinRoomSmart{..}|Command::LeaveRoom|Command::KickRoomMember{..}|Command::Shutdown){
             return error_response(id,"ROOM_ONLY","桌面版仅支持多人房间");
         }
         match command {
@@ -1461,6 +1471,7 @@ impl AgentHandle {
             Command::JoinRoomConfigured {code,local_ip}=>self.dispatch(id,CommandKind::JoinRoomConfigured{code,local_ip}),
             Command::JoinRoom { code } => self.dispatch(id, CommandKind::JoinRoom { code }),
             Command::LeaveRoom => self.dispatch(id, CommandKind::LeaveRoom),
+            Command::KickRoomMember{room_id,member_id}=> self.dispatch(id, CommandKind::KickRoomMember{room_id,member_id}),
             Command::JoinQuickSession { code } => {
                 if !valid_code(&code) {
                     return error_response(id, "SESSION_CODE_INVALID", "连接码必须是 6 位数字");

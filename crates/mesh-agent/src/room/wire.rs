@@ -202,7 +202,7 @@ pub enum Signal {
     Reject { guest:String, request:String, reason:String },
 }
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub struct Member { pub id:String, pub ip:Ipv4Addr, pub path:String, #[serde(default)] pub rtt_ms:Option<f64> }
+pub struct Member { pub id:String, pub ip:Ipv4Addr, pub path:String, #[serde(default)] pub rtt_ms:Option<f64>, #[serde(default)] pub probe_loss_pct:Option<f64>, #[serde(default)] pub probe_samples:usize }
 
 pub const READY:u8=1;
 pub const WELCOME:u8=2;

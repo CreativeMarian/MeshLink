@@ -37,6 +37,7 @@ pub struct SameLanOptions {
     #[serde(default)] pub pool_start:Option<Ipv4Addr>,
     #[serde(default)] pub pool_end:Option<Ipv4Addr>,
     #[serde(default="default_true")] pub zero_config:bool,
+    #[serde(default)] pub discovery_ports:Vec<u16>,
 }
 #[derive(Debug,Clone,PartialEq,Serialize,Deserialize)]
 pub struct RoomCreateOptions {
@@ -68,6 +69,7 @@ pub enum Command {
     JoinRoomSmart { code:String, local_ip:Option<Ipv4Addr>, #[serde(default="default_true")] auto_port_mapping:bool, #[serde(default="default_true")] allow_relay:bool },
     GetRoomStatus,
     LeaveRoom,
+    KickRoomMember { room_id: String, member_id: String },
     GetSignalServices,
     /// 取消当前会话（回到 READY）。
     CancelSession,
