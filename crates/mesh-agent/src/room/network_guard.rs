@@ -142,6 +142,35 @@ impl NetworkGuard {
         }
         Self::from_snapshot_with_relay(adapter,original,allow_relay)
     }
+    /// TAP is pre-installed and explicitly selected by both name and GUID.
+    /// Unlike temporary Wintun, it may already be up. Never change its binding.
+    pub(super) fn begin_tap_logged(adapter:&str,guid:&str,trace:&Trace,allow_relay:bool)->Result<Self,String>{
+        let original=snapshot()?;
+        let guard=Self::from_tap_snapshot(adapter,guid,original,allow_relay)?;
+        let policy=guard.uplink_policy();
+        trace.info("TAP_GUARD",format!("已核对专用 TAP 网卡 {adapter}，没有默认/分流路由；非 TAP 出口 v4={:?}, v6={:?}",policy.v4,policy.v6));
+        Ok(guard)
+    }
+    fn from_tap_snapshot(adapter:&str,guid:&str,original:Snapshot,allow_relay:bool)->Result<Self,String>{
+        let norm=|s:&str|s.trim_matches(|c|c=='{'||c=='}').to_ascii_lowercase();
+        let a=original.adapters.iter().find(|a|owned(a,adapter)&&norm(&a.guid)==norm(guid))
+            .ok_or("选定 TAP 网卡名称与 GUID 不匹配")?;
+        let desc=a.description.to_ascii_lowercase();
+        if !(desc.contains("tap-windows")||desc.contains("tap-windows6")){
+            return Err("选中网卡不是 TAP-Windows6；拒绝打开物理网卡".into());
+        }
+        if original.routes.iter().any(|r|r.index==a.index||r.alias.eq_ignore_ascii_case(adapter)){
+            return Err("专用 TAP 网卡已有默认/分流路由，拒绝启用二层实验模式".into());
+        }
+        if original.ip_interfaces.iter().any(|i|i.index==a.index&&i.family=="IPv4"&&i.dhcp.eq_ignore_ascii_case("Enabled")){
+            return Err("实验 TAP 必须预配置静态地址且禁用 DHCP，暂不支持自动 DHCP 配置".into());
+        }
+        let policy=uplink_policy(&original,adapter);
+        if !allow_relay&&policy.pin&&policy.v4.is_none()&&policy.v6.is_none(){
+            return Err("未检测到可用的独立非 TAP/TUN 网络出口".into());
+        }
+        Ok(Self{original,adapter:adapter.into()})
+    }
     pub(super) fn uplink_policy(&self)->UplinkPolicy{uplink_policy(&self.original,&self.adapter)}
     fn from_snapshot(adapter:&str,original:Snapshot)->Result<Self,String>{Self::from_snapshot_with_relay(adapter,original,false)}
     fn from_snapshot_with_relay(adapter:&str,original:Snapshot,allow_relay:bool)->Result<Self,String>{

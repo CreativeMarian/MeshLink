@@ -32,6 +32,8 @@ pub struct OverlayConfig {
 
 /// Overlay 后端统一接口（Agent 编排层唯一依赖形态）。
 pub trait OverlayBackend: Send {
+    fn is_ethernet(&self)->bool{false}
+    fn tap_guid(&self)->Option<&str>{None}
     /// 创建/配置 Overlay 接口 + 本机 IP（幂等：已 up 时返回 Ok）。
     fn bring_up(&mut self, cfg: OverlayConfig) -> Result<(), MeshError>;
     /// Room-specific group traffic policy. Mock and custom backends can keep their existing behavior.
@@ -409,4 +411,83 @@ mod tests {
         let got = ov.recv_timeout(Duration::from_millis(50)).unwrap();
         assert_eq!(got, Some(vec![1, 2, 3]));
     }
+}
+
+// Experimental dedicated Ethernet backend for development builds. IPs and the
+// host bridge must be configured outside MeshLink; no physical NIC bindings,
+// default routes, DHCP, guest IP address or firewall rules are changed here.
+#[cfg(windows)]
+pub struct ManualTapOverlay {
+    guid:String,
+    expected_ip:Ipv4Addr,
+    tap:Mutex<Option<mesh_l2::tap::Tap>>,
+    ip:Option<Ipv4Addr>,
+}
+#[cfg(windows)]
+impl ManualTapOverlay {
+    pub fn new(guid:String,expected_ip:Ipv4Addr)->Self{
+        Self{guid,expected_ip,tap:Mutex::new(None),ip:None}
+    }
+}
+#[cfg(windows)]
+impl OverlayBackend for ManualTapOverlay {
+    fn is_ethernet(&self)->bool{true}
+    fn tap_guid(&self)->Option<&str>{Some(&self.guid)}
+    fn bring_up(&mut self,cfg:OverlayConfig)->Result<(),MeshError>{
+        if cfg.local_ip!=self.expected_ip{
+            return Err(overlay_err("Ethernet TAP",format!("预配置 IP {} 与分配 IP {} 不一致；实验模式不自动改地址",self.expected_ip,cfg.local_ip)));
+        }
+        let mut tap=self.tap.lock().unwrap();
+        if tap.is_none(){*tap=Some(mesh_l2::tap::Tap::open(&self.guid).map_err(|e|overlay_err("TAP 启动失败",e))?);}
+        self.ip=Some(cfg.local_ip);
+        Ok(())
+    }
+    fn send_packet(&self,pkt:&[u8])->Result<(),MeshError>{
+        self.tap.lock().unwrap().as_mut().ok_or_else(||overlay_err("TAP","未启动"))?
+            .write_frame(pkt,Duration::from_millis(100)).map_err(|e|overlay_err("TAP TX",e))
+    }
+    fn recv_timeout(&self,timeout:Duration)->Result<Option<Vec<u8>>,MeshError>{
+        self.tap.lock().unwrap().as_mut().ok_or_else(||overlay_err("TAP","未启动"))?
+            .read_frame(timeout).map_err(|e|overlay_err("TAP RX",e))
+    }
+    fn add_peer_route(&mut self,_:Ipv4Addr)->Result<(),MeshError>{
+        Err(overlay_err("TAP","Ethernet 模式不安装独立 IPv4 主机路由"))
+    }
+    fn remove_peer_route(&mut self,_:Ipv4Addr)->Result<(),MeshError>{Ok(())}
+    fn routes_installed(&self)->Vec<Ipv4Addr>{vec![]}
+    fn local_ip(&self)->Option<Ipv4Addr>{self.ip}
+    fn teardown(&mut self)->Result<(),MeshError>{
+        self.ip=None;
+        if let Some(mut tap)=self.tap.lock().unwrap().take(){
+            tap.disconnect().map_err(|e|overlay_err("TAP 断开失败",e))?;
+        }
+        Ok(())
+    }
+    fn kind(&self)->&'static str{"tap"}
+}
+
+#[cfg(test)]
+#[derive(Clone,Default)]
+pub(crate) struct EthernetMock(MockOverlay);
+#[cfg(test)]
+impl EthernetMock {
+    pub(crate) fn outgoing(&self,frame:Vec<u8>){self.0.inject_outgoing(frame);}
+    pub(crate) fn incoming(&self)->Vec<Vec<u8>>{self.0.take_injected()}
+}
+#[cfg(test)]
+impl OverlayBackend for EthernetMock {
+    fn is_ethernet(&self)->bool{true}
+    fn bring_up(&mut self,cfg:OverlayConfig)->Result<(),MeshError>{self.0.bring_up(cfg)}
+    fn send_packet(&self,pkt:&[u8])->Result<(),MeshError>{
+        let mut s=self.0.state.lock().unwrap();
+        if !s.up{return Err(overlay_err("Ethernet mock","not up"));}
+        s.injected.push(pkt.to_vec());Ok(())
+    }
+    fn recv_timeout(&self,t:Duration)->Result<Option<Vec<u8>>,MeshError>{self.0.recv_timeout(t)}
+    fn add_peer_route(&mut self,_:Ipv4Addr)->Result<(),MeshError>{Err(overlay_err("Ethernet mock","unexpected IPv4 route"))}
+    fn remove_peer_route(&mut self,_:Ipv4Addr)->Result<(),MeshError>{Err(overlay_err("Ethernet mock","unexpected IPv4 route removal"))}
+    fn routes_installed(&self)->Vec<Ipv4Addr>{vec![]}
+    fn local_ip(&self)->Option<Ipv4Addr>{self.0.local_ip()}
+    fn teardown(&mut self)->Result<(),MeshError>{self.0.teardown()}
+    fn kind(&self)->&'static str{"ethernet-mock"}
 }

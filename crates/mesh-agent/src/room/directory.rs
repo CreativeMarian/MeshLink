@@ -146,7 +146,7 @@ mod tests{
         assert!(!pool.ranked().is_empty(),"No public MQTT brokers reachable");
         let stop=Arc::new(AtomicBool::new(false));
         let code=new_code().unwrap();
-        let invite=Invite{secret:[19;32],host_id:"directory-ci-host".into(),host_key:[29;32],brokers:pool.room_brokers(),candidates:vec!["127.0.0.1:12345".parse().unwrap()],custom:None,lan:None,same_lan:false,relay:None};
+        let invite=Invite{secret:[19;32],host_id:"directory-ci-host".into(),host_key:[29;32],brokers:pool.room_brokers(),candidates:vec!["127.0.0.1:12345".parse().unwrap()],custom:None,lan:None,same_lan:false,ethernet:false,relay:None};
         let expected=invite.room_id();
         let mut host=Host::new(code.clone(),&pool,stop.clone(),None);
         host.lan=None;
