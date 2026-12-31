@@ -66,6 +66,17 @@ flowchart LR
 - **兼容性与代理**：按接口描述提示 VMware、Hyper-V、VirtualBox、TAP 等平台；区分专用网桥与活动外部 TUN，显示 MeshLink UDP 使用的非 TUN IPv4/IPv6 出口、代理检测结果。启动时核对专用桥成员、实际默认路由；不更改第三方代理、网关或 DNS。界面与日志提供上述数据，不代表每台 VM 的真实网络已通。
 - **持续自动化**：独立 Windows CI 增加四成员 120 秒真实本机 UDP 加密房间压力循环、满 MTU 回包、广播、离开/同 IP 重连；原生双 TAP 网桥测试增加 DHCP 实际发现及同 VLAN 两份响应、IPv6 重复 DAD。物理网络的长时间运行由现场验证。
 
+### 本轮自动化验收（2027-01-01）
+
+源码提交 `f4c3897`，[完整 CI 记录](https://github.com/CreativeMarian/MeshLink/actions/runs/53010909346)，四个作业全部通过：
+
+- Linux 二层核心 11 项、Windows 二层核心 12 项、IPC 23 项、Windows 房间回归 58 项。
+- Windows 四名成员加房主：120 秒、378 轮满 MTU 单播及广播，离开后以同一 IP 重新加入，泛洪限速无误丢弃。
+- 原生 Windows 双 TAP：实际 DHCPDISCOVER 到达 VM 端口，两台模拟 DHCP 服务的响应被识别；同地址 IPv6 DAD 竞争跨实际网桥被检测；ARP、UDP、ICMP、原 IP、满 MTU、重复 IPv4 拒绝及显式拆桥恢复通过。
+- 官方签名驱动准备、TAP 临时地址生命周期、桌面准备入口、UI 合约、现场脚本语法和 Windows x64 便携包构建通过。
+
+[下载本轮 v0.5.0 二层开发测试包](https://github.com/CreativeMarian/MeshLink/actions/runs/53010909346/artifacts/18348897486)（需登录有仓库权限的 GitHub 账号，Actions 产物有保留期限）。压缩包内含 SHA256 校验文件。以上使用隔离运行器与模拟 VM/成员端口，不是实际 VMware、Hyper-V、v2rayN 或跨运营商的现场验收。
+
 ### 一次性现场验收（由使用者执行）
 
 | 环境 | 检查项目 |

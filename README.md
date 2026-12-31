@@ -227,7 +227,7 @@ flowchart TD
 
 开发预览新增 DHCPv4 主动/被动服务发现与同 VLAN 多服务提示、实时 MAC/VLAN 学习表、广播/组播/未知单播统计和双层限速、IPv6 DAD 冲突检测、代理 TUN 与 VM 平台识别。房主仍负责地址分配和交换，不向 DHCP 服务器申请地址；IPv6 冲突仅诊断提示。测试包附有只读 `check-ethernet-field.ps1`，可持续采样游戏 VM 可达性和网络状态，方便真实 VMware、Hyper-V、代理及多人长时间验收。
 
-详细 [二层部署教程与测试记录](docs/ai/L2_BRIDGE.md) · [Windows 原生验收日志](https://github.com/CreativeMarian/MeshLink/actions/runs/53005067705)
+详细 [二层部署教程与测试记录](docs/ai/L2_BRIDGE.md) · [最新 CI（四项通过）](https://github.com/CreativeMarian/MeshLink/actions/runs/53010909346) · [二层开发测试包](https://github.com/CreativeMarian/MeshLink/actions/runs/53010909346/artifacts/18348897486)
 
 ## 开发与构建
 
