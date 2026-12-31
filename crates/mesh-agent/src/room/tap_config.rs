@@ -307,23 +307,49 @@ foreach($role in @(@{Name='MeshLink Ethernet';Guid=$tapGuid},@{Name='MeshLink VM
     };
     let a=i.host(network).expect("verify isolated host bridge");
     assert_eq!(normalized_guid(&a.guid).unwrap(),host_guid);
-    let mut arp=mesh_l2::arp::probe(vm.mac(),"172.30.251.201".parse().unwrap()).unwrap();
+    // The device MAC may be adopted as the Windows bridge's own MAC.
+    // Use downstream endpoint MACs, as would a real VM and remote client.
+    let vm_mac=[2,0x4d,0x4c,0x56,0,1];
+    let guest_mac=[2,0x4d,0x4c,0x47,0,1];
+    assert_ne!(vm_mac,vm.mac());assert_ne!(guest_mac,host.mac());
+    let mut arp=mesh_l2::arp::probe(vm_mac,"172.30.251.201".parse().unwrap()).unwrap();
     arp.resize(60,0);
     let deadline=Instant::now()+Duration::from_secs(30);
     loop{
         vm.write_frame(&arp,Duration::from_secs(1)).expect("inject ARP from VM-side TAP");
-        if host.read_frame(Duration::from_millis(500)).expect("receive bridged Ethernet").is_some_and(|f|f==arp){break;}
+        if host.read_frame(Duration::from_millis(500)).expect("receive bridged Ethernet").is_some_and(|f|f.len()>=42&&f[..42]==arp[..42]){break;}
         assert!(Instant::now()<deadline,"Windows bridge never delivered actual ARP broadcast");
     }
-    let mut frame=vm.mac().to_vec();frame.extend(host.mac());frame.extend([0x88,0xb5]);frame.extend([0x6a;46]);
+    let mut frame=vm_mac.to_vec();frame.extend(guest_mac);frame.extend([0x88,0xb5]);frame.extend([0x6a;46]);
     let deadline=Instant::now()+Duration::from_secs(10);
     loop{
         host.write_frame(&frame,Duration::from_secs(1)).expect("inject opaque Ethernet unicast from host TAP");
         if vm.read_frame(Duration::from_millis(300)).expect("receive return frame").is_some_and(|f|f==frame){break;}
         assert!(Instant::now()<deadline,"Windows bridge never delivered actual unicast");
     }
+    let mut reverse=guest_mac.to_vec();reverse.extend(vm_mac);reverse.extend([0x88,0xb5]);reverse.extend([0x3c;46]);
+    let deadline=Instant::now()+Duration::from_secs(10);
+    loop{
+        vm.write_frame(&reverse,Duration::from_secs(1)).expect("inject VM-origin opaque Ethernet unicast");
+        if host.read_frame(Duration::from_millis(300)).expect("receive VM-origin unicast").is_some_and(|f|f==reverse){break;}
+        assert!(Instant::now()<deadline,"Windows bridge never delivered reverse unicast");
+    }
     host.disconnect().expect("close host TAP without changing persistent bridge");
     vm.disconnect().expect("close VM-side TAP");
+}
+
+#[cfg(all(test,windows))]
+fn native_udp_frame(src_mac:[u8;6],dst_mac:[u8;6],src:Ipv4Addr,dst:Ipv4Addr,src_port:u16,dst_port:u16,body:&[u8])->Vec<u8>{
+    let mut out=dst_mac.to_vec();out.extend(src_mac);out.extend([8,0]);
+    let ip_len=(28+body.len()) as u16;
+    let mut ip=[0u8;20];ip[0]=0x45;ip[2..4].copy_from_slice(&ip_len.to_be_bytes());
+    ip[8]=64;ip[9]=17;ip[12..16].copy_from_slice(&src.octets());ip[16..20].copy_from_slice(&dst.octets());
+    let mut sum=ip.chunks_exact(2).map(|p|u16::from_be_bytes([p[0],p[1]]) as u32).sum::<u32>();
+    while sum>0xffff{sum=(sum&0xffff)+(sum>>16);}
+    ip[10..12].copy_from_slice(&(!(sum as u16)).to_be_bytes());
+    out.extend(ip);out.extend(src_port.to_be_bytes());out.extend(dst_port.to_be_bytes());out.extend(((8+body.len()) as u16).to_be_bytes());
+    out.extend([0,0]); // UDP checksum optional for IPv4.
+    out.extend(body);out.resize(out.len().max(60),0);out
 }
 
 #[cfg(all(test,windows))]
@@ -368,6 +394,7 @@ fn native_host_bridge_room_round_trip(){
     };
     assert!((201..=210).contains(&guest_ip.octets()[3]));
     let guest_mac=[2,0,0,0,0,99];
+    let vm_mac=[2,0x4d,0x4c,0x56,0,2];
     let mut arp=mesh_l2::arp::probe(guest_mac,vm_ip).unwrap();arp.resize(60,0);
     // Remote guest -> actual encrypted room -> native room TAP -> Windows
     // bridge -> VM-facing TAP. No packet is injected directly into the host
@@ -375,14 +402,36 @@ fn native_host_bridge_room_round_trip(){
     let deadline=Instant::now()+Duration::from_secs(15);
     loop{
         g.outgoing(arp.clone());
-        if vm.read_frame(Duration::from_millis(300)).expect("VM-side bridged RX").is_some_and(|f|f==arp){break;}
+        if vm.read_frame(Duration::from_millis(300)).expect("VM-side bridged RX").is_some_and(|f|f.len()>=42&&f[..42]==arp[..42]){break;}
         assert!(Instant::now()<deadline,"remote guest ARP never reached Windows bridge VM port");
     }
-    // A real IPv4 packet with an unchanged source/destination crosses the bridge
-    // in the opposite direction. Also exercise full-size raw Ethernet frames.
-    let mut reply=guest_mac.to_vec();reply.extend(vm.mac());reply.extend([0x08,0x00]);reply.extend(crate::icmp::echo_request(vm_ip,guest_ip));reply.resize(reply.len().max(60),0);
-    let mut mtu=guest_mac.to_vec();mtu.extend(vm.mac());mtu.extend([0x88,0xb5]);mtu.extend([0x4d;1500]);
-    for frame in [&reply,&mtu]{
+    // ARP response from an actual downstream MAC, then direct UDP traffic
+    // using the VM's original address; no IP alias or NAT on this path.
+    let mut arp_reply=mesh_l2::arp::probe(vm_mac,guest_ip).unwrap();
+    arp_reply[..6].copy_from_slice(&guest_mac);
+    arp_reply[20..22].copy_from_slice(&[0,2]);
+    arp_reply[28..32].copy_from_slice(&vm_ip.octets());
+    arp_reply[32..38].copy_from_slice(&guest_mac);
+    arp_reply.resize(60,0);
+    let deadline=Instant::now()+Duration::from_secs(15);
+    loop{
+        vm.write_frame(&arp_reply,Duration::from_secs(1)).expect("VM ARP reply injection");
+        if g.incoming().iter().any(|f|f.len()>=42&&f[..42]==arp_reply[..42]){break;}
+        assert!(Instant::now()<deadline,"VM's original IP/MAC ARP reply did not reach remote guest");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let request=native_udp_frame(guest_mac,vm_mac,guest_ip,vm_ip,45001,27015,b"MESHLINK-TEST-UDP-REQUEST");
+    let deadline=Instant::now()+Duration::from_secs(15);
+    loop{
+        g.outgoing(request.clone());
+        if vm.read_frame(Duration::from_millis(300)).expect("VM-side native UDP RX").is_some_and(|f|f==request){break;}
+        assert!(Instant::now()<deadline,"remote guest UDP did not reach original VM address");
+    }
+    let response=native_udp_frame(vm_mac,guest_mac,vm_ip,guest_ip,27015,45001,b"MESHLINK-TEST-UDP-RESPONSE");
+    let broadcast=native_udp_frame(vm_mac,[255;6],vm_ip,Ipv4Addr::new(172,30,251,255),27015,27015,b"MESHLINK-TEST-DISCOVERY");
+    let mut reply=guest_mac.to_vec();reply.extend(vm_mac);reply.extend([0x08,0x00]);reply.extend(crate::icmp::echo_request(vm_ip,guest_ip));reply.resize(reply.len().max(60),0);
+    let mut mtu=guest_mac.to_vec();mtu.extend(vm_mac);mtu.extend([0x88,0xb5]);mtu.extend([0x4d;1500]);
+    for frame in [&response,&broadcast,&reply,&mtu]{
         let deadline=Instant::now()+Duration::from_secs(15);
         loop{
             vm.write_frame(frame,Duration::from_secs(1)).expect("VM-side Ethernet injection");
@@ -395,7 +444,7 @@ fn native_host_bridge_room_round_trip(){
     assert!(!host.status().active && !guest.status().active);
     assert_eq!(host.status().state,"CLOSED","{:?}",host.status().error);
     vm.disconnect().expect("disconnect isolated VM TAP");
-    println!("Actual UDP/Noise room, eight-digit join, ARP, raw IPv4 and full-MTU Ethernet crossed the real Windows bridge");
+    println!("Actual UDP/Noise room, eight-digit join, ARP reply, original VM IP UDP, UDP discovery broadcast, ICMP and full-MTU Ethernet crossed the real Windows bridge");
 }
 
 #[cfg(all(test,windows))]

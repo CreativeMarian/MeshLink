@@ -220,7 +220,7 @@ impl RoomService {
                 t.phase("检测本机网络 / 代理");
                 let (kind,tap_guid)={let o=overlay.lock().unwrap();(o.kind(),o.tap_guid().map(str::to_owned))};
                 let guard=if kind=="tap"{
-                    Some(network_guard::NetworkGuard::begin_tap_logged(&adapter,tap_guid.as_deref().ok_or("缺少专用 TAP GUID")?,&t,relay_address.is_some()||(role=="client"&&allow_relay))?)
+                    Some(network_guard::NetworkGuard::begin_tap_logged(&adapter,tap_guid.as_deref().ok_or("缺少专用 TAP GUID")?,&t,relay_address.is_some()||(role=="client"&&allow_relay),if role=="host"&&ethernet_mode{custom}else{None})?)
                 }else if kind=="wintun"{Some(network_guard::NetworkGuard::begin_logged(&adapter,&t,relay_address.is_some()||(role=="client"&&allow_relay))?)}else{None};
                 let policy=guard.as_ref().map(|g|g.uplink_policy());
                 if overlay.lock().unwrap().is_ethernet()!=invite.as_ref().map(|i|i.ethernet).unwrap_or(ethernet_mode){
@@ -611,7 +611,7 @@ fn host_packet(net:&UdpPair,overlay:&Overlay,invite:&Invite,vm:Option<&bridge::B
         _=>{},
     }
 }
-fn run_host(mut net:UdpPair,invite:Invite,vm_config:Option<mesh_ipc::proto::VmBridgeOptions>,lan_plan:Option<bridge::LanPlan>,same_plan:Option<bridge::SameLanPlan>,short_code:String,mock:bool,identity:Arc<StaticIdentity>,overlay:&Overlay,adapter:&str,stop:&Arc<AtomicBool>,view:&Arc<Mutex<RoomStatus>>,pool:&SignalPool,guard:Option<network_guard::NetworkGuard>,trace:&Trace,kicks:Receiver<KickRequest>,ethernet_pool:Option<ethernet_admission::Pool>)->Result<(),String>{
+fn run_host(mut net:UdpPair,invite:Invite,vm_config:Option<mesh_ipc::proto::VmBridgeOptions>,lan_plan:Option<bridge::LanPlan>,same_plan:Option<bridge::SameLanPlan>,short_code:String,mock:bool,identity:Arc<StaticIdentity>,overlay:&Overlay,adapter:&str,stop:&Arc<AtomicBool>,view:&Arc<Mutex<RoomStatus>>,pool:&SignalPool,mut guard:Option<network_guard::NetworkGuard>,trace:&Trace,kicks:Receiver<KickRequest>,ethernet_pool:Option<ethernet_admission::Pool>)->Result<(),String>{
     let network=invite.network();let host_ip=network.host;
     let transit=same_plan.map(|p|p.transit).unwrap_or(network);
     trace.phase("创建房主虚拟网卡");
@@ -623,7 +623,7 @@ fn run_host(mut net:UdpPair,invite:Invite,vm_config:Option<mesh_ipc::proto::VmBr
     }
     if stop.load(Ordering::Acquire){return Ok(());}
     bring_up(overlay,adapter,transit.host,transit)?;
-    if let Some(g)=&guard{g.verify()?;}
+    if let Some(g)=guard.as_mut(){g.after_overlay_up()?;}
     trace.info("HOST_VNIC_READY",format!("虚拟网卡 {adapter} 已就绪；未修改系统默认路由"));
     net.exclude_room_network(transit.subnet,transit.prefix);
     let binding=same_plan.and_then(|p|p.gateway_binding()).or_else(||lan_plan.and_then(|p|p.gateway_binding()));

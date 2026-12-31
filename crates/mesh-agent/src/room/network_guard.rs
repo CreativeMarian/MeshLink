@@ -92,8 +92,10 @@ fn direct_index(snapshot:&Snapshot,adapter:&str,v6:bool)->Option<u32>{
         .min_by_key(|r|(r.metric.saturating_add(snapshot.ip_interfaces.iter().find(|i|i.index==r.index&&i.family==family).map(|i|i.metric).unwrap_or(u32::MAX/2)),r.index))
         .map(|r|r.index)
 }
-fn uplink_policy(snapshot:&Snapshot,adapter:&str)->UplinkPolicy{
-    let foreign:Vec<_>=snapshot.adapters.iter().filter(|a|!owned(a,adapter)&&looks_tun(a)).collect();
+fn uplink_policy(snapshot:&Snapshot,adapter:&str)->UplinkPolicy{uplink_policy_scoped(snapshot,adapter,None)}
+fn uplink_policy_scoped(snapshot:&Snapshot,adapter:&str,scope:Option<&BridgeScope>)->UplinkPolicy{
+    let room_owned=|a:&Adapter|owned(a,adapter)||scope.is_some_and(|s|s.matches(a));
+    let foreign:Vec<_>=snapshot.adapters.iter().filter(|a|!room_owned(a)&&looks_tun(a)).collect();
     let pin=foreign.iter().any(|a|a.up);
     // Even without a proxy TUN, prefer a real, active default-route adapter.
     // APIPA, disconnected interfaces and virtual switches without a default
@@ -101,10 +103,10 @@ fn uplink_policy(snapshot:&Snapshot,adapter:&str)->UplinkPolicy{
     let v4=direct_index(snapshot,adapter,false);
     let v6=direct_index(snapshot,adapter,true);
     let excluded=snapshot.addresses.iter().chain(&snapshot.ipv6_addresses)
-        .filter(|a|foreign.iter().any(|x|x.index==a.index)||snapshot.adapters.iter().any(|x|owned(x,adapter)&&x.index==a.index))
+        .filter(|a|foreign.iter().any(|x|x.index==a.index)||snapshot.adapters.iter().any(|x|room_owned(x)&&x.index==a.index))
         .filter_map(|a|a.ip.parse().ok()).collect();
     let allowed_for=|a:&Address,index:Option<u32>| {
-        snapshot.adapters.iter().any(|x|x.index==a.index&&x.up&&!owned(x,adapter)&&!looks_tun(x))
+        snapshot.adapters.iter().any(|x|x.index==a.index&&x.up&&!room_owned(x)&&!looks_tun(x))
             && match index{Some(i)=>i==a.index,None=>!pin}
     };
     let allowed=snapshot.addresses.iter().filter(|a|allowed_for(a,v4))
@@ -116,8 +118,46 @@ fn uplink_policy(snapshot:&Snapshot,adapter:&str)->UplinkPolicy{
     UplinkPolicy{pin,v4,v6,allowed,excluded,gateway_v4}
 }
 
+// A Windows bridge rebinds its two isolated ports as TAP media changes.
+// A host-room scope is granted only after the actual netsh bridge inventory
+// and exact GUIDs have been checked. Never infer this scope from names alone.
+#[derive(Clone,Debug)]
+struct BridgeScope {
+    tap:Adapter, bridge:Adapter, vm:Adapter,
+    network:super::wire::RoomNetwork,
+    active:bool,
+}
+fn same_adapter(a:&Adapter,b:&Adapter)->bool{
+    a.index==b.index && a.name==b.name && a.guid.trim_matches(|c|c=='{'||c=='}').eq_ignore_ascii_case(b.guid.trim_matches(|c|c=='{'||c=='}'))
+}
+impl BridgeScope{
+    fn matches(&self,a:&Adapter)->bool{[&self.tap,&self.bridge,&self.vm].iter().any(|p|same_adapter(p,a))}
+    fn index(&self,index:u32)->bool{[self.tap.index,self.bridge.index,self.vm.index].contains(&index)}
+    fn validate_snapshot(&self,s:&Snapshot)->Result<(),String>{
+        for port in [&self.tap,&self.bridge,&self.vm]{
+            if !s.adapters.iter().any(|a|same_adapter(a,port)){return Err(format!("专用网桥成员 {} 标识变化",port.name));}
+        }
+        if s.routes.iter().any(|r|self.index(r.index)){return Err("专用网桥出现默认/分流路由".into());}
+        if s.dns.iter().any(|d|self.index(d.index)&&d.servers.iter().any(|ip|!ip.starts_with("fec0:0:0:ffff:"))){
+            return Err("专用网桥出现非预期 DNS".into());
+        }
+        let allowed_ip=|a:&Address|a.ip.parse::<std::net::Ipv4Addr>().ok().is_some_and(|ip|ip.is_link_local()||
+            (a.index!=self.tap.index&&ip==self.network.host&&a.prefix==self.network.prefix));
+        if s.addresses.iter().any(|a|self.index(a.index)&&!allowed_ip(a)){return Err("专用网桥出现非预期 IPv4".into());}
+        if self.active{
+            if !s.adapters.iter().any(|a|same_adapter(a,&self.bridge)&&a.up){return Err("专用网桥链路已断开".into());}
+            if !s.addresses.iter().any(|a|a.index==self.bridge.index&&a.ip==self.network.host.to_string()&&a.prefix==self.network.prefix){
+                return Err("专用网桥房主 IPv4 已失效".into());
+            }
+            if !s.ip_interfaces.iter().any(|i|i.index==self.bridge.index&&i.family=="IPv4"&&i.dhcp.eq_ignore_ascii_case("Disabled")){
+                return Err("专用网桥 IPv4 DHCP 状态异常".into());
+            }
+        }
+        Ok(())
+    }
+}
 #[derive(Clone)]
-pub(super) struct NetworkGuard { original:Snapshot, adapter:String }
+pub(super) struct NetworkGuard { original:Snapshot, adapter:String, scope:Option<BridgeScope> }
 impl NetworkGuard {
     /// Detect proxy/TUN on both hosts and clients before opening the room sockets.
     /// Only our UDP socket is pinned to a non-TUN route. Never mutate a proxy
@@ -144,14 +184,32 @@ impl NetworkGuard {
     }
     /// TAP is pre-installed and explicitly selected by both name and GUID.
     /// Unlike temporary Wintun, it may already be up. Never change its binding.
-    pub(super) fn begin_tap_logged(adapter:&str,guid:&str,trace:&Trace,allow_relay:bool)->Result<Self,String>{
+    pub(super) fn begin_tap_logged(adapter:&str,guid:&str,trace:&Trace,allow_relay:bool,host_network:Option<super::wire::RoomNetwork>)->Result<Self,String>{
         let original=snapshot()?;
-        let guard=Self::from_tap_snapshot(adapter,guid,original,allow_relay)?;
+        let scope=if let Some(network)=host_network{
+            let inventory=super::tap_config::inventory()?;
+            let tap=inventory.host_preflight(network)?;
+            if super::tap_config::normalized_guid(&tap.guid)?!=super::tap_config::normalized_guid(guid)?{return Err("专用 TAP GUID 不匹配".into());}
+            let verified=|info:&super::tap_config::AdapterInfo|->Result<Adapter,String>{
+                let guid=super::tap_config::normalized_guid(&info.guid)?;
+                original.adapters.iter().find(|a|a.index==info.index&&a.name==info.name&&
+                    super::tap_config::normalized_guid(&a.guid).ok().as_deref()==Some(guid.as_str())).cloned().ok_or("网桥网卡标识发生变化".into())
+            };
+            let scope=BridgeScope{tap:verified(tap)?,bridge:verified(inventory.bridge.as_ref().ok_or("专用网桥不存在")?)?,
+                vm:verified(inventory.vm_lan.as_ref().ok_or("VM 专用网卡不存在")?)?,network,active:false};
+            scope.validate_snapshot(&original)?;
+            trace.info("TAP_BRIDGE_SCOPE",format!("已核对专用网桥 #{} 及 VM 端口 #{}；仅允许专用端口正常媒体/接口优先级变化，其他网卡保持原状",scope.bridge.index,scope.vm.index));
+            Some(scope)
+        }else{None};
+        let guard=Self::from_tap_snapshot_scoped(adapter,guid,original,allow_relay,scope)?;
         let policy=guard.uplink_policy();
         trace.info("TAP_GUARD",format!("已核对专用 TAP 网卡 {adapter}，没有默认/分流路由；非 TAP 出口 v4={:?}, v6={:?}",policy.v4,policy.v6));
         Ok(guard)
     }
     fn from_tap_snapshot(adapter:&str,guid:&str,original:Snapshot,allow_relay:bool)->Result<Self,String>{
+        Self::from_tap_snapshot_scoped(adapter,guid,original,allow_relay,None)
+    }
+    fn from_tap_snapshot_scoped(adapter:&str,guid:&str,original:Snapshot,allow_relay:bool,scope:Option<BridgeScope>)->Result<Self,String>{
         let norm=|s:&str|s.trim_matches(|c|c=='{'||c=='}').to_ascii_lowercase();
         let a=original.adapters.iter().find(|a|owned(a,adapter)&&norm(&a.guid)==norm(guid))
             .ok_or("选定 TAP 网卡名称与 GUID 不匹配")?;
@@ -162,16 +220,19 @@ impl NetworkGuard {
         if original.routes.iter().any(|r|r.index==a.index||r.alias.eq_ignore_ascii_case(adapter)){
             return Err("专用 TAP 网卡已有默认/分流路由，拒绝启用二层实验模式".into());
         }
-        if original.ip_interfaces.iter().any(|i|i.index==a.index&&i.family=="IPv4"&&i.dhcp.eq_ignore_ascii_case("Enabled")){
+        if let Some(scope)=&scope{
+            if !same_adapter(a,&scope.tap){return Err("网桥范围 TAP 标识不匹配".into());}
+            scope.validate_snapshot(&original)?;
+        }else if original.ip_interfaces.iter().any(|i|i.index==a.index&&i.family=="IPv4"&&i.dhcp.eq_ignore_ascii_case("Enabled")){
             return Err("实验 TAP 必须预配置静态地址且禁用 DHCP，暂不支持自动 DHCP 配置".into());
         }
-        let policy=uplink_policy(&original,adapter);
+        let policy=uplink_policy_scoped(&original,adapter,scope.as_ref());
         if !allow_relay&&policy.pin&&policy.v4.is_none()&&policy.v6.is_none(){
             return Err("未检测到可用的独立非 TAP/TUN 网络出口".into());
         }
-        Ok(Self{original,adapter:adapter.into()})
+        Ok(Self{original,adapter:adapter.into(),scope})
     }
-    pub(super) fn uplink_policy(&self)->UplinkPolicy{uplink_policy(&self.original,&self.adapter)}
+    pub(super) fn uplink_policy(&self)->UplinkPolicy{uplink_policy_scoped(&self.original,&self.adapter,self.scope.as_ref())}
     fn from_snapshot(adapter:&str,original:Snapshot)->Result<Self,String>{Self::from_snapshot_with_relay(adapter,original,false)}
     fn from_snapshot_with_relay(adapter:&str,original:Snapshot,allow_relay:bool)->Result<Self,String>{
         for a in &original.adapters {
@@ -190,19 +251,33 @@ impl NetworkGuard {
         if original.routes.iter().any(|r|r.alias.eq_ignore_ascii_case(adapter)){
             return Err("网络保护：残留 MeshLink 默认或分流路由，请先正常退出旧版本并重启电脑".into());
         }
-        Ok(Self{original,adapter:adapter.into()})
+        Ok(Self{original,adapter:adapter.into(),scope:None})
     }
     pub(super) fn check_lan(&self,index:u32)->Result<(),String>{
         let a=self.original.adapters.iter().find(|a|a.index==index&&a.up)
             .ok_or("所选实际 LAN 网卡未连接，拒绝修改转发配置")?;
-        if owned(a,&self.adapter)||looks_tun(a){
+        if owned(a,&self.adapter)||self.scope.as_ref().is_some_and(|s|s.matches(a))||looks_tun(a){
             return Err("实际 LAN 必须是连接游戏服务器的网卡，不可选择 MeshLink 或代理 TUN/VPN 网卡".into());
         }
         Ok(())
     }
     pub(super) fn verify(&self)->Result<(),String>{
         let current=snapshot().map_err(|e|format!("网络保护：无法确认现有网卡与路由完好，已中止房间并尝试回收配置：{e}"))?;
-        self.compare(&current)
+        self.compare(&current)?;
+        if let Some(scope)=&self.scope{
+            let i=super::tap_config::inventory()?;
+            let tap=if scope.active{i.host(scope.network)?}else{i.host_preflight(scope.network)?};
+            let check=|a:&super::tap_config::AdapterInfo,b:&Adapter|a.index==b.index&&a.name==b.name&&
+                super::tap_config::normalized_guid(&a.guid).ok()==super::tap_config::normalized_guid(&b.guid).ok();
+            if !check(tap,&scope.tap)||!i.bridge.as_ref().is_some_and(|a|check(a,&scope.bridge))||!i.vm_lan.as_ref().is_some_and(|a|check(a,&scope.vm)){
+                return Err("网络保护：专用网桥成员发生变化".into());
+            }
+        }
+        Ok(())
+    }
+    pub(super) fn after_overlay_up(&mut self)->Result<(),String>{
+        if let Some(scope)=self.scope.as_mut(){scope.active=true;}
+        self.verify()
     }
     /// Keep read-only checks off the real-time game packet loop.
     pub(super) fn watch(&self)->NetworkWatch{
@@ -218,7 +293,8 @@ impl NetworkGuard {
     }
     fn compare(&self,now:&Snapshot)->Result<(),String>{
         let err=|detail:String|format!("网络保护：{detail}；已中止本次房间配置并尝试回收 MeshLink 自己的修改。请检查网络，必要时重启电脑。");
-        for prev in self.original.adapters.iter().filter(|a|a.up&&!owned(a,&self.adapter)){
+        if let Some(scope)=&self.scope{scope.validate_snapshot(now).map_err(&err)?;}
+        for prev in self.original.adapters.iter().filter(|a|a.up&&!owned(a,&self.adapter)&&!self.scope.as_ref().is_some_and(|s|s.matches(a))){
             if !now.adapters.iter().any(|a|a.up&&a.guid==prev.guid&&a.index==prev.index){
                 return Err(err(format!("网卡 {} 不再正常连接",prev.name)));
             }
@@ -235,13 +311,13 @@ impl NetworkGuard {
         for route in &self.original.routes{
             if !now.routes.contains(route){return Err(err(format!("原有默认/分流路由 {} 经 {} 发生变化",route.prefix,route.alias)));}
         }
-        if now.routes.iter().any(|r|r.alias.eq_ignore_ascii_case(&self.adapter)||now.adapters.iter().any(|a|owned(a,&self.adapter)&&a.index==r.index)){
+        if now.routes.iter().any(|r|r.alias.eq_ignore_ascii_case(&self.adapter)||now.adapters.iter().any(|a|(owned(a,&self.adapter)||self.scope.as_ref().is_some_and(|s|s.matches(a)))&&a.index==r.index)){
             return Err(err("虚拟网卡出现意外默认/分流路由".into()));
         }
         if let Some(route)=now.routes.iter().find(|route|!self.original.routes.contains(route)){
             return Err(err(format!("出现新的默认/分流路由 {} 经 {}",route.prefix,route.alias)));
         }
-        if let Some(a)=now.adapters.iter().find(|a|a.up&&!owned(a,&self.adapter)&&looks_tun(a)&&!self.original.adapters.iter().any(|old|old.up&&old.guid==a.guid&&old.index==a.index)){
+        if let Some(a)=now.adapters.iter().find(|a|a.up&&!owned(a,&self.adapter)&&!self.scope.as_ref().is_some_and(|s|s.matches(a))&&looks_tun(a)&&!self.original.adapters.iter().any(|old|old.up&&old.guid==a.guid&&old.index==a.index)){
             return Err(err(format!("检测到其他活动 TUN/VPN 网卡 {}",a.name)));
         }
         Ok(())
@@ -282,6 +358,29 @@ mod tests{
             dns:vec![Dns{index:4,family:"IPv4".into(),servers:vec!["192.168.10.1".into()]}],
             ipv6_addresses:vec![],proxy_processes:vec![],system_proxy:false,env_proxy:false,firewall_profiles:vec![],
         }
+    }
+    #[test]fn isolated_bridge_media_transition_does_not_exempt_uplink(){
+        let mut s=baseline();
+        let tap=adapter(20,"MeshLink Ethernet","TAP-Windows Adapter V9");
+        let vm=adapter(21,"MeshLink VM LAN","TAP-Windows Adapter V9");
+        let bridge=adapter(22,"MeshLink Bridge","Microsoft Network Adapter Multiplexor Driver");
+        s.adapters.extend([tap.clone(),vm.clone(),bridge.clone()]);
+        s.addresses.push(Address{index:22,ip:"172.30.251.147".into(),prefix:24});
+        s.ip_interfaces.push(IpInterface{index:22,family:"IPv4".into(),metric:75,dhcp:"Disabled".into(),automatic_metric:"Enabled".into()});
+        let network=super::super::wire::RoomNetwork::from_cidr("172.30.251.0/24","172.30.251.147".parse().unwrap(),None).unwrap();
+        let scope=BridgeScope{tap:tap.clone(),vm:vm.clone(),bridge:bridge.clone(),network,active:false};
+        let mut guard=NetworkGuard::from_tap_snapshot_scoped(&tap.name,&tap.guid,s.clone(),false,Some(scope)).unwrap();
+        assert!(!guard.uplink_policy().pin);assert_eq!(guard.uplink_policy().v4,Some(4));
+        assert!(guard.uplink_policy().excluded.contains(&IpAddr::V4(network.host)));
+        let mut next=s.clone();next.ip_interfaces[1].metric=25;next.ip_interfaces[1].dhcp="Enabled".into();
+        assert!(guard.compare(&next).is_ok());
+        guard.scope.as_mut().unwrap().active=true;assert!(guard.compare(&next).is_err());
+        next.ip_interfaces[1].dhcp="Disabled".into();assert!(guard.compare(&next).is_ok());
+        let mut changed=next.clone();changed.ip_interfaces[0].metric=5;assert!(guard.compare(&changed).is_err());
+        let mut changed=next.clone();changed.adapters.iter_mut().find(|a|a.index==21).unwrap().guid="another-interface".into();assert!(guard.compare(&changed).is_err());
+        let mut changed=next.clone();changed.addresses.push(Address{index:22,ip:"172.30.251.99".into(),prefix:24});assert!(guard.compare(&changed).is_err());
+        let mut changed=next.clone();changed.routes.push(Route{index:22,alias:bridge.name,prefix:"0.0.0.0/0".into(),next:"172.30.251.1".into(),metric:0});assert!(guard.compare(&changed).is_err());
+        let mut changed=next;changed.dns.push(Dns{index:21,family:"IPv4".into(),servers:vec!["192.168.10.1".into()]});assert!(guard.compare(&changed).is_err());
     }
     #[test]fn network_guard_allows_only_room_additions(){
         let prev=baseline();let guard=NetworkGuard::from_snapshot("MeshLink",prev.clone()).unwrap();
