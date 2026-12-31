@@ -11,8 +11,10 @@ $out=[IO.Path]::GetFullPath([IO.Path]::Combine($root,$OutputDirectory))
 New-Item -ItemType Directory -Force $out | Out-Null
 $pages=@(
   @{name='home';action='show("home")';height=850},
-  @{name='create-room';action='chooseMode("same");$("same-cidr").value="192.168.10.0/24";$("same-host").value="192.168.10.147"';height=960},
-  @{name='room';action='room=host;renderRoom(host);show("room")';height=1080}
+  @{name='create-room';action='chooseMode("same");$("same-cidr").value="192.168.10.0/24";$("same-host").value="192.168.10.147"';height=1200},
+  @{name='room';action='room=host;renderRoom(host);show("room")';height=1450},
+  @{name='guide';action='showGuide("overview")';height=1120},
+  @{name='settings';action='show("settings")';height=960}
 )
 foreach($page in $pages){
   $tmp=Join-Path ([IO.Path]::GetTempPath()) ('meshlink-docs-'+[Guid]::NewGuid().ToString('N'))

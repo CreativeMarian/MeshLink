@@ -222,7 +222,7 @@
   </div>
 </section>
 <section id="view-guide" class="view">
-  <div class="room-header"><div><h1>使用教程</h1><p>房主建房，好友凭 8 位连接码加入。按游戏服务端所在的环境选择模式。</p></div></div>
+  <div class="room-header"><div><h1>使用教程</h1><p>房主建房，好友凭 8 位连接码加入。按游戏、团队联调或客户演示的网络环境选择模式。</p></div></div>
   <div class="guide-tabs" aria-label="教程章节">
     <button id="guide-tab-overview" class="guide-tab active" aria-pressed="true" aria-controls="guide-page-overview">入门与加入</button>
     <button id="guide-tab-same" class="guide-tab" aria-pressed="false" aria-controls="guide-page-same">同网段 IPv4 桥接</button>
@@ -239,7 +239,7 @@
     </div>
     <div class="guide-columns">
       <section><h3>房主创建房间</h3><ol>
-        <li>所有玩家使用兼容版本的 Windows MeshLink，以管理员身份启动。桥接虚拟机可运行 Windows 或 Linux。</li>
+        <li>所有玩家使用兼容版本的 Windows MeshLink，以管理员身份启动。目标虚拟机无需安装 MeshLink；只要宿主可访问其实际私有 IPv4 服务，不限制目标系统。</li>
         <li>在「创建房间」选择模式，按对应教程填地址。系统随机生成 8 位数字连接码，前导零也要保留。</li>
         <li>在「我的房间」确认连接码与公共信令状态，把连接码和游戏服务器地址发给好友。房主保持在线。</li>
       </ol></section>
@@ -250,6 +250,8 @@
         <li>数字码查找失败时，可让房主复制「备用邀请链接」再粘贴加入。</li>
       </ol></section>
     </div>
+    <div class="guide-note"><strong>v0.4.0 房间管理与更新</strong><p>创建页可保存和载入最近一份网络配置，不保存连接码；房主可移除成员。我的房间展示连接 RTT、探测未应答比例及数据收发统计（不是游戏实际丢包率），可检查默认中继 HTTPS 健康。设置中自动检查 GitHub 正式版；退出房间后确认下载、校验和安装。</p></div>
+    <div class="guide-note"><strong>小型团队和客户演示</strong><p>多台虚拟机联调选同网段免配置转发。只展示一个项目时选真实 LAN 路由，关闭整网路由、指定项目 VM 实际 IP；客户加入后访问原始 URL，例如 http://192.168.10.50:8080。目标服务继续使用原有账号和监听端口。</p></div>
     <div class="guide-note"><strong>IP 与房间</strong><p>房间最多 32 人（含房主）。支持私有 IPv4 /16–/30 网段，不能使用网络地址、广播地址、重复地址或与本机冲突的地址。成员退房只断开自己；房主退房会关闭房间。房间模式由房主统一决定，成员不用重复选择。房主可保存配置并在下次建房时载入，连接码每次随机生成。房主也可在成员列表移除成员；该设备在当前房间不能再次加入。</p></div>
     <div class="action-row"><button id="guide-create" class="btn btn-secondary">前往创建房间</button><button id="guide-join-now" class="btn btn-primary">前往加入房间</button></div>
   </article>
@@ -272,7 +274,7 @@
         <dt>客户端游戏连接 IP</dt><dd><code>192.168.10.155</code></dd>
       </dl><h3>客户端操作</h3><p>输入连接码，自动获取 IP 或指定同网段空闲 IP。已连接后，在游戏里直接填虚拟机真实 IP 与原端口。</p></section>
     </div>
-    <div class="guide-note"><strong>注意</strong><p>网段应与房主实际网卡一致（例如 /24 对应 255.255.255.0），不能随意设置成另一个网段。客户端物理 LAN 不得与房主真实网段重叠。地址冲突探测不能保证发现离线设备或未来 DHCP 冲突。免配置转发支持客户端主动发起的 TCP/UDP 和 ICMP Echo，不支持虚拟机主动连接远程成员、完整物理 LAN 广播或任意 IP 协议。实验性 UDP 搜房仅代理配置端口的广播查询及单播回复，不保证所有游戏可用。若必须保留成员原始 IP，请选择回程路由模式，并按房间页面生成的 Windows/Linux 路由配置（预留地址池可一次配置）。</p></div>
+    <div class="guide-note"><strong>注意</strong><p>网段应与房主实际网卡一致（例如 /24 对应 255.255.255.0），不能随意设置成另一个网段。客户端物理 LAN 不得与房主真实网段重叠。地址冲突探测不能保证发现离线设备或未来 DHCP 冲突。免配置转发支持客户端主动发起的 TCP/UDP 和 ICMP Echo，不支持虚拟机主动连接远程成员、完整物理 LAN 广播或任意 IP 协议。UDP 广播搜房（实验、默认关闭）可在创建页填写最多 8 个 UDP 查询端口，如 27015；仅代理指定广播查询和单播回复，不支持所有游戏，也不是完整二层网桥。若必须保留成员原始 IP，请选择回程路由模式，并按房间页面生成的 Windows/Linux 路由配置（预留地址池可一次配置）。</p></div>
     <button id="guide-use-same" class="btn btn-primary select-mode" data-mode="same">使用此方式创建房间</button>
   </article>
   <article id="guide-page-room" class="guide-page glass-panel hidden">

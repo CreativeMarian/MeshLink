@@ -16,7 +16,7 @@ const storage={getItem:k=>savedPrefs.has(k)?savedPrefs.get(k):null,setItem:(k,v)
 const hook={};const win={confirm:()=>true,localStorage:storage,__MESHLINK_TEST__:hook,__TAURI__:{core:{invoke:async(name,args)=>{
   calls.push([name,args]);if(name==="ensure_agent_running")return {ok:true,data:{state:"READY"}};if(name==="take_pending_invite")return null;
   if(name==="probe_game_route")return {interface_alias:"sing-box",description:"Wintun",destination_prefix:"192.168.1.0/24",source_ip:"172.19.0.1",suspected_proxy_route:true,tun_adapters:["sing-box"],proxy_processes:["v2rayN"]};
-  if(name==="check_update")return {current:"0.3.0",latest:"v0.4.0",available:true};
+  if(name==="check_update")return {current:"0.4.0",latest:"v0.5.0",available:true};
   if(name==="probe_managed_relay")return {protocol:"MLR1-WSS",version:1,elapsed_ms:45};
   if(name==="probe_game_tcp")return {reachable:true,elapsed_ms:3,local_ip:"192.168.10.200"};
   if(name==="export_connection_log")return "logs/connection.txt";if(name!=="ipc_request")return {lines:[]};

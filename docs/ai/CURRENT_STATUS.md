@@ -1,5 +1,12 @@
 # MeshLink Current Status
 
+## v0.4.0
+
+- 基线 f0d82db：Windows Actions 52972065305 全部必测阶段通过，包括真实 Wintun、多人房间短时耐久、界面、IPC 和便携包；用户现场反馈验证完美通过。
+- 房间成员移除、保存配置、实时网络质量、正式版更新检查、中继健康检查及实验 UDP 广播查询代理。v0.4.0 正式安装包由独立发布门禁再次验证。
+- 完整 Ethernet 二层桥接仍属后续开发，不替换稳定的 IPv4 免配置转发；实际 24 小时多运营商验收未完成。
+
+
 ## 2026-12-31 代码审查修复
 
 - 详见 [代码审查记录](CODE_AUDIT_2026-12-31.md)。本地 Windows 目标全 workspace/all-targets 编译、Clippy 检查与 52 个可运行的原生单测通过；Windows CI 和实际用户网络验收另行确认。
@@ -25,7 +32,7 @@
 
 ## Current Version
 
-v0.2.0
+v0.4.0
 
 
 ## Completed Milestones
