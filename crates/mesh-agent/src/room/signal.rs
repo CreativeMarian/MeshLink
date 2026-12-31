@@ -1,12 +1,13 @@
 //! TLS MQTT 3.1.1 信令池。公共 broker 只传加密 Join/Offer，不承载任何虚拟网卡数据。
 //! 各 broker 数据独立；同一房间同时订阅邀请中列出的服务，重复信令由房主幂等处理。
 use controller_client::Client;
+use super::Trace;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashSet,HashMap};
 use std::io::{self, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}, mpsc};
+use std::sync::{Arc, Mutex, atomic::{AtomicBool, AtomicU64, Ordering}, mpsc};
 use std::time::{Duration, Instant};
 
 const SEEDS: &[&str] = &["broker.emqx.io:8883", "broker.hivemq.com:8883", "test.mosquitto.org:8886"];
@@ -259,6 +260,8 @@ fn probe(address: &str) -> io::Result<f64> {
 }
 
 const MAX_ACTIVE_BROKERS:usize=MAX_ROOM_BROKERS*2;
+#[derive(Default)]
+struct BusStats{queued:AtomicU64,sent:AtomicU64,received:AtomicU64,dropped:AtomicU64}
 struct BrokerWorker{
     sender:mpsc::SyncSender<Vec<u8>>,
     stop:Arc<AtomicBool>,
@@ -273,18 +276,20 @@ pub struct SignalBus {
     online:Arc<Mutex<HashSet<String>>>,
     topic:String,
     directory:bool,
+    trace:Option<Trace>,
+    stats:Arc<BusStats>,
 }
 impl SignalBus {
-    pub fn start(brokers:&[String],topic:String,stop:Arc<AtomicBool>)->Self{
-        Self::start_inner(brokers,topic,stop,false)
+    pub fn start(brokers:&[String],topic:String,stop:Arc<AtomicBool>,trace:Option<&Trace>)->Self{
+        Self::start_inner(brokers,topic,stop,false,trace)
     }
-    pub fn directory(brokers:&[String],topic:String,stop:Arc<AtomicBool>)->Self{
-        Self::start_inner(brokers,topic,stop,true)
+    pub fn directory(brokers:&[String],topic:String,stop:Arc<AtomicBool>,trace:Option<&Trace>)->Self{
+        Self::start_inner(brokers,topic,stop,true,trace)
     }
-    fn start_inner(brokers:&[String],topic:String,stop:Arc<AtomicBool>,directory:bool)->Self{
+    fn start_inner(brokers:&[String],topic:String,stop:Arc<AtomicBool>,directory:bool,trace:Option<&Trace>)->Self{
         let (incoming,rx)=mpsc::sync_channel(128);
         let anchors=if directory{directory_targets(brokers,&[])}else{broker_targets(brokers,&[])};
-        let mut bus=Self{anchors,workers:HashMap::new(),incoming,rx,stop,online:Arc::new(Mutex::new(HashSet::new())),topic,directory};
+        let mut bus=Self{anchors,workers:HashMap::new(),incoming,rx,stop,online:Arc::new(Mutex::new(HashSet::new())),topic,directory,trace:trace.cloned(),stats:Arc::new(BusStats::default())};
         bus.reconcile(&[]);
         bus
     }
@@ -304,15 +309,22 @@ impl SignalBus {
             let (sender,outgoing)=mpsc::sync_channel(32);
             let stop=Arc::new(AtomicBool::new(false));
             let (address,topic,incoming,room_stop,worker_stop,status)=(addr.clone(),self.topic.clone(),self.incoming.clone(),self.stop.clone(),stop.clone(),self.online.clone());
+            let trace=self.trace.clone();let stats=self.stats.clone();
+            let mode=if self.directory{"数字码查询"}else{"房间信令"};
             let thread=std::thread::Builder::new().name("room-signal".into()).spawn(move||{
                 let mut backoff=2u64;
                 while !room_stop.load(Ordering::Acquire)&&!worker_stop.load(Ordering::Acquire){
-                    if let Ok(mut mqtt)=Mqtt::connect(&address,&topic){
-                        if room_stop.load(Ordering::Acquire)||worker_stop.load(Ordering::Acquire){break;}
-                        backoff=2;
-                        status.lock().unwrap().insert(address.clone());
-                        let _=operate(&mut mqtt,&topic,&outgoing,&incoming,&worker_stop);
-                        status.lock().unwrap().remove(&address);
+                    match Mqtt::connect(&address,&topic){
+                        Ok(mut mqtt)=>{
+                            if room_stop.load(Ordering::Acquire)||worker_stop.load(Ordering::Acquire){break;}
+                            backoff=2;
+                            status.lock().unwrap().insert(address.clone());
+                            if let Some(t)=&trace{t.info("MQTT_SUBSCRIBED",format!("{mode} {address} TLS/MQTT 订阅成功"));}
+                            let result=operate(&mut mqtt,&topic,&outgoing,&incoming,&worker_stop,&stats);
+                            status.lock().unwrap().remove(&address);
+                            if let (Some(t),Err(e))=(&trace,result){t.limited("WARN","MQTT_DISCONNECTED",&format!("{mode}/{address}"),format!("{mode} {address}: {e}"));}
+                        }
+                        Err(e)=>{if let Some(t)=&trace{t.limited("WARN","MQTT_CONNECT_FAILED",&format!("{mode}/{address}"),format!("{mode} {address}: {e}"));}}
                     }
                     for _ in 0..backoff*10{
                         if room_stop.load(Ordering::Acquire)||worker_stop.load(Ordering::Acquire){return;}
@@ -321,11 +333,18 @@ impl SignalBus {
                     backoff=(backoff*2).min(30);
                 }
             });
-            if let Ok(thread)=thread{self.workers.insert(addr,BrokerWorker{sender,stop,thread});}
+            match thread{
+                Ok(thread)=>{self.workers.insert(addr,BrokerWorker{sender,stop,thread});}
+                Err(e)=>{if let Some(t)=&self.trace{t.warn("MQTT_WORKER_FAILED",format!("{mode} {addr}: {e}"));}}
+            }
         }
     }
     pub fn publish(&self,sealed_signal:&[u8]){
-        for w in self.workers.values(){let _=w.sender.try_send(sealed_signal.to_vec());}
+        for w in self.workers.values(){if w.sender.try_send(sealed_signal.to_vec()).is_ok(){self.stats.queued.fetch_add(1,Ordering::Relaxed);}else{self.stats.dropped.fetch_add(1,Ordering::Relaxed);}}
+    }
+    pub fn diagnostic(&self)->String{
+        let mut workers:Vec<_>=self.workers.keys().cloned().collect();workers.sort();
+        format!("订阅在线={:?}；配置服务={:?}；发布入队={} 实际发送={} 收到={} 队列丢弃={}",self.online(),workers,self.stats.queued.load(Ordering::Relaxed),self.stats.sent.load(Ordering::Relaxed),self.stats.received.load(Ordering::Relaxed),self.stats.dropped.load(Ordering::Relaxed))
     }
     pub fn online(&self)->Vec<String>{
         let mut v:Vec<_>=self.online.lock().unwrap().iter().filter(|a|self.workers.contains_key(*a)).cloned().collect();v.sort();v
@@ -350,13 +369,14 @@ fn broker_targets(anchors:&[String],preferred:&[String])->Vec<String>{
     }
     result.truncate(MAX_ACTIVE_BROKERS);result
 }
-fn operate(m:&mut Mqtt,topic:&str,outgoing:&mpsc::Receiver<Vec<u8>>,incoming:&mpsc::SyncSender<Vec<u8>>,stop:&AtomicBool) -> io::Result<()> {
+fn operate(m:&mut Mqtt,topic:&str,outgoing:&mpsc::Receiver<Vec<u8>>,incoming:&mpsc::SyncSender<Vec<u8>>,stop:&AtomicBool,stats:&BusStats) -> io::Result<()> {
     let mut ping = Instant::now();
     let mut last_response = Instant::now();
     while !stop.load(Ordering::Acquire) {
         for _ in 0..32 {
             let Ok(data)=outgoing.try_recv() else { break; };
             m.write(&publish_frame(topic,&data)?)?;
+            stats.sent.fetch_add(1,Ordering::Relaxed);
         }
         if ping.elapsed() >= Duration::from_secs(8) {
             m.write(&[0xc0,0])?; ping=Instant::now();
@@ -364,7 +384,10 @@ fn operate(m:&mut Mqtt,topic:&str,outgoing:&mpsc::Receiver<Vec<u8>>,incoming:&mp
         if last_response.elapsed()>Duration::from_secs(30) { return Err(invalid("broker 心跳超时")); }
         if let Some((header,body))=m.read_until(Instant::now()+Duration::from_millis(150))? {
             last_response=Instant::now();
-            if let Some(data)=publication(header,&body,topic) { let _=incoming.try_send(data.to_vec()); }
+            if let Some(data)=publication(header,&body,topic) {
+                stats.received.fetch_add(1,Ordering::Relaxed);
+                if incoming.try_send(data.to_vec()).is_err(){stats.dropped.fetch_add(1,Ordering::Relaxed);}
+            }
         }
     }
     Ok(())

@@ -15,7 +15,7 @@ const hook={};const win={__MESHLINK_TEST__:hook,__TAURI__:{core:{invoke:async(na
   calls.push([name,args]);if(name==="ensure_agent_running")return {ok:true,data:{state:"READY"}};if(name==="take_pending_invite")return null;
   if(name==="probe_game_route")return {interface_alias:"sing-box",description:"Wintun",destination_prefix:"192.168.1.0/24",source_ip:"172.19.0.1",suspected_proxy_route:true,tun_adapters:["sing-box"],proxy_processes:["v2rayN"]};
   if(name==="probe_game_tcp")return {reachable:true,elapsed_ms:3,local_ip:"192.168.10.200"};
-  if(name!=="ipc_request")return {lines:[]};
+  if(name==="export_connection_log")return "logs/connection.txt";if(name!=="ipc_request")return {lines:[]};
   if(args.cmd==="GetRoomStatus")return {ok:true,data:room};
   if(args.cmd==="CreateRoomAdvanced"){room={active:true,state:"WAITING",role:"host",short_code:"00012345",code:"ML2-test",same_lan:true,network_cidr:"192.168.10.0/24",host_ip:"192.168.10.147",local_ip:"192.168.10.147",members:[]};return {ok:true,data:room};}
   if(args.cmd==="LeaveRoom"){room={active:false,state:"CLOSED"};return {ok:true,data:room};}
@@ -61,5 +61,13 @@ vm.createContext(context);vm.runInContext(app,context);
   await hook.leaveRoom();hook.chooseMode("lan");assert(get("room-lan-fields").classList.contains("hidden")===false);hook.chooseMode("room");assert(get("room-same-fields").classList.contains("hidden"));
   get("probe-address").value="192.168.1.25";get("probe-port").value="10000";await hook.runProbe();assert(get("probe-result").textContent.includes("TCP 端口可达"));await hook.runRouteProbe();assert(get("route-probe-result").textContent.includes("疑似 TUN/代理网卡"));assert(get("route-probe-result").textContent.includes("sing-box"));
   assert.equal(hook.roomJoinCode("00123456"),"00123456");assert.equal(hook.roomJoinCode("123456"),null);assert(hook.formatError(null));
+  hook.renderRoom({active:false,state:"FAILED",role:"client",code:"ML2-secret",short_code:"12345678",error:"UDP handshake timed out",connection_log:{attempt_id:"test-attempt",role:"client",phase:"连接失败",elapsed_ms:45000,events:[{time_ms:1,elapsed_ms:45000,level:"ERROR",code:"ROOM_FAILED",message:"UDP handshake timed out"}]}});
+  assert(!get("room-connection-log").classList.contains("hidden"));
+  assert(get("room-log-preview").textContent.includes("ROOM_FAILED"));
+  await get("room-log-export").handlers.click();
+  const exported=calls.find(([n])=>n==="export_connection_log")[1];
+  assert.equal(exported.attemptId,"test-attempt");
+  assert(exported.report.includes("UDP handshake timed out"));assert(!exported.report.includes("ML2-secret"));assert(!exported.report.includes("12345678"));
+  assert(get("room-log-export-result").textContent.includes("logs/connection.txt"));
   console.log("ROOM-FIRST UI CONTRACT TESTS PASS");
 })().catch(e=>{console.error(e);process.exitCode=1;});

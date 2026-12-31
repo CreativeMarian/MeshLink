@@ -37,6 +37,7 @@ fn main() {
             diagnostics::probe_game_tcp,
             diagnostics::probe_game_route,
             ipc::read_log_files,
+            ipc::export_connection_log,
         ])
         .build(tauri::generate_context!())
         .expect("MeshLink UI 构建失败")

@@ -861,6 +861,66 @@ fn append_log(name: &str, line: &str) {
     let _ = writeln!(f, "{line}");
 }
 
+/// Read only a bounded tail. A long-running agent must not stall the UI
+/// by loading an unbounded log into memory.
+fn read_tail_text(path:&std::path::Path,max_bytes:u64)->std::io::Result<String>{
+    use std::io::{Read,Seek,SeekFrom};
+    let mut f=std::fs::File::open(path)?;
+    let start=f.metadata()?.len().saturating_sub(max_bytes);
+    f.seek(SeekFrom::Start(start))?;
+    let mut bytes=Vec::new();f.take(max_bytes).read_to_end(&mut bytes)?;
+    let bytes=if start>0{bytes.iter().position(|b|*b==b'\n').map(|i|&bytes[i+1..]).unwrap_or(&[])}else{&bytes[..]};
+    Ok(String::from_utf8_lossy(bytes).into_owned())
+}
+fn room_history(dir:&std::path::Path,limit:usize)->Result<Vec<String>,String>{
+    let mut lines=Vec::new();
+    for name in ["room-connection.1.log","room-connection.log"]{
+        match read_tail_text(&dir.join(name),2*1024*1024){
+            Ok(text)=>lines.extend(text.lines().filter(|l|!l.trim().is_empty()).map(str::to_owned)),
+            Err(e) if e.kind()==std::io::ErrorKind::NotFound=>{},
+            Err(e)=>return Err(format!("读取连接日志失败：{e}")),
+        }
+    }
+    let skip=lines.len().saturating_sub(limit);lines.drain(..skip);Ok(lines)
+}
+#[tauri::command]
+pub async fn export_connection_log(report:String,attempt_id:Option<String>)->Result<String,String>{
+    if report.len()>1024*1024{return Err("诊断报告超过 1 MB".into());}
+    tauri::async_runtime::spawn_blocking(move||{
+        use std::io::Write;
+        let dir=logs_dir();let exports=dir.join("exports");
+        std::fs::create_dir_all(&exports).map_err(|e|e.to_string())?;
+        let stamp=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis();
+        let path=exports.join(format!("MeshLink-connection-{stamp}-{}.txt",std::process::id()));
+        let content=if report.trim().is_empty(){
+            let history=room_history(&dir,300)?;
+            if history.is_empty(){return Err("没有可导出的连接日志，请先尝试创建或加入房间。".into());}
+            format!("MeshLink 最近连接日志（时间为 Unix 毫秒）\n{}",history.join("\n"))
+        }else{
+            // Include retained disk events from this attempt, not unrelated rooms.
+            let mut content=report;
+            if let Some(id)=attempt_id.filter(|id|!id.is_empty()&&id.len()<96&&id.bytes().all(|b|b.is_ascii_digit()||b==b'-')){
+                let marker=format!("[{id}]");
+                match room_history(&dir,1000){
+                    Ok(lines)=>{
+                        let matching:Vec<_>=lines.into_iter().filter(|l|l.contains(&marker)).collect();
+                        if !matching.is_empty(){content.push_str("\n\n磁盘留存事件（含本次已滚出实时视图的近期记录）：\n");content.push_str(&matching.join("\n"));}
+                    }
+                    Err(e)=>{content.push_str(&format!("\n\n历史日志读取失败：{e}"));}
+                }
+            }
+            content
+        };
+        let mut f=std::fs::OpenOptions::new().create_new(true).write(true).open(&path).map_err(|e|e.to_string())?;
+        f.write_all(b"\xef\xbb\xbf").map_err(|e|e.to_string())?;
+        f.write_all(content.as_bytes()).map_err(|e|e.to_string())?;
+        f.flush().map_err(|e|e.to_string())?;
+        drop(f);
+        // Explicit export action opens the containing folder for easy sharing.
+        #[cfg(windows)] {let _=StdCommand::new("explorer.exe").arg(&exports).spawn();}
+        Ok(path.to_string_lossy().into_owned())
+    }).await.map_err(|e|e.to_string())?
+}
 /// 日志优化：剥离 ANSI 转义序列（tracing 若在 TTY 会输出 \x1b[...m，落盘时可能残留）。
 fn strip_ansi(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
@@ -909,10 +969,13 @@ struct LogLine {
 /// - `connection` / `network`：agent.log 按关键词过滤视图。
 /// - `error`：agent.log 的 ERROR/WARN 级行 + 关键词兜底（防解析失败漏报）+ app.log 错误行。
 #[tauri::command]
-pub fn read_log_files(
+pub async fn read_log_files(
     category: Option<String>,
     limit: Option<usize>,
 ) -> Result<serde_json::Value, String> {
+    tauri::async_runtime::spawn_blocking(move||read_logs(category,limit)).await.map_err(|e|e.to_string())?
+}
+fn read_logs(category:Option<String>,limit:Option<usize>)->Result<serde_json::Value,String>{
     let limit = limit.unwrap_or(300).min(2000);
     let cat = category.unwrap_or_else(|| "all".into());
     let dir = logs_dir();
@@ -921,7 +984,7 @@ pub fn read_log_files(
     // read_last：读文件 → 过滤（可选关键词）→ 解析级别 → 截断最近 limit 行。
     let read_last = |name: &str, filter: Option<&[&str]>| -> Vec<LogLine> {
         let path = dir.join(name);
-        let Ok(text) = std::fs::read_to_string(&path) else {
+        let Ok(text) = read_tail_text(&path,2*1024*1024) else {
             return Vec::new();
         };
         let mut out: Vec<LogLine> = Vec::new();
@@ -968,6 +1031,7 @@ pub fn read_log_files(
     // 日志优化：connection/network/error 关键词扩充——补 AUTH_INVALID/invalid/401/502/403/
     // refused/panic/FAIL_SNAPSHOT/握手/keepalive 等此前漏报的关键故障词（如 AUTH_INVALID）。
     let result = match cat.as_str() {
+        "room" => {let lines=room_history(&dir,limit)?;serde_json::json!({"category":"room","levels":lines.iter().map(|l|parse_level(l)).collect::<Vec<_>>(),"lines":lines})},
         "app" => to_json(read_last("app.log", None), Vec::new()),
         "agent" => to_json(read_last("agent.log", None), Vec::new()),
         "controller" => to_json(read_last("controller.log", None), Vec::new()),
@@ -1026,7 +1090,7 @@ pub fn read_log_files(
             let mut lines: Vec<LogLine> = Vec::new();
             for (tag, path) in &files {
                 if path.exists() {
-                    if let Ok(text) = std::fs::read_to_string(path) {
+                    if let Ok(text) = read_tail_text(path,2*1024*1024) {
                         for raw in text.lines().filter(|l| !l.trim().is_empty()) {
                             let l = raw.trim();
                             lines.push(LogLine {
@@ -1139,6 +1203,7 @@ fn spawn_agent_process(pipe: &str, runtime: &RuntimeDir, controller_url: &str) -
 
     let mut cmd = StdCommand::new(&agent);
     cmd.env("MESHLINK_ROOM_ONLY","1")
+        .env("MESHLINK_ROOM_LOG_DIR",logs_dir())
         .env("MESHLINK_CONTROLLER_URL", controller)
         .env("MESHLINK_OVERLAY", overlay)
         .env("MESHLINK_DATA_DIR", data_dir)

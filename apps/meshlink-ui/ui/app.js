@@ -69,18 +69,53 @@ let toastTimer;
 function toast(message){roomEl("ui-toast",message);roomVisible("ui-toast",true);window.clearTimeout?.(toastTimer);toastTimer=window.setTimeout?.(()=>roomVisible("ui-toast",false),2400);}
 function memberRow(m){const row=document.createElement("div");row.className="room-member-row";const avatar=document.createElement("span");avatar.className="member-avatar";avatar.textContent=m.path==="房主"?"主":"●";const info=document.createElement("div");const n=document.createElement("strong"),ip=document.createElement("span"),path=document.createElement("span");n.textContent=m.path==="房主"?"房主":String(m.id||"成员").slice(0,12);ip.textContent=m.ip||"--";info.append(n,ip);path.className="path-tag";path.textContent=(m.path||"--")+(Number.isFinite(m.rtt_ms)?" · "+Math.round(m.rtt_ms)+" ms":"");row.append(avatar,info,path);return row;}
 function serviceRow(v){const r=document.createElement("div");r.className="room-service-row";const a=document.createElement("span"),b=document.createElement("strong");a.textContent=v.address;a.title=v.address;b.textContent=Number.isFinite(v.rtt_ms)?Math.round(v.rtt_ms)+" ms":"已连接";r.append(a,b);return r;}
+function logLine(e){
+  const dt=new Date(Number(e.time_ms));
+  const time=Number.isFinite(dt.getTime())?dt.toLocaleTimeString("zh-CN",{hour12:false}):"--";
+  return `${time} +${Math.floor((e.elapsed_ms||0)/1000)}s [${e.level||"INFO"}] ${e.code||""} · ${e.message||""}`;
+}
+function diagnosticSummary(v){
+  return {状态:STATES[v.state]||v.state||"未连接",角色:v.role,本机房间IP:v.local_ip,房主IP:v.host_ip,网段:v.network_cidr,连接路径:v.path,IPv6候选:v.ipv6_available,模式:!v.active?"未加入房间":v.same_lan?"同网段 IPv4 桥接":v.lan_route?"真实 LAN 路由":"独立虚拟局域网",成员数:v.members?.length||0,公共信令:v.signals||[],错误:v.error};
+}
+function renderConnectionLog(v){
+  const log=v?.connection_log,events=Array.isArray(log?.events)?log.events:[];
+  roomVisible("room-connection-log",!!log);
+  const summary=log?log.phase+" · 已用 "+Math.floor((log.elapsed_ms||0)/1000)+" 秒"+(log.disk_error?" · "+log.disk_error:""):"尚未创建或加入房间";
+  roomEl("room-log-state",summary);roomEl("diag-connection-state",summary);
+  roomEl("room-log-preview",events.slice(-5).map(logLine).join("\n")||"等待连接日志…");
+  const output=$("diag-connection-output"),text=(log?.dropped?"已省略 "+log.dropped+" 条较早日志；可从历史日志查看。\n":"")+events.map(logLine).join("\n");
+  if(output&&output.textContent!==text){const atEnd=output.scrollHeight-output.scrollTop-output.clientHeight<35;output.textContent=text||"等待连接日志…";if(atEnd)output.scrollTop=output.scrollHeight;}
+  if($("diag-copy-connection"))$("diag-copy-connection").disabled=!events.length;
+}
+function connectionReport(){
+  const v=S.roomStatus||{},log=v.connection_log;
+  if(!log)return "";
+  return ["MeshLink 连接诊断 · "+(log.role==="host"?"房主":"客户端"),"尝试编号："+log.attempt_id,"阶段："+log.phase,"耗时："+Math.floor((log.elapsed_ms||0)/1000)+" 秒","导出时间："+new Date().toISOString(),JSON.stringify(diagnosticSummary(v),null,2),...(log.disk_error?[log.disk_error]:[]),...(log.dropped?["较早日志已省略："+log.dropped]:[]),"","本次连接事件：",...(log.events||[]).map(logLine)].join("\n");
+}
+async function exportConnectionLog(){
+  if(S.logExport)return;S.logExport=true;
+  for(const id of ["diag-export-connection","room-log-export"])if($(id))$(id).disabled=true;
+  for(const id of ["diag-export-result","room-log-export-result"])roomEl(id,"正在导出日志…");
+  try{
+    const file=await invoke("export_connection_log",{report:connectionReport(),attemptId:S.roomStatus?.connection_log?.attempt_id||null});
+    for(const id of ["diag-export-result","room-log-export-result"])roomEl(id,"日志已保存："+file);
+    toast("日志已导出，请将文件发给排查人员");
+  }catch(e){for(const id of ["diag-export-result","room-log-export-result"])roomEl(id,"导出失败："+formatError(e));}
+  finally{S.logExport=false;for(const id of ["diag-export-connection","room-log-export"])if($(id))$(id).disabled=false;}
+}
 function renderDiag(){
-  const v=S.roomStatus||{},d={状态:STATES[v.state]||v.state||"未连接",角色:v.role,本机房间IP:v.local_ip,房主IP:v.host_ip,网段:v.network_cidr,连接路径:v.path,IPv6:v.ipv6_available,模式:!v.active?"未加入房间":v.same_lan?"同网段 IPv4 桥接":v.lan_route?"真实 LAN 路由":"独立虚拟局域网",成员数:v.members?.length||0,错误:v.error};
-  roomEl("diag-status",JSON.stringify(d,null,2));
+  const v=S.roomStatus||{};
+  roomEl("diag-status",JSON.stringify(diagnosticSummary(v),null,2));renderConnectionLog(v);
 }
 function renderRoom(v){
   if(!v||typeof v.state!=="string")return;
+  if(S.roomStatus?.connection_log?.attempt_id!==v.connection_log?.attempt_id){roomEl("room-log-export-result","");roomEl("diag-export-result","");}
   S.roomStatus=v;const active=!!v.active,host=v.role==="host",members=Array.isArray(v.members)?v.members:[],signals=Array.isArray(v.signals)?v.signals:[];
   roomVisible("room-live",active);roomVisible("room-idle",!active);roomVisible("room-leave",active);
   roomVisible("room-code-panel",active&&host&&!!v.code);
   roomEl("room-title",active?(host?"我的房间 · 房主":"我的房间 · 成员"):"我的房间");
   roomEl("room-subtitle",active?(v.same_lan?"同网段 IPv4 桥接":v.lan_route?"真实 LAN 路由":"独立虚拟局域网"):"房间状态、成员和连接详情。");
-  roomEl("room-status-text",STATES[v.state]||v.state);
+  roomEl("room-status-text",["STARTING","JOINING","RESOLVING"].includes(v.state)&&v.connection_log?.phase?v.connection_log.phase:(STATES[v.state]||v.state));
   const capacity=v.max_members||32;
   statusPill("room-status-pill",!active?"offline":v.state==="CONNECTED"?"ok":"warning");
   roomEl("home-room-count",members.length);roomEl("home-room-capacity","/ "+capacity);setProgress("home-room-progress",members.length,capacity);setProgress("room-member-progress",members.length,capacity);
@@ -148,7 +183,12 @@ async function startRoom(mode){
 async function leaveRoom(){if(S.busy)return;S.busy=true;S.sequence++;error("");try{renderRoom(await send("LeaveRoom"));}catch(e){error(formatError(e));}finally{S.busy=false;void refreshRoom();}}
 async function applyInvite(v){const code=roomLinkCode(v);if(!code)return;if(S.roomStatus?.active){S.pendingInvite=code;roomVisible("room-invite-notice",true);show("room");}else{$("room-join-code").value=code;show("join");}}
 async function pollInvite(){try{const v=await invoke("take_pending_invite");if(typeof v==="string")await applyInvite(v);}catch{}}
-async function loadLogs(){roomEl("diag-log-output","加载中...");try{const d=await invoke("read_log_files",{category:"agent",limit:150});roomEl("diag-log-output",d?.lines?.join("\n")||"暂无日志");}catch(e){roomEl("diag-log-output",formatError(e));}}
+async function loadLogs(){
+  const category=value("diag-log-category")||"room";const serial=(S.logQuery||0)+1;S.logQuery=serial;
+  roomEl("diag-log-output","加载中...");
+  try{const d=await invoke("read_log_files",{category,limit:300});if(S.logQuery===serial)roomEl("diag-log-output",d?.lines?.join("\n")||"暂无日志");}
+  catch(e){if(S.logQuery===serial)roomEl("diag-log-output",formatError(e));}
+}
 async function runRouteProbe(){
   const address=value("probe-address");
   if(!ipv4(address)){roomEl("route-probe-result","请填写游戏服务端真实 IPv4。");return;}
@@ -157,7 +197,7 @@ async function runRouteProbe(){
   try{
     const r=await invoke("probe_game_route",{address});
     const v=S.roomStatus||{},asGuest=v.active&&v.role==="client";
-    const hint=r.suspected_proxy_route?"疑似 TUN/代理网卡正在接管目标路由：请先退出房间，关闭 v2rayN TUN 后再建房或加入。为保护网卡，当前版本暂不允许与其他活动 TUN 网卡同时组网；普通系统代理可保留。":
+    const hint=r.suspected_proxy_route?"疑似 TUN/代理网卡正在接管游戏目标路由。MeshLink 已自动检测代理并尝试为自己的 P2P UDP 选择非 TUN 出口，但游戏程序的流量仍可能被代理接管。请查看连接日志；若目标路由仍错误，请关闭 TUN 后重新尝试。":
       asGuest&&!r.meshlink_route?"警告：远程客户端的目标流量没有选择 MeshLink 网卡。请核对房间网段、地址冲突和 TUN 路由。":
       r.meshlink_route?"Windows 已选择 MeshLink 网卡；仍需要 TCP 端口检测验证往返通信。":"Windows 已选择非 MeshLink 网卡；房主访问自己的实体 LAN 时通常正常。";
     roomEl("route-probe-result",["实际网卡："+(r.interface_alias||"--")+"（"+(r.description||"--")+"）","匹配路由："+(r.destination_prefix||"--")+" · 下一跳 "+(r.next_hop||"--"),"源 IP："+(r.source_ip||"--"),"疑似活动 TUN："+(r.tun_adapters?.join("；")||"未发现"),"代理相关进程："+(r.proxy_processes?.join("、")||"未发现"),hint].join("\n"));
@@ -185,10 +225,15 @@ for(const [id,fn] of [["room-copy",()=>S.roomStatus?.short_code],["room-copy-lin
 for(const id of ["agent-retry","settings-retry"])bind(id,async()=>{await ensureAgent(true);await refreshRoom();});
 for(const id of ["btn-diag","settings-diag","guide-open-diag"])bind(id,()=>{show("diag");if(S.roomStatus?.lan_route?.target&&!value("probe-address"))$("probe-address").value=S.roomStatus.lan_route.target;});
 bind("route-probe-run",runRouteProbe);bind("probe-run",runProbe);bind("diag-logs",loadLogs);
+$("diag-log-category")?.addEventListener("change",loadLogs);
+bind("room-log-open",()=>{show("diag");void loadLogs();});
+for(const id of ["diag-export-connection","room-log-export"])bind(id,exportConnectionLog);
+bind("diag-copy-connection",async()=>{try{const report=connectionReport();if(report){await copyText(report);toast("已复制本次连接日志");}}catch(e){error(formatError(e));}});
+bind("diag-copy-history",async()=>{try{await copyText($("diag-log-output")?.textContent||"");toast("已复制历史日志");}catch(e){error(formatError(e));}});
 async function boot(){
   syncMode();setInterval(()=>{void refreshRoom();void pollInvite();},1200);
   void ensureAgent(true);void refreshRoom();void pollInvite();
   if(listen){try{await listen("meshlink-invite",e=>void applyInvite(e.payload?.value));}catch{}}
 }
 boot();
-if(window.__MESHLINK_TEST__)Object.assign(window.__MESHLINK_TEST__,{S,MODES,show,showGuide,chooseMode,startRoom,refreshRoom,leaveRoom,runProbe,runRouteProbe,roomJoinCode,renderRoom,formatError});
+if(window.__MESHLINK_TEST__)Object.assign(window.__MESHLINK_TEST__,{S,MODES,show,showGuide,chooseMode,startRoom,refreshRoom,leaveRoom,runProbe,runRouteProbe,roomJoinCode,renderRoom,formatError,connectionReport,exportConnectionLog,loadLogs});

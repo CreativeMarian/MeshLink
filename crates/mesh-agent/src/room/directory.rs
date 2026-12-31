@@ -1,6 +1,6 @@
 //! Ephemeral eight-digit room discovery. Public MQTT brokers carry only
 //! lookup messages, never game traffic. No retained messages or registry.
-use super::{signal::{SignalBus,SignalPool},wire::{self,Invite}};
+use super::{signal::{SignalBus,SignalPool},wire::{self,Invite},Trace};
 use chacha20poly1305::{ChaCha20Poly1305,KeyInit,Nonce,aead::{Aead,Payload}};
 use serde::{Deserialize,Serialize};
 use sha2::{Digest,Sha256};
@@ -50,11 +50,11 @@ fn response(code:&str,bytes:&[u8],invite:&Invite)->Option<Vec<u8>>{
     let Message::Query{request}=open(code,bytes)? else{return None;};
     seal(code,&Message::Offer{request,invite:invite.code().ok()?})
 }
-pub struct Host{code:String,bus:SignalBus,lan:Option<UdpSocket>,last_refresh:Instant}
+pub struct Host{code:String,bus:SignalBus,lan:Option<UdpSocket>,last_refresh:Instant,trace:Option<Trace>}
 impl Host{
-    pub fn new(code:String,pool:&SignalPool,stop:Arc<AtomicBool>)->Self{
-        let bus=SignalBus::directory(&pool.directory_brokers(),topic(&code),stop);
-        Self{code,bus,lan:socket(PORT),last_refresh:Instant::now()}
+    pub fn new(code:String,pool:&SignalPool,stop:Arc<AtomicBool>,trace:Option<&Trace>)->Self{
+        let bus=SignalBus::directory(&pool.directory_brokers(),topic(&code),stop,trace);
+        Self{code,bus,lan:socket(PORT),last_refresh:Instant::now(),trace:trace.cloned()}
     }
     pub fn online(&self)->Vec<String>{self.bus.online()}
     pub fn poll(&mut self,invite:&Invite,pool:&SignalPool){
@@ -63,35 +63,35 @@ impl Host{
         }
         for _ in 0..16{
             let Ok(bytes)=self.bus.rx.try_recv()else{break;};
-            if let Some(reply)=response(&self.code,&bytes,invite){self.bus.publish(&reply);}
+            if let Some(reply)=response(&self.code,&bytes,invite){self.bus.publish(&reply);if let Some(t)=&self.trace{t.limited("INFO","DIRECTORY_REPLY","mqtt","已通过 MQTT 回复数字码查询");}}
         }
         if let Some(lan)=&self.lan{
             let mut buf=[0u8;LIMIT+32];
             for _ in 0..16{
                 let Ok((n,from))=lan.recv_from(&mut buf)else{break;};
-                if let Some(reply)=response(&self.code,&buf[..n],invite){let _=lan.send_to(&reply,from);}
+                if let Some(reply)=response(&self.code,&buf[..n],invite){let _=lan.send_to(&reply,from);if let Some(t)=&self.trace{t.limited("INFO","DIRECTORY_REPLY","lan",format!("已通过 LAN 回复数字码查询：{from}"));}}
             }
         }
     }
 }
-pub fn lookup(code:&str,pool:&SignalPool,stop:&Arc<AtomicBool>)->Result<Invite,String>{
-    lookup_inner(code,pool,stop,true,LOOKUP_TIMEOUT)?.ok_or_else(||"无法找到该房间：检查 8 位连接码、房主是否在线，或使用备用邀请链接".into())
+pub fn lookup(code:&str,pool:&SignalPool,stop:&Arc<AtomicBool>,trace:Option<&Trace>)->Result<Invite,String>{
+    lookup_inner(code,pool,stop,true,LOOKUP_TIMEOUT,trace)?.ok_or_else(||"无法找到该房间：检查 8 位连接码、房主是否在线，或使用备用邀请链接".into())
 }
 /// Best-effort collision check. MQTT is not a globally consistent registry;
 /// no answer cannot prove uniqueness during a network partition.
-pub fn ensure_available(code:&str,pool:&SignalPool,stop:&Arc<AtomicBool>)->Result<(),String>{
+pub fn ensure_available(code:&str,pool:&SignalPool,stop:&Arc<AtomicBool>,trace:Option<&Trace>)->Result<(),String>{
     let timeout=if pool.directory_brokers().is_empty(){Duration::from_secs(2)}else{Duration::from_secs(7)};
-    match lookup_inner(code,pool,stop,true,timeout){
+    match lookup_inner(code,pool,stop,true,timeout,trace){
         Ok(None)=>Ok(()),
         Ok(Some(_))=>Err("该 8 位连接码已有在线房间使用，请换一个数字码".into()),
         Err(e)=>Err(e),
     }
 }
-fn lookup_inner(code:&str,pool:&SignalPool,stop:&Arc<AtomicBool>,use_lan:bool,timeout:Duration)->Result<Option<Invite>,String>{
+fn lookup_inner(code:&str,pool:&SignalPool,stop:&Arc<AtomicBool>,use_lan:bool,timeout:Duration,trace:Option<&Trace>)->Result<Option<Invite>,String>{
     if !valid(code){return Err("请输入完整的 8 位数字连接码".into());}
     let request=wire::random::<16>()?;
     let query=seal(code,&Message::Query{request}).ok_or("无法构建房间查询")?;
-    let mut bus=SignalBus::directory(&pool.directory_brokers(),topic(code),stop.clone());
+    let mut bus=SignalBus::directory(&pool.directory_brokers(),topic(code),stop.clone(),trace);
     let lan=if use_lan{socket(0)}else{None};
     let start=Instant::now();let mut last=None;let mut found:Option<(Instant,Invite)>=None;
     let mut buf=[0u8;LIMIT+32];
@@ -110,6 +110,7 @@ fn lookup_inner(code:&str,pool:&SignalPool,stop:&Arc<AtomicBool>,use_lan:bool,ti
     while start.elapsed()<timeout&&!stop.load(Ordering::Acquire){
         if last.is_none_or(|t:Instant|t.elapsed()>=Duration::from_secs(1)){
             bus.reconcile(&pool.directory_brokers());bus.publish(&query);
+            if let Some(t)=trace{t.limited("INFO","DIRECTORY_PROGRESS","lookup",bus.diagnostic());}
             if let Some(lan)=&lan{
                 for ip in [Ipv4Addr::BROADCAST,Ipv4Addr::LOCALHOST]{let _=lan.send_to(&query,SocketAddrV4::new(ip,PORT));}
             }
@@ -147,13 +148,13 @@ mod tests{
         let code=new_code().unwrap();
         let invite=Invite{secret:[19;32],host_id:"directory-ci-host".into(),host_key:[29;32],brokers:pool.room_brokers(),candidates:vec!["127.0.0.1:12345".parse().unwrap()],custom:None,lan:None,same_lan:false};
         let expected=invite.room_id();
-        let mut host=Host::new(code.clone(),&pool,stop.clone());
+        let mut host=Host::new(code.clone(),&pool,stop.clone(),None);
         host.lan=None;
         let (p,s)=(pool.clone(),stop.clone());
         let thread=std::thread::spawn(move||{
             while !s.load(Ordering::Acquire){host.poll(&invite,&p);std::thread::sleep(Duration::from_millis(20));}
         });
-        let result=lookup_inner(&code,&pool,&stop,false,LOOKUP_TIMEOUT);
+        let result=lookup_inner(&code,&pool,&stop,false,LOOKUP_TIMEOUT,None);
         stop.store(true,Ordering::Release);thread.join().unwrap();
         assert_eq!(result.expect("Public MQTT 8-digit lookup").expect("room found").room_id(),expected);
         println!("Public MQTT eight-digit code roundtrip PASS without LAN");

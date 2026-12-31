@@ -100,6 +100,11 @@
 </section>
 <section id="view-room" class="view">
   <div class="room-header"><div><h1 id="room-title">我的房间</h1><p id="room-subtitle">房间状态、成员和连接详情。</p></div><div class="room-header-actions"><span class="mode-pill mode-offline" id="room-status-pill"><span class="mode-dot"></span><span id="room-status-text">未连接</span></span><button id="room-leave" class="leave-room-button hidden" type="button">退出房间</button></div></div>
+  <article id="room-connection-log" class="glass-panel connection-log-card hidden">
+    <div class="panel-title-row"><div><h2>连接过程</h2><p id="room-log-state">正在准备网络</p></div><div class="action-row"><button id="room-log-open" class="btn btn-secondary btn-sm">全部日志</button><button id="room-log-export" class="btn btn-primary btn-sm">导出日志</button></div></div>
+    <pre id="room-log-preview" class="diagnostic-output log-preview">等待连接日志…</pre>
+    <p id="room-log-export-result" class="muted log-path" role="status"></p>
+  </article>
   <article id="room-idle" class="glass-panel room-empty"><span class="mini-symbol members-symbol" aria-hidden="true"></span><h2>暂无活动房间</h2><p>请在创建房间或加入房间页面开始连接。</p><div class="action-row"><button id="idle-create" class="btn btn-primary">创建房间</button><button id="idle-join" class="btn btn-secondary">加入房间</button></div></article>
       <div id="room-live" class="room-layout hidden">
         <div class="room-main-col">
@@ -286,8 +291,8 @@
       <section><h3>v2rayN / TUN 网络保护</h3><ol>
         <li>加入房间后，打开「诊断」，填写实际游戏连接 IP，点击「检查路由 / TUN」。</li>
         <li>远程成员访问房间服务器时，应看到 MeshLink 网卡与正确的房间源 IP。房主访问自家实际 LAN 时使用物理网卡通常正常。</li>
-        <li>若 Windows 选择 v2rayN/sing-box 等代理网卡，请关闭 TUN 后再建房或加入。为保护现有网卡，当前版本遇到其他活动 TUN/VPN 网卡会阻止组网；普通系统代理可以保留。</li>
-        <li>MeshLink 不自动修改你的代理设置。网卡、进程名称识别可能不完整，实际选路结果更重要。</li>
+        <li>房主与客户端会自动检测系统代理、代理进程及活动 TUN/VPN。发现 TUN 时，MeshLink 尝试仅将自己的 P2P UDP 绑定到可用的非 TUN 默认出口；公共 TLS 信令仍使用系统选路。</li>
+        <li>如果没有非 TUN 出口、网络参数变化或代理仍接管游戏目标路由，软件会提示失败或停止房间。此时请关闭 TUN 后重新尝试。MeshLink 不修改代理规则、系统默认路由或原有网卡 DNS。</li>
       </ol></section>
     </div>
     <section><h3>常见现象及处理</h3><dl class="guide-faq">
@@ -310,6 +315,7 @@
   <div class="room-header"><div><h1>连接诊断</h1><p>检查 Windows 实际选路、v2rayN/TUN 冲突线索和游戏登录端口。</p></div></div>
   <div class="create-room-grid"><article class="glass-panel join-panel"><h2>游戏服务器连通性</h2><label>服务器实际 IP<input id="probe-address" class="room-input" placeholder="192.168.1.25"></label><label>登录端口<input id="probe-port" class="room-input" inputmode="numeric" placeholder="由房主提供"></label><div class="action-row"><button id="route-probe-run" class="btn btn-secondary">检查路由 / TUN</button><button id="probe-run" class="btn btn-primary">检测 TCP 端口</button></div><pre id="route-probe-result" class="diagnostic-output" role="status">只需服务器 IP，即可检查实际出站网卡。代理识别基于网卡及进程名称，可能不完整。</pre><p id="probe-result" role="status" class="muted">端口检测需填写实际 TCP 登录端口。端口可达不代表游戏协议握手一定成功。</p></article>
   <article class="glass-panel"><h2>房间状态</h2><pre class="diagnostic-output" id="diag-status">尚未连接</pre><div class="action-row"><button id="diag-copy" class="btn btn-secondary">复制诊断信息</button><button id="guide-diag" class="btn btn-secondary">查看排查教程</button></div></article></div>
-  <article class="glass-panel"><div class="panel-title-row"><h2>近期后台日志</h2><button id="diag-logs" class="btn btn-secondary">刷新</button></div><pre class="diagnostic-output" id="diag-log-output">点击刷新查看。</pre></article>
+  <article class="glass-panel connection-log-card"><div class="panel-title-row"><div><h2>实时连接日志</h2><p id="diag-connection-state">尚未创建或加入房间</p></div><div class="action-row"><button id="diag-copy-connection" class="btn btn-secondary btn-sm">复制本次日志</button><button id="diag-export-connection" class="btn btn-primary btn-sm">导出日志文件</button></div></div><p class="muted">连接失败后仍可查看。日志包含网络 IP、端口和网卡信息，不记录连接码、密钥或游戏内容，请仅发给需要协助排查的人。</p><pre class="diagnostic-output connection-output" id="diag-connection-output">等待连接日志…</pre><p id="diag-export-result" class="muted log-path" role="status"></p></article>
+  <article class="glass-panel connection-log-card"><div class="panel-title-row"><h2>历史日志</h2><div class="action-row"><select id="diag-log-category" class="room-input log-category" aria-label="日志类型"><option value="room">房间连接</option><option value="agent">后台服务</option><option value="error">错误与警告</option><option value="app">客户端</option></select><button id="diag-logs" class="btn btn-secondary btn-sm">刷新</button><button id="diag-copy-history" class="btn btn-secondary btn-sm">复制</button></div></div><pre class="diagnostic-output" id="diag-log-output">点击刷新查看历史日志。</pre></article>
 </section>
 </div><script src="app.js"></script></body></html>
