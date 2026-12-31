@@ -39,13 +39,13 @@ fn http(url:&Url,gateway:Ipv4Addr,method:&str,soap:Option<(&str,&str)>)->io::Res
 }
 fn xml_field(xml:&str,tag:&[u8])->Option<String>{
     let mut r=Reader::from_str(xml);r.config_mut().trim_text(true);
-    loop{match r.read_event().ok()?{Event::Start(e) if e.local_name().as_ref()==tag=>{let text=r.read_text(e.name()).ok()?;return Some(quick_xml::escape::unescape(&text).ok()?.into_owned());},Event::Eof=>return None,_=>{}}}
+    loop{match r.read_event().ok()?{Event::Start(e) if e.local_name().as_ref()==tag=>{let text=r.read_text(e.name()).ok()?;return Some(quick_xml::escape::unescape(&text.decode().ok()?).ok()?.into_owned());},Event::Eof=>return None,_=>{}}}
 }
 fn service(xml:&str,description:&Url,gateway:Ipv4Addr)->Option<(Url,String)>{
     let base=xml_field(xml,b"URLBase").and_then(|s|Url::parse(&s).ok()).filter(|u|local_url(u,gateway)).unwrap_or_else(||description.clone());
     let mut r=Reader::from_str(xml);r.config_mut().trim_text(true);let mut list=Vec::new();
     loop{match r.read_event().ok()?{Event::Start(e) if e.local_name().as_ref()==b"service"=>{
-        let inner=r.read_text(e.name()).ok()?;
+        let raw=r.read_text(e.name()).ok()?;let inner=raw.decode().ok()?;
         let Some(kind)=xml_field(&inner,b"serviceType")else{continue;};let Some(control)=xml_field(&inner,b"controlURL")else{continue;};
         let rank=match kind.as_str(){"urn:schemas-upnp-org:service:WANIPConnection:2"=>0,"urn:schemas-upnp-org:service:WANIPConnection:1"=>1,"urn:schemas-upnp-org:service:WANPPPConnection:1"=>2,_=>continue};
         if let Ok(url)=base.join(&control){if local_url(&url,gateway){list.push((rank,url,kind));}}
