@@ -2372,6 +2372,7 @@ dependencies = [
 name = "mesh-lan-gateway"
 version = "0.2.0"
 dependencies = [
+ "libc",
  "serde",
  "smoltcp",
  "socket2",

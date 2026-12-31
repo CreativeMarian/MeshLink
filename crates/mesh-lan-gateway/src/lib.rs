@@ -126,6 +126,84 @@ fn connect_pending(e: &io::Error) -> bool {
     e.kind() == io::ErrorKind::WouldBlock
         || matches!(e.raw_os_error(), Some(115 | 114 | 10035 | 10036 | 10037))
 }
+// A peer address can already be visible during a Windows nonblocking connect.
+// Wait for socket writability/exception and then inspect SO_ERROR instead.
+#[cfg(windows)]
+fn poll_connect(stream: &TcpStream) -> io::Result<bool> {
+    use std::os::windows::io::AsRawSocket;
+    #[repr(C)]
+    struct FdSet {
+        count: u32,
+        handles: [usize; 64],
+    }
+    #[repr(C)]
+    struct Timeval {
+        sec: i32,
+        usec: i32,
+    }
+    #[link(name = "Ws2_32")]
+    extern "system" {
+        fn select(
+            nfds: i32,
+            read: *mut FdSet,
+            write: *mut FdSet,
+            except: *mut FdSet,
+            timeout: *const Timeval,
+        ) -> i32;
+        fn WSAGetLastError() -> i32;
+    }
+    let fd = stream.as_raw_socket() as usize;
+    let set = || {
+        let mut handles = [0; 64];
+        handles[0] = fd;
+        FdSet { count: 1, handles }
+    };
+    let (mut write, mut except) = (set(), set());
+    let timeout = Timeval { sec: 0, usec: 0 };
+    let n = unsafe { select(0, std::ptr::null_mut(), &mut write, &mut except, &timeout) };
+    if n < 0 {
+        return Err(io::Error::from_raw_os_error(unsafe { WSAGetLastError() }));
+    }
+    if n == 0 {
+        return Ok(false);
+    }
+    if let Some(e) = stream.take_error()? {
+        return Err(e);
+    }
+    if except.count != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::ConnectionRefused,
+            "native TCP connect exception",
+        ));
+    }
+    Ok(write.count != 0)
+}
+#[cfg(unix)]
+fn poll_connect(stream: &TcpStream) -> io::Result<bool> {
+    use std::os::fd::AsRawFd;
+    let mut fd = libc::pollfd {
+        fd: stream.as_raw_fd(),
+        events: libc::POLLOUT,
+        revents: 0,
+    };
+    let n = unsafe { libc::poll(&mut fd, 1, 0) };
+    if n < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if n == 0 {
+        return Ok(false);
+    }
+    if let Some(e) = stream.take_error()? {
+        return Err(e);
+    }
+    if fd.revents & (libc::POLLERR | libc::POLLNVAL) != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::ConnectionRefused,
+            "native TCP connect exception",
+        ));
+    }
+    Ok(fd.revents & libc::POLLOUT != 0)
+}
 struct TcpFlow {
     handle: SocketHandle,
     stream: TcpStream,
@@ -138,6 +216,7 @@ struct PendingTcp {
     started: Instant,
     syn: Vec<u8>,
     ready: bool,
+    failure: Option<io::Error>,
 }
 struct UdpFlow {
     socket: UdpSocket,
@@ -318,6 +397,7 @@ impl Gateway {
                                 started: Instant::now(),
                                 syn: bytes.to_vec(),
                                 ready,
+                                failure: None,
                             },
                         );
                     }
@@ -430,35 +510,34 @@ impl Gateway {
         let now = Instant::now();
         let mut pending_done = Vec::new();
         for (key, p) in &mut self.pending {
-            let result = if p.ready {
-                Some(Ok(()))
-            } else {
-                match p.stream.take_error() {
-                    Ok(Some(e)) | Err(e) => Some(Err(e)),
-                    Ok(None) if p.stream.peer_addr().is_ok() => Some(Ok(())),
-                    Ok(None) if p.started.elapsed() > CONNECT_TIMEOUT => Some(Err(io::Error::new(
-                        io::ErrorKind::TimedOut,
-                        "TCP connect timed out",
-                    ))),
-                    Ok(None) => None,
+            if !p.ready && p.failure.is_none() {
+                match poll_connect(&p.stream) {
+                    Ok(true) => p.ready = true,
+                    Err(e) => p.failure = Some(e),
+                    Ok(false) if p.started.elapsed() > CONNECT_TIMEOUT => {
+                        p.failure = Some(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "TCP connect timed out",
+                        ))
+                    }
+                    Ok(false) => {}
                 }
-            };
-            if let Some(result) = result {
-                pending_done.push((*key, result));
+            }
+            if p.ready || p.failure.is_some() {
+                pending_done.push(*key);
             }
         }
-        for (key, result) in pending_done {
+        for key in pending_done {
             // Avoid leaving an unmatched listen socket in a backed-up queue.
             if self.device.tx.len() >= OUT_LIMIT || !self.device.rx.is_empty() {
                 break;
             }
-            let p = self.pending.remove(&key).unwrap();
-            match result {
-                Ok(()) => self.open_connected(key, p),
-                Err(e) => {
-                    self.stats.error(key.target, e);
-                    self.feed(&p.syn);
-                }
+            let mut p = self.pending.remove(&key).unwrap();
+            if let Some(e) = p.failure.take() {
+                self.stats.error(key.target, e);
+                self.feed(&p.syn);
+            } else {
+                self.open_connected(key, p);
             }
         }
         let mut remove = Vec::new();
@@ -849,9 +928,11 @@ mod tests {
     #[test]
     fn closed_tcp_port_does_not_report_success() {
         let local = Ipv4Addr::LOCALHOST;
-        let listener = TcpListener::bind((local, 0)).unwrap();
-        let target = addr(listener.local_addr().unwrap());
-        drop(listener);
+        // Reserve a port without listening. This rules out ephemeral-port reuse
+        // causing a local self-connect on Windows.
+        let unused = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP)).unwrap();
+        unused.bind(&SocketAddrV4::new(local, 0).into()).unwrap();
+        let target = unused.local_addr().unwrap().as_socket_ipv4().unwrap();
         let mut g = Gateway::new(local, 0, 123).unwrap();
         let mut clients = [Client::new(253)];
         let h = clients[0].tcp(target);

@@ -41,7 +41,7 @@
       check(document.getElementById("guide-page-lan").textContent.includes("sudo ip route add"),"LAN return command");
       document.getElementById("guide-use-lan").click();
       check(visible("room-lan-target")&&document.getElementById("room-route-mode").value==="lan","LAN guide create CTA");
-      check(document.getElementById("mode-node-host-note").textContent==="IPv4 转发","LAN topology");
+      check(document.getElementById("mode-node-host-note").textContent==="免配置转发","LAN topology");
       check(document.documentElement.scrollWidth<=innerWidth+2,"LAN create overflow");
       chooseMode("room");check(document.getElementById("mode-node-target").textContent==="房间成员","room topology");
       check(document.documentElement.scrollWidth<=innerWidth+2,"independent create overflow");
