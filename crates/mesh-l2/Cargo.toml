@@ -1,0 +1,6 @@
+[package]
+name = "mesh-l2"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Bounded Ethernet room switching and datagram framing"
