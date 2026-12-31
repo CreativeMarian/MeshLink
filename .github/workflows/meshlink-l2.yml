@@ -99,7 +99,7 @@ jobs:
             $out=netsh.exe bridge list
             $guids=@([regex]::Matches(($out -join "`n"),'\{[0-9a-fA-F-]{36}\}') | ForEach-Object {$_.Value} | Select-Object -Unique)
             if($guids.Count -gt 1){throw 'Ambiguous bridge identity on ephemeral runner'}
-            if($guids.Count -eq 1){netsh.exe bridge destroy "bridge=$($guids[0])"; if($LASTEXITCODE -ne 0){throw 'Test bridge cleanup failed'}}
+            if($guids.Count -eq 1){netsh.exe bridge destroy $guids[0]; if($LASTEXITCODE -ne 0){throw 'Test bridge cleanup failed'}}
             $tool=Join-Path $env:ProgramFiles 'OpenVPN\bin\tapctl.exe'
             & $tool delete $env:MESHLINK_VM_TAP_TEST_GUID
             if($LASTEXITCODE -ne 0){throw 'VM-side TAP cleanup failed'}

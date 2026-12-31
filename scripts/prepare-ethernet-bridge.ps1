@@ -87,7 +87,10 @@ $before=@(Get-NetAdapter -IncludeHidden | ForEach-Object { [string]$_.InterfaceG
 $created=$null;$attempted=$false
 try {
     $attempted=$true
-    & netsh.exe bridge create "adapter=$idTap" "adapter=$idVm"
+    # Modern Windows netsh help takes positional IDs. Named adapter= forms
+    # documented in older examples may print a syntax error with exit 0.
+    # GUID IDs keep the operation tied to the exact previously checked ports.
+    & netsh.exe bridge create ([Guid]$tap.InterfaceGuid).ToString('B') ([Guid]$vm.InterfaceGuid).ToString('B')
     if($LASTEXITCODE -ne 0){throw 'Windows did not create the dedicated bridge.'}
     $new=@()
     for($i=0;$i -lt 40;$i++){
@@ -96,7 +99,12 @@ try {
         if($guids.Count -eq 1 -and $new.Count -eq 1){$created=$guids[0];break}
         Start-Sleep -Milliseconds 500
     }
-    if(-not $created){throw 'Cannot uniquely identify the new Windows bridge.'}
+    if(-not $created){
+        & netsh.exe bridge list | Out-Host
+        & netsh.exe bridge show adapter | Out-Host
+        Get-NetAdapter -IncludeHidden | Select-Object Name,InterfaceDescription,InterfaceGuid,Status | Format-Table | Out-Host
+        throw 'Cannot uniquely identify the new Windows bridge.'
+    }
     # Require both originally selected ports to be bridge members.
     foreach($n in @($tapName,$vmName)){
       if(-not(Get-NetAdapterBinding -Name $n -AllBindings -IncludeHidden | Where-Object { $_.ComponentID -eq 'ms_bridge' -and $_.Enabled })){throw "Bridge membership not confirmed: $n"}
@@ -124,7 +132,7 @@ try {
         }catch{}
     }
     if($created){
-        & netsh.exe bridge destroy "bridge=$created"
+        & netsh.exe bridge destroy $created
         if($LASTEXITCODE -eq 0){
             # Only restore the original address to the same VM port if lost.
             $a=Exact-Nic $vmName
