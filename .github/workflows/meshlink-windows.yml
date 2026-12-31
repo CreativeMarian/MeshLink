@@ -4,6 +4,7 @@ on:
   push:
     branches:
       - codex/m1-3b-path-manager-prep
+      - codex/release-v0.3.0
   workflow_dispatch:
 
 permissions:
@@ -24,18 +25,18 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - name: Determine explicit v0.2.0 release push
+      - name: Determine explicit v0.3.0 release push
         id: release_gate
         shell: pwsh
         env:
           RELEASE_BASE: ${{ github.event.before }}
         run: |
           $publish = $false
-          if ($env:GITHUB_REF -eq 'refs/heads/codex/m1-3b-path-manager-prep' -and $env:GITHUB_EVENT_NAME -eq 'push') {
-            $changed = @(git diff --name-only $env:RELEASE_BASE $env:GITHUB_SHA -- releases/v0.2.0.md)
+          if ($env:GITHUB_REF -eq 'refs/heads/codex/release-v0.3.0' -and $env:GITHUB_EVENT_NAME -eq 'push') {
+            $changed = @(git diff --name-only $env:RELEASE_BASE $env:GITHUB_SHA -- releases/v0.3.0.md)
             if ($LASTEXITCODE -ne 0) { throw 'Cannot determine release push' }
-            $publish = $changed -contains 'releases/v0.2.0.md'
-            if ($publish -and ((Get-Content apps/meshlink-ui/tauri.conf.json -Raw | ConvertFrom-Json).version -ne '0.2.0')) { throw 'Release version mismatch' }
+            $publish = $changed -contains 'releases/v0.3.0.md'
+            if ($publish -and ((Get-Content apps/meshlink-ui/tauri.conf.json -Raw | ConvertFrom-Json).version -ne '0.3.0')) { throw 'Release version mismatch' }
           }
           "publish=$($publish.ToString().ToLowerInvariant())" >> $env:GITHUB_OUTPUT
       - name: Install pinned project toolchain
@@ -132,6 +133,18 @@ jobs:
         if: always()
         shell: pwsh
         run: ./scripts/check-ui-render.ps1
+      - name: Capture actual README UI screenshots
+        if: success()
+        shell: pwsh
+        run: ./scripts/render-readme-screenshots.ps1
+      - name: Upload README screenshots
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: meshlink-readme-screenshots
+          path: dist/readme-screenshots/*.png
+          if-no-files-found: error
+          retention-days: 7
       - name: Real Wintun driver smoke (ephemeral Windows runner)
         if: success()
         shell: pwsh
@@ -213,22 +226,22 @@ jobs:
           Write-Host 'Installer install/uninstall and invitation registration PASS'
           $dest = 'dist/release'
           New-Item -ItemType Directory -Force $dest | Out-Null
-          $files = @('MeshLink-v0.2.0-Windows-x64-Portable.zip','MeshLink-v0.2.0-Windows-x64-Setup.exe')
+          $files = @('MeshLink-v0.3.0-Windows-x64-Portable.zip','MeshLink-v0.3.0-Windows-x64-Setup.exe')
           Copy-Item $zip.Path (Join-Path $dest $files[0])
           Copy-Item $setup.Path (Join-Path $dest $files[1])
           $lines = @($files | ForEach-Object { "$((Get-FileHash (Join-Path $dest $_) -Algorithm SHA256).Hash.ToLowerInvariant())  $_" })
           [IO.File]::WriteAllText((Join-Path (Resolve-Path $dest).Path 'SHA256SUMS.txt'),($lines -join "`n") + "`n",[Text.Encoding]::ASCII)
           Get-ChildItem $dest -File | Select-Object Name,Length
-      - name: Stage verified v0.2.0 public release assets
+      - name: Stage verified v0.3.0 public release assets
         if: success() && steps.release_gate.outputs.publish == 'true'
         uses: actions/upload-artifact@v4
         with:
-          name: meshlink-v0.2.0-release
+          name: meshlink-v0.3.0-release
           if-no-files-found: error
           retention-days: 7
           path: |
-            dist/release/MeshLink-v0.2.0-Windows-x64-Portable.zip
-            dist/release/MeshLink-v0.2.0-Windows-x64-Setup.exe
+            dist/release/MeshLink-v0.3.0-Windows-x64-Portable.zip
+            dist/release/MeshLink-v0.3.0-Windows-x64-Setup.exe
             dist/release/SHA256SUMS.txt
 
   publish:
@@ -245,16 +258,16 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@v4
         with:
-          name: meshlink-v0.2.0-release
+          name: meshlink-v0.3.0-release
           path: release-assets
-      - name: Verify checksums and publish v0.2.0
+      - name: Verify checksums and publish v0.3.0
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          tag=v0.2.0
-          files=(MeshLink-v0.2.0-Windows-x64-Portable.zip MeshLink-v0.2.0-Windows-x64-Setup.exe SHA256SUMS.txt)
+          tag=v0.3.0
+          files=(MeshLink-v0.3.0-Windows-x64-Portable.zip MeshLink-v0.3.0-Windows-x64-Setup.exe SHA256SUMS.txt)
           (cd release-assets && sha256sum -c SHA256SUMS.txt)
           if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             echo "Release $tag already exists; refusing to overwrite it." >&2
@@ -262,7 +275,7 @@ jobs:
           fi
           gh release create "$tag" "release-assets/${files[0]}" "release-assets/${files[1]}" "release-assets/${files[2]}" \
             --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
-            --title "MeshLink v0.2.0 · Room v2" --notes-file releases/v0.2.0.md --draft
+            --title "MeshLink v0.3.0 · 免配置游戏局域网" --notes-file releases/v0.3.0.md --draft
           gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json isDraft,targetCommitish,assets > release.json
           jq -e --arg sha "$GITHUB_SHA" '.isDraft and .targetCommitish == $sha and (.assets | length == 3)' release.json
           for file in "${files[@]}"; do

@@ -1,133 +1,62 @@
-﻿# MeshLink
+# MeshLink
 
-> 私有点对点 Mesh 网络平台
+**让远程玩家通过八位连接码加入同一游戏局域网。**
 
-MeshLink 是一个面向个人和小团队使用的安全 P2P Mesh 网络工具。
+MeshLink 是面向 Windows 玩家和房主的虚拟局域网工具。房主创建房间，好友直接加入，无需单独部署游戏服务器中介。支持 IPv6/IPv4 直连与备用加密中继。
 
-支持设备之间建立加密连接，并提供类似局域网的虚拟网络环境。
+[下载正式版 · GitHub Releases](https://github.com/CreativeMarian/MeshLink/releases) · [完整使用教程](docs/ai/ROOM_V2.md)
 
+## 软件界面
 
-## Room v2（v0.2.0）
+以下截图为当前客户端 UI 的实际渲染（本地示例数据，不表示实测网络状态）。
 
-房主创建房间并分配虚拟 IP，最多 32 人通过邀请码/链接加入。开发分支新增 8 位数字房间码、自定义私有网段、客户端指定 IP、桥接虚拟机游戏服务器映射；详见下方使用文档（未发布至 v0.2.0）。公共 MQTT/STUN 仅供信令和地址发现；IPv6/IPv4 实际路径探测，选路、重连和房间内 IP 转发由用户设备完成。不同运营商 CGNAT 下直连并非必然成功。
+截图由 Windows Edge 使用当前 UI 生成，随后附于此页。
 
-Windows x64 正式版本：[GitHub Releases](https://github.com/CreativeMarian/MeshLink/releases)。解压便携包后运行 `MeshLink.exe`，或者使用安装包，首次使用网卡可能需要管理员权限。
+## 快速开始
 
-Windows 安装包从源码本地构建：`powershell -File scripts/build-windows.ps1 -RoomOnly -Installer`（需要 Rust MSVC、VS C++ BuildTools、NSIS；无 NSIS 请省略 -Installer）。见 [ROOM_V2.md](docs/ai/ROOM_V2.md)。首次使用 Wintun 虚拟网卡若遇到权限错误，请退出后以管理员身份启动 MeshLink。
+1. 房主和玩家安装同一版本；启动 MeshLink（首次创建网卡需要管理员权限）。
+2. 游戏服务器在房主桥接虚拟机中时，选择「同网段 IPv4 桥接」，填房主真实网段及宿主 IP，保留「免配置转发（推荐）」。
+3. 分享随机八位连接码，玩家直接输入后加入；IP 可自动分配或指定。
+4. 游戏直接填写服务器真实 IP（例如 192.168.10.155）及游戏端口。虚拟机无需安装 MeshLink 或额外配置路由。
 
-## 当前功能
+| 模式 | 适合环境 |
+| --- | --- |
+| 同网段 IPv4 桥接 | 真实 LAN 与桥接虚拟机，成员使用同网段 IP |
+| 独立虚拟局域网 | 游戏运行于装有 MeshLink 的设备，支持房间内成员互通 |
+| 真实 LAN 路由 | 访问单个实际服务器 IP 或指定 LAN，网段冲突时优先单 IP |
 
-- ✅ DirectLink P2P 直连
-- ✅ NAT 穿透
-- ✅ STUN 候选交换
-- ✅ Noise IK 加密通信
-- ✅ Controller 身份管理
-- ✅ 6 位连接码
-- ✅ 好友系统
-- ✅ 最近连接记录
-- ✅ Wintun 虚拟网络接口
-- ✅ Overlay 虚拟 IP
+免配置转发支持客户端主动发起的 TCP、UDP、Ping，不需要逐端口配置；目标服务须监听并允许访问。原始成员 IP 或服务器主动回连需要回程路由。真实 LAN 二层广播不是此模式的能力。
 
+## 功能
 
-## 项目架构
+- 房主权威成员管理、IP 分配、32 人容量。
+- IPv6/IPv4 直连、自动路径切换、端口映射、备用 Cloudflare WSS/TCP 中继。
+- 启动及定时实测公共信令，按延迟排序。
+- 自动识别代理/TUN，保护默认路由和物理网卡；不修改代理软件设置。
+- 连接日志、虚拟机通信验证、诊断及离线使用教程。
 
+## 架构
 
-    Controller
-         |
-         |
-    MeshAgent A <====> MeshAgent B
+```text
+玩家 A ── 加密直连 / 备用中继 ──┐
+玩家 B ── 加密直连 / 备用中继 ──┼── 房主 MeshLink ── 原生 LAN 连接 ── 游戏虚拟机
+玩家 C ── 加密直连 / 备用中继 ──┘
+         公共 MQTT/STUN：仅信令及地址发现
+```
 
-       P2P Encrypted Tunnel
+房主始终运行游戏服务并负责房间数据；备用中继不管理 IP 或房间，不解密游戏数据。默认免配置模式不会启用物理网卡 IPv4 转发。双 CGNAT 无法直连时需要双方都可访问的中继。
 
-              |
-       Virtual Network
+## 开发与构建
 
+- `apps/meshlink-ui/`：Windows 客户端 UI
+- `crates/`：Rust 房间、加密通道、虚拟网卡及 LAN 网关
+- `server/managed-relay/`：托管 WSS 数据中继
+- `scripts/`：Windows 打包及验证
+- `docs/ai/ROOM_V2.md`：当前使用说明与限制
 
-## 安全设计
+Windows x64：`powershell -File scripts/build-windows.ps1 -RoomOnly -Installer`（Rust MSVC、VS C++ BuildTools、NSIS；无 NSIS 请省略 -Installer）。
 
-- X25519 密钥交换
-- Noise IK 加密协议
-- 防重放保护
-- Device Identity
-- 会话隔离
-
-
-## 项目结构
-
-
-    apps/
-        用户界面
-
-    crates/
-        Rust 核心模块
-
-    server/
-        Controller 服务
-
-    schemas/
-        协议定义
-
-    docs/
-        项目文档
-
-
-## 开发状态
-
-当前版本：
-
-v0.2.0（Room v2）
-
-
-已完成：
-
-- P2P 基础连接
-- 加密传输
-- Controller
-- 好友系统
-- 最近连接
-- 生命周期管理
-
-
-开发计划：
-
-- N2N + Supernode
-- Path Manager
-- 自动线路切换
-- 文件传输
-- 远程桌面
-- Relay 服务
-
-
-## AI 协作开发
-
-本项目采用：
-
-- 豆包 AI 编程开发
-- ChatGPT 架构审核
-
-
-AI 开发文档：
-
-    docs/ai/
-
-
-开发流程：
-
-1. AI 阅读项目状态
-2. 完成功能开发
-3. 更新项目文档
-4. Git 提交
-5. 代码审核
-
-
-## 项目定位
-
-MeshLink 当前用于：
-
-- 个人设备连接
-- 好友之间组网
-- 私有网络访问
-
+发布前使用 Windows CI 检查真实网络栈、Wintun、多人房间、UI 和安装包。真实不同运营商、虚拟机和代理环境仍需现场验收。旧 Controller/N2N 代码仅保留兼容路线，不属于当前客户端入口。
 
 ## License
 
