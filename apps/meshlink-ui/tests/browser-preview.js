@@ -3,6 +3,14 @@
   const idle={active:false,state:"IDLE",max_members:32,signal_pool:[{address:"b.example:8883",rtt_ms:90},{address:"a.example:8883",rtt_ms:20}]};
   let room=idle;
   const host={...room,active:true,state:"CONNECTED",role:"host",code:"ML2-preview-only",short_code:"00123456",local_ip:"192.168.10.147",network_cidr:"192.168.10.0/24",host_ip:"192.168.10.147",same_lan:true,bridge_status:{host_lan_ip:"192.168.10.147",cidr:"192.168.10.0/24",pool_start:"192.168.10.200",pool_end:"192.168.10.230",proxy_count:1},directory_signals:["a.example:8883"],path:"房主直连",ipv6_available:true,path_switches:1,signals:["a.example:8883"],members:[{id:"host",ip:"192.168.10.147",path:"房主"},{id:"friend",ip:"192.168.10.201",path:"IPv6",rtt_ms:20}]};
+  const l2Host={...host,same_lan:false,bridge_status:null,lan_gateway:null,ethernet:true,
+    local_ip:"172.30.251.147",host_ip:"172.30.251.147",network_cidr:"172.30.251.0/24",
+    members:[{id:"host",ip:"172.30.251.147",path:"房主"},{id:"friend",ip:"172.30.251.201",path:"IPv6",rtt_ms:20}],
+    data_flow:{from_vnic:141,to_vnic_queued:125,to_vnic_failed:0,unforwarded:0},
+    uplink_diagnostics:{tun_active:true,tun_adapters:["singbox_tun"],proxy_processes:["v2rayN"],system_proxy:true,env_proxy:false,ipv4:{index:4,name:"Ethernet"},ipv6:{index:4,name:"Ethernet"},bridge_platform:"VMware"},
+    ethernet_diagnostics:{mac_count:3,mac_table:[{mac:"02:4D:4C:53:00:01",vlans:[null,null],owner:"房主 / VM LAN",age_secs:0},{mac:"02:4D:4C:53:00:02",vlans:[null,null],owner:"friend",age_secs:1},{mac:"02:4D:4C:53:00:03",vlans:[null,null],owner:"房主 / VM LAN",age_secs:2}],
+      flood:{fps:8,bytes_per_sec:12160,dropped:0,broadcast:27,multicast:42,unknown_unicast:3,forwarded:72,copies:72,known_unicast:113,per_port_limit:128,room_limit:1024,control_per_port_limit:64,control_room_limit:512,control_dropped:0},
+      dhcp_probes:3,dhcp_probe_failures:0,dhcp_servers:[{ip:"172.30.251.1",owner:"房主 / VM LAN",mac:"02:4D:4C:53:00:03",vlans:[null,null],offers:3,acks:0,naks:0,matched_probe:true,age_secs:12}],dhcp_multiple:false,dad_probes:4,dad_claims:1,dad_conflict_events:0,dad_conflicts:[],monitor_overflow:0}};
   window.__TAURI__={core:{invoke:async(name,args)=>{
     if(name==="ensure_agent_running")return {ok:true,data:{state:"READY"}};
     if(name==="take_pending_invite")return null;
@@ -61,6 +69,13 @@
       check(document.getElementById("room-same-host").textContent==="192.168.10.147","same LAN host");
       check(document.documentElement.scrollWidth<=innerWidth+2,"room overflow");
       check(getComputedStyle(document.getElementById("room-live")).display==="grid","dashboard layout");
+      room=l2Host;renderRoom(l2Host);
+      check(visible("room-ethernet-panel")&&visible("room-l2-details"),"Ethernet diagnostic panel");
+      check(document.getElementById("room-l2-mac-count").textContent==="3","Ethernet learned MAC count");
+      check(document.getElementById("room-l2-flood").textContent==="27 / 42 / 3","Ethernet broadcast counters");
+      check(document.getElementById("room-l2-dhcp-list").textContent.includes("172.30.251.1"),"Ethernet DHCP service");
+      check(document.documentElement.scrollWidth<=innerWidth+2,"Ethernet room overflow");
+      room=host;renderRoom(host);
       showGuide("same");
       check(visible("guide-page-same")&&S.roomStatus.active,"guide during active room");
       check(document.getElementById("room-code").value==="00123456","guide must not change room");

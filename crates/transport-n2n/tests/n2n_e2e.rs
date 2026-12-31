@@ -212,10 +212,16 @@ async fn supernode_kill_opens_breaker_and_restart_recovers() {
     .unwrap();
     let deadline2 = std::time::Instant::now() + std::time::Duration::from_secs(15);
     loop {
-        if breaker_state(&t_b, "sn-test") == "closed" {
+        // Endpoints probe independently; B can close one tick before A.
+        // Require both to recover within the original timeout rather than
+        // assuming their asynchronous health probes finish simultaneously.
+        let a = breaker_state(&t_a, "sn-test");
+        let b = breaker_state(&t_b, "sn-test");
+        if a == "closed" && b == "closed" {
             break;
         }
-        assert!(std::time::Instant::now() < deadline2, "Supernode 重启后熔断器应恢复 CLOSED");
+        assert!(std::time::Instant::now() < deadline2,
+            "Supernode 重启后两侧熔断器应恢复 CLOSED (A={a}, B={b})");
         tokio::time::sleep(std::time::Duration::from_millis(80)).await;
     }
     assert_eq!(breaker_state(&t_a, "sn-test"), "closed", "A 侧同样恢复");

@@ -13,6 +13,7 @@ $pages=@(
   @{name='home';action='show("home")';height=850},
   @{name='create-room';action='chooseMode("same");$("same-cidr").value="192.168.10.0/24";$("same-host").value="192.168.10.147"';height=1200},
   @{name='room';action='room=host;renderRoom(host);show("room")';height=1450},
+  @{name='ethernet-room';action='room=l2Host;renderRoom(l2Host);show("room");$("room-l2-mac-body").closest("details").open=true';height=2100},
   @{name='guide';action='showGuide("overview")';height=1120},
   @{name='settings';action='show("settings")';height=960}
 )

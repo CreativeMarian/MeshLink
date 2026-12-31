@@ -4,6 +4,12 @@ on:
     branches: [codex/l2-ethernet-bridge]
     paths: ['crates/mesh-l2/**', 'crates/mesh-agent/**', 'crates/mesh-ipc/**', 'apps/meshlink-ui/**', 'scripts/**', 'Cargo.toml', 'Cargo.lock', '.github/workflows/meshlink-l2.yml']
   workflow_dispatch:
+  workflow_call:
+    inputs:
+      package_preview:
+        description: Build a separate development preview package
+        type: boolean
+        default: true
 permissions:
   contents: read
 jobs:
@@ -43,7 +49,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo +stable test --locked -p meshlink-ui --bin MeshLink ethernet_setup::tests
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - if: runner.os == 'Windows'
+      - if: runner.os == 'Windows' && (github.event_name != 'push' || github.ref == 'refs/heads/codex/l2-ethernet-bridge' || inputs.package_preview)
         name: Build Ethernet development preview (not a release)
         shell: pwsh
         run: |
@@ -52,7 +58,7 @@ jobs:
           Rename-Item dist-l2/MeshLink-room-windows-x64.zip MeshLink-v0.5.0-l2-dev-windows-x64.zip
           $file='dist-l2/MeshLink-v0.5.0-l2-dev-windows-x64.zip'
           "$((Get-FileHash $file -Algorithm SHA256).Hash.ToLowerInvariant())  MeshLink-v0.5.0-l2-dev-windows-x64.zip" | Set-Content -Encoding ascii dist-l2/SHA256SUMS.txt
-      - if: runner.os == 'Windows'
+      - if: runner.os == 'Windows' && (github.event_name != 'push' || github.ref == 'refs/heads/codex/l2-ethernet-bridge' || inputs.package_preview)
         uses: actions/upload-artifact@v4
         with:
           name: meshlink-l2-dev-windows-x64

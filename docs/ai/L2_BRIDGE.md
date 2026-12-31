@@ -1,4 +1,4 @@
-# 完整二层 Ethernet 网桥（独立开发，不属于 v0.4.0 正式版）
+# 完整二层 Ethernet 网桥（v0.5.0 可选实验功能）
 
 ## 目标与结构
 
@@ -26,12 +26,12 @@ flowchart LR
 
 - `room::ethernet`：接入现有 Noise IK 加密帧格式的实验适配层，新增独立数据类型 10；会话 ID 绑定交换端口，重连/离开清理。三端真实加密通道（内存传输）测试覆盖 ARP 广播、IPv6 最大帧反序、重放拒绝及会话替换。已挂载到房间实际 UDP/WSS 事件循环的实验入口，独立 v6 邀请与 READY 协商；常规客户端后端拒绝加入二层房间，不改变旧 IPv4 连接模式。新增实际本机 UDP 多人测试（Ethernet mock 替代物理网卡），覆盖八位码、广播、最大帧、移除成员及模式冲突。另添加本地 WebSocket 中继无 UDP 时的 Ethernet 广播和满 MTU 帧测试，恢复 UDP 后检查成员 IP 与交换状态不变；实际 Cloudflare WSS/TLS 跨网验证仍待进行。
 
-## 桌面开发预览：一次性专用网卡准备
+## 桌面客户端：一次性专用网卡准备
 
-本分支的创建页已增加「完整二层网桥（实验）」；八位连接码和备用链接会让 Windows 桌面客户端自动识别 Ethernet 房间并选择专用 TAP。不会尝试使用 Wintun 处理二层帧，也不会降级成不兼容的 L3 房间。
+v0.5.0 的创建页已增加「完整二层网桥（实验）」；八位连接码和备用链接会让 Windows 桌面客户端自动识别 Ethernet 房间并选择专用 TAP。不会尝试使用 Wintun 处理二层帧，也不会降级成不兼容的 L3 房间。
 
-- 驱动与工具：点击创建页或加入页的「准备专用 TAP」，确认管理员操作。已有官方签名 tapctl 时直接创建专用网卡；否则从 [OpenVPN 官方社区下载页](https://openvpn.net/community-downloads/) 对应的固定签名 MSI 管理提取 tapctl，并下载官方 TAP-Windows6 9.27.0 签名驱动包，使用目录签名校验及 Windows 驱动仓库暂存，不执行 OpenVPN 服务/GUI/Wintun/DCO 安装。仅新建名为 MeshLink Ethernet 的 TAP，已有同名网卡不会覆盖。独立 Windows CI 已验证该签名驱动准备流程、只新建一个 TAP、重复准备不创建额外网卡，以及真实 TAP 临时 IPv4 生命周期。网络受限时可以手动安装官方 TAP-Windows6（不是 Wintun/DCO），使用附带的 prepare-ethernet-tap.ps1。开发包亦包含 install-ethernet-driver.ps1，可管理员运行。
-- 房主：将独立 VM 专用宿主网卡命名为 MeshLink VM LAN，确认其不承担 Internet、默认路由、DNS、DHCP 或 IPv6 路由器发现。填写实际网段和房主 IP，点击「配置专用网桥」，明确确认后由管理员助手尝试创建 MeshLink Bridge。开发包亦提供实验性 prepare-ethernet-bridge.ps1，支持 -WhatIf，调用系统 netsh，并依据 GUID 验证恰好两块已选网卡属于唯一新桥；不依赖某个驱动绑定组件名称。**不要选择 Wi-Fi、当前默认出口、代理 TUN、正在承载其他业务的网卡。** 若无法识别当前 Windows 的桥查询格式，禁止自动创建或使用二层房间，不绕过预检。也可在 Windows 网络连接界面手动建立这两块专用网卡的网桥，命名 MeshLink Bridge。网桥上设置原始 LAN 房主 IP/前缀，不设置默认网关与 DNS，禁用 IPv4 DHCP 和 IPv6 RouterDiscovery；TAP 成员不设置额外 IPv4。Windows 创建网桥时可能重新绑定 NDIS 并暂时断开 TAP；新流程在确认唯一网桥及两端 GUID 后临时激活专用 TAP，配置静态地址并检查 DHCP 禁用和 IP 地址状态，退出管理操作后释放临时句柄。房主创建房间时再打开 TAP，重新验证真实网桥的地址、成员、默认路由和 DAD。网桥为一次性持久配置，正常退出房间只断开 TAP，不破坏 VM 网络，也不修改原上网接口。若不再使用，在无活动房间时点击「拆除专用网桥」；仅验证为两块专用成员的唯一 MeshLink Bridge 才允许拆除，并将原网桥 IPv4 迁回 MeshLink VM LAN，不操作上网网卡。开发包亦附带 remove-ethernet-bridge.ps1；该显式拆除和原 IPv4 恢复已通过 Windows 双 TAP 原生测试。
+- 驱动与工具：点击创建页或加入页的「准备专用 TAP」，确认管理员操作。已有官方签名 tapctl 时直接创建专用网卡；否则从 [OpenVPN 官方社区下载页](https://openvpn.net/community-downloads/) 对应的固定签名 MSI 管理提取 tapctl，并下载官方 TAP-Windows6 9.27.0 签名驱动包，使用目录签名校验及 Windows 驱动仓库暂存，不执行 OpenVPN 服务/GUI/Wintun/DCO 安装。仅新建名为 MeshLink Ethernet 的 TAP，已有同名网卡不会覆盖。独立 Windows CI 已验证该签名驱动准备流程、只新建一个 TAP、重复准备不创建额外网卡，以及真实 TAP 临时 IPv4 生命周期。网络受限时可以手动安装官方 TAP-Windows6（不是 Wintun/DCO），使用附带的 prepare-ethernet-tap.ps1。发行包亦包含 install-ethernet-driver.ps1，可管理员运行。
+- 房主：将独立 VM 专用宿主网卡命名为 MeshLink VM LAN，确认其不承担 Internet、默认路由、DNS、DHCP 或 IPv6 路由器发现。填写实际网段和房主 IP，点击「配置专用网桥」，明确确认后由管理员助手尝试创建 MeshLink Bridge。发行包亦提供实验性 prepare-ethernet-bridge.ps1，支持 -WhatIf，调用系统 netsh，并依据 GUID 验证恰好两块已选网卡属于唯一新桥；不依赖某个驱动绑定组件名称。**不要选择 Wi-Fi、当前默认出口、代理 TUN、正在承载其他业务的网卡。** 若无法识别当前 Windows 的桥查询格式，禁止自动创建或使用二层房间，不绕过预检。也可在 Windows 网络连接界面手动建立这两块专用网卡的网桥，命名 MeshLink Bridge。网桥上设置原始 LAN 房主 IP/前缀，不设置默认网关与 DNS，禁用 IPv4 DHCP 和 IPv6 RouterDiscovery；TAP 成员不设置额外 IPv4。Windows 创建网桥时可能重新绑定 NDIS 并暂时断开 TAP；新流程在确认唯一网桥及两端 GUID 后临时激活专用 TAP，配置静态地址并检查 DHCP 禁用和 IP 地址状态，退出管理操作后释放临时句柄。房主创建房间时再打开 TAP，重新验证真实网桥的地址、成员、默认路由和 DAD。网桥为一次性持久配置，正常退出房间只断开 TAP，不破坏 VM 网络，也不修改原上网接口。若不再使用，在无活动房间时点击「拆除专用网桥」；仅验证为两块专用成员的唯一 MeshLink Bridge 才允许拆除，并将原网桥 IPv4 迁回 MeshLink VM LAN，不操作上网网卡。发行包亦附带 remove-ethernet-bridge.ps1；该显式拆除和原 IPv4 恢复已通过 Windows 双 TAP 原生测试。
 - 地址池：创建房间必须给出实际网段、桥接接口现有房主 IPv4 及预留起止地址。提前排除路由器或虚拟交换机 DHCP 池、主机和 VM 的固定地址。房主只在该池分配，探测实际 LAN ARP，手动 IP 也必须属于池。
 - 客户端：只准备独立 TAP，不创建桥接。IPAM 在认证分配后于 Windows ActiveStore 添加 IPv4 和网段前缀，等待系统 DAD 通过，才向房主确认网卡就绪。退出时回收该 GUID、接口、地址、前缀对应的临时 IP 并断开 TAP；不会修改代理、网关、DNS 或其他地址。强制杀进程/PowerShell 超时时仍可能残留临时地址，重启可清理 ActiveStore，或检查专用 TAP 后手动清理。若本机其他网卡与房间网段重叠，拒绝连接并推荐单 IP 真实 LAN 路由。
 - GUI：内置驱动准备、网桥配置、检测按钮、模式说明、独立教程与 Ethernet 收发/失败计数、日志和错误反馈。准备操作只在手动点击后运行；不由八位码或邀请触发。创建/加入及更新期间互斥。辅助操作日志保存在 %LOCALAPPDATA%/MeshLink/logs/ethernet/。显示已连接仅指房间数据通道与 TAP IP 配置就绪，不表示物理 VM 已经收到数据。
@@ -94,7 +94,7 @@ powershell -File .\check-ethernet-field.ps1 -Role Guest -TargetIpv4 172.30.251.1
 
 目标与端口须换成自己的 VM 实际开放服务地址/端口。房主可指定成员 IP，设置 `-Role Host`。输出到独立目录，包括 `samples.csv`、`before.json`、`after.json`、`summary.json`，不会修改网络配置。ICMP 被防火墙禁止不等于业务 TCP 不通；真实游戏登录/UDP 仍须实际验证。分享诊断前可检查本地网络信息。
 
-完整二层保持实验标记。上述开发能力、自动化测试与真实 VMware、Hyper-V、跨运营商 v2rayN TUN、多用户长时间联机现场验收是不同阶段。现场通过前不合并正式版本、不默认启用此模式。
+完整二层保持实验标记。上述开发能力、自动化测试与真实 VMware、Hyper-V、跨运营商 v2rayN TUN、多用户长时间联机现场验收是不同阶段。v0.5.0 将其作为可选实验功能发布，不默认启用；现场验收通过前不将该模式标为稳定功能。
 
 ## 运行单元检查
 
