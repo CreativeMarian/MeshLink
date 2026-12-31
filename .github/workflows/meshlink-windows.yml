@@ -88,7 +88,7 @@ jobs:
           }
           if (!(Get-Command makensis.exe -ErrorAction SilentlyContinue) -and !(Test-Path $path)) { throw 'NSIS not found after install' }
       - name: Build Windows x64 packages
-        if: always()
+        if: success()
         shell: pwsh
         run: |
           $nsis = Get-Command makensis.exe -ErrorAction SilentlyContinue
@@ -124,7 +124,7 @@ jobs:
         shell: pwsh
         run: ./scripts/check-ui-render.ps1
       - name: Real Wintun driver smoke (ephemeral Windows runner)
-        if: always()
+        if: success()
         shell: pwsh
         run: |
           Expand-Archive third_party/wintun/wintun-0.14.1.zip -DestinationPath "$env:RUNNER_TEMP/meshlink-wintun" -Force
@@ -156,14 +156,14 @@ jobs:
             dist/ci-check/MeshLink-room-windows-x64.sha256
             dist/ci-check/PREVIEW.txt
       - name: Real Windows automatic return NAT (best effort)
-        if: always()
+        if: success()
         continue-on-error: true
         shell: pwsh
         run: |
           cargo test --locked -p mesh-agent --lib room::bridge::tests::windows_real_lan_auto_nat_smoke -- --ignored --test-threads=1 --nocapture
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Live public MQTT pool probe (best effort)
-        if: always()
+        if: success()
         continue-on-error: true
         shell: pwsh
         run: |

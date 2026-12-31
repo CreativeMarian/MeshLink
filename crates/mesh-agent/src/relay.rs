@@ -40,7 +40,10 @@ fn read_frame(s:&mut TcpStream)->io::Result<Option<Frame>>{
     if len==0{return Ok(None);}if !(9..=MAX_FRAME+8).contains(&len){return Err(invalid());}
     let mut id=[0;8];s.read_exact(&mut id)?;let mut data=vec![0;len-8];s.read_exact(&mut data)?;Ok(Some((id,data)))
 }
-fn configure(s:&TcpStream)->io::Result<()>{s.set_nodelay(true)?;s.set_read_timeout(Some(Duration::from_secs(40)))?;s.set_write_timeout(Some(Duration::from_secs(3)))}
+fn configure(s:&TcpStream)->io::Result<()>{
+    // Listener polling uses nonblocking mode; on Windows accepted sockets
+    // can inherit that flag. Frame readers use blocking, bounded I/O.
+    s.set_nonblocking(false)?;s.set_nodelay(true)?;s.set_read_timeout(Some(Duration::from_secs(40)))?;s.set_write_timeout(Some(Duration::from_secs(3)))}
 fn write_loop(mut s:TcpStream,rx:&Receiver<Frame>,stop:&AtomicBool)->io::Result<()>{
     let mut last=Instant::now();
     while !stop.load(Ordering::Acquire){

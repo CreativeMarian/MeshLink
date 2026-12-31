@@ -935,11 +935,15 @@ mod tests {
         let options=mesh_ipc::proto::RoomCreateOptions{short_code:String::new(),network:None,lan:None,same_lan:None,auto_port_mapping:false,relay:Some(relay_address)};
         host.create_advanced(options,identity("relay-host"),overlay(&mh),"Mock".into(),vec![],false,true).unwrap();
         until(||host.status().code.is_some()&&host.status().relay_online);
+        eprintln!("relay host registered");
         guest.join(&host.status().code.unwrap(),identity("relay-guest"),overlay(&mg),"Mock".into(),vec![],false,true).unwrap();
         until(||guest.status().state=="CONNECTED"&&guest.status().path=="TCP 中继"&&host.status().members.len()==2);
+        eprintln!("relay-only room connected");
         let ip=guest.status().local_ip.unwrap();let h=host.status().local_ip.unwrap();
         let packet=crate::icmp::echo_request(ip,h);mg.inject_outgoing(packet.clone());until(||mh.take_injected().contains(&packet));
+        eprintln!("guest to host relay traffic OK");
         let packet=crate::icmp::echo_request(h,ip);mh.inject_outgoing(packet.clone());until(||mg.take_injected().contains(&packet));
+        eprintln!("host to guest relay traffic OK");
         host.faults.store(0,Ordering::Release);guest.faults.store(0,Ordering::Release);
         until(||guest.status().state=="CONNECTED"&&matches!(guest.status().path.as_str(),"IPv4"|"IPv6"));
         assert_eq!(guest.status().local_ip,Some(ip));
