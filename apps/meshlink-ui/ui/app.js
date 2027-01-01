@@ -3,13 +3,13 @@ const {invoke}=window.__TAURI__.core;
 const listen=window.__TAURI__.event?.listen;
 const $=id=>document.getElementById(id);
 const DEFAULT_RELAY="wss://meshlink-relay.dx19920210.workers.dev";
-const S={view:"home",roomStatus:null,busy:false,polling:false,sequence:0,failures:0,lastRetry:0,pendingInvite:null,agentReady:false};
+const S={view:"home",roomStatus:null,busy:false,polling:false,sequence:0,failures:0,lastRetry:0,pendingInvite:null,agentReady:false,updateReady:false,updateDeadline:0,updateAutoAt:0,updateError:null};
 const STATES={IDLE:"未连接",STARTING:"正在准备",CHECKING_CODE:"生成连接码",RESOLVING:"正在查找房间",WAITING:"等待成员",JOINING:"正在建立连接",CONNECTED:"已连接",RECONNECTING:"自动重连",FAILED:"连接失败",CLOSING:"正在退出",CLOSED:"已退出"};
 const MODES={
   same:{title:"同网段 IPv4 桥接",fit:"适合游戏服务端在房主桥接虚拟机或真实局域网设备。玩家在相同网段内拥有独立 IP，直接使用游戏服务端真实地址。",nodes:["远程玩家","同网段 IP","房主","免配置转发","真实 LAN / 虚拟机","实际 IP"],limit:"物理网卡须实际连接该网段。客户端本地物理网段若重叠，请改用路由模式。免配置模式支持主动发起的 TCP/UDP 与 Ping；需要虚拟机主动访问成员时选保留原始 IP。"},
   room:{title:"独立虚拟局域网",fit:"适合所有游戏参与者均运行 MeshLink，例如房主直接启动游戏服务端，或成员之间互联。",nodes:["远程玩家","虚拟 IP","房主","房间转发","房间成员","虚拟 IP"],limit:"房间与物理 LAN 独立，不能访问房主物理 LAN 的其他设备。"},
   lan:{title:"真实 LAN 路由",fit:"适合游戏服务端位于房主的实际 LAN，而玩家无需使用同网段虚拟 IP；适用于仅路由一个服务器 IP 或指定真实 LAN 网段。",nodes:["远程玩家","独立虚拟 IP","房主","免配置转发","实际服务器","原始 IP"],limit:"默认免配置，保留原始成员 IP 时需配置回程路由。若整个 LAN 与客户端实际网段冲突，请仅路由服务器 IP。"},
-  ethernet:{title:"完整二层网桥（实验）",fit:"保留原始 Ethernet 帧，适合 ARP、局域网广播或虚拟机主动访问成员的开发验证。",nodes:["远程成员","专用 TAP","房主","MAC 学习交换机","独立 VM 网络","实际 Ethernet"],limit:"可在界面准备专用 TAP 和独立 Windows 网桥。禁止桥接 Wi-Fi、TUN 或上网网卡；客户端地址自动分配，退出后回收。真实物理网桥验收尚未完成。"}
+  ethernet:{title:"完整二层网桥",fit:"保留原始 Ethernet 帧，适合 ARP、局域网广播或虚拟机主动访问成员。",nodes:["远程成员","专用 TAP","房主","MAC 学习交换机","独立 VM 网络","实际 Ethernet"],limit:"可在界面准备专用 TAP 和独立 Windows 网桥。禁止桥接 Wi-Fi、TUN 或上网网卡；客户端地址自动分配，退出后回收。专用 VM 网络必须实际连通，具体服务仍需按教程核对。"}
 };
 function formatError(e){return typeof e==="string"&&e.trim()?e:typeof e?.message==="string"&&e.message.trim()?e.message:typeof e?.code==="string"?e.code:"未知错误";}
 function roomEl(id,text){const el=$(id);if(el)el.textContent=String(text??"");}
@@ -125,9 +125,64 @@ function discoveryPorts(raw){
 }
 function saveProfile(){try{const data={version:1,fields:{},checks:{}};for(const id of PROFILE_FIELDS)data.fields[id]=value(id);for(const id of PROFILE_CHECKS)data.checks[id]=!!$(id).checked;window.localStorage.setItem("meshlink.profile",JSON.stringify(data));roomEl("profile-result","已保存本机房间配置，不保存连接码。");}catch(e){roomEl("profile-result","保存失败："+formatError(e));}}
 function loadProfile(){try{const data=JSON.parse(window.localStorage.getItem("meshlink.profile")||"null");if(data?.version!==1)throw Error("尚未保存配置");for(const id of PROFILE_FIELDS){const val=data.fields?.[id];if(typeof val==="string"&&val.length<=512&&$(id))$(id).value=val;}for(const id of PROFILE_CHECKS)if(typeof data.checks?.[id]==="boolean")$(id).checked=data.checks[id];syncMode();syncRelayMode();roomEl("profile-result","已载入，请核对本机实际 IP 后创建房间。");}catch(e){roomEl("profile-result",formatError(e));}}
-async function checkUpdate(){if(S.updateBusy)return;S.updateBusy=true;roomVisible("update-install",false);roomEl("update-status","正在检查 GitHub 正式版本…");try{const r=await invoke("check_update");S.update=r;if(r?.available){roomEl("update-status","当前 "+r.current+" · 新版本 "+r.latest);roomVisible("update-install",true);}else if(r?.current){roomEl("update-status","当前 "+r.current+" · "+(r.latest?"已是最新或测试版本":"未发现正式版"));}else roomEl("update-status","暂未获取版本信息");}catch(e){roomEl("update-status","检查失败："+formatError(e));}finally{S.updateBusy=false;}}
+const UPDATE_CHECK_MS=5*60*1000,UPDATE_GRACE_MS=60*1000,UPDATE_RETRY_MS=60*1000;
+function blockedByUpdate(){return !S.updateReady||!!S.update?.available;}
+function updateControls(){
+  const blocked=blockedByUpdate(),required=!!S.update?.available;
+  for(const id of ["room-create","room-join","btn-new-room","btn-enter-room","idle-create","idle-join"])if($(id))$(id).disabled=blocked||S.busy;
+  roomVisible("update-required",required);
+  roomVisible("update-install",required);
+  for(const id of ["update-install","update-required-install"])if($(id))$(id).disabled=S.updateBusy;
+  roomEl("update-required-version",required?"必须升级至 "+S.update.latest:"");
+  if(required&&!S.updateBusy&&!S.updateError){
+    const sec=Math.max(0,Math.ceil((S.updateDeadline-Date.now())/1000));
+    roomEl("update-required-detail",S.roomStatus?.active&&sec>0?"当前房间将在 "+sec+" 秒后正常退出并自动升级；请保存工作。也可立即升级。":"暂停创建和加入房间，等待后台退出房间并自动升级。");
+  }
+}
+function updateBlocked(){if(!blockedByUpdate())return false;error(S.update?.available?"请先完成正式版升级，旧版无法创建或加入房间。":"正在检查正式版本，请稍候。");return true;}
+async function checkUpdate(){
+  if(S.updateBusy)return;
+  S.updateBusy=true;roomEl("update-status","正在检查 GitHub 正式版本…");updateControls();
+  try{
+    const r=await invoke("check_update");if(!r?.current)throw Error("版本信息无效");
+    const same=S.update?.available&&S.update.latest===r.latest;
+    S.update=r;S.updateReady=true;
+    if(r.available){
+      if(!same){S.updateDeadline=Date.now()+UPDATE_GRACE_MS;S.updateAutoAt=0;S.updateError=null;}
+      if(r.install_error){S.updateError="上次安装失败："+r.install_error;S.updateAutoAt=Infinity;}
+      roomEl("update-status","当前 "+r.current+" · 必须更新至 "+r.latest+(r.error?"（暂时无法访问 GitHub）":""));
+      if(S.updateError)roomEl("update-required-detail",S.updateError+"。点击立即升级重试，或在 GitHub 手动下载安装。");
+    }else{
+      S.updateError=null;
+      roomEl("update-status","当前 "+r.current+" · "+(r.error?"暂时无法检查，将自动重试":r.latest?"已是最新或测试版本":"未发现正式版"));
+    }
+  }catch(e){S.updateReady=true;roomEl("update-status","检查失败："+formatError(e));}
+  finally{S.updateBusy=false;updateControls();}
+}
+async function advanceUpdate(force=false){
+  if(!S.update?.available||S.updateBusy||S.busy||!S.roomStatus)return;
+  if(!force&&(Date.now()<S.updateAutoAt||S.roomStatus.active&&Date.now()<S.updateDeadline)){updateControls();return;}
+  if(force){S.updateError=null;S.updateAutoAt=0;S.updateDeadline=0;}
+  S.updateBusy=true;updateControls();
+  try{
+    if(S.roomStatus.active){
+      roomEl("update-required-detail","正在正常退出房间，释放网络资源…");
+      await leaveRoom();
+      if(S.roomStatus.active)throw Error("房间尚未退出，请重试");
+    }
+    roomEl("update-status","正在自动下载并校验正式安装包，请勿关闭软件…");
+    roomEl("update-required-detail","正在下载、校验和安装，完成后会自动重启。");
+    await invoke("install_update",{version:S.update.latest});
+    // Native handoff owns orderly shutdown and restart; don't send a second install.
+    S.updateAutoAt=Infinity;
+  }catch(e){
+    S.updateError="更新失败："+formatError(e);S.updateAutoAt=Date.now()+UPDATE_RETRY_MS;
+    roomEl("update-status",S.updateError);
+    roomEl("update-required-detail",S.updateError+"。60 秒后自动重试，也可立即重试或手动下载安装。");
+  }finally{S.updateBusy=false;updateControls();}
+}
+async function openGithub(page){try{await invoke("open_github",{page});if(page==="star")toast("已打开 GitHub，请登录后点击 Star。");}catch(e){toast("打开失败："+formatError(e));}}
 async function checkRelayHealth(){if(S.healthBusy)return;S.healthBusy=true;roomEl("relay-health-result","默认中继 HTTPS 健康：检测中…");try{const r=await invoke("probe_managed_relay");if(r?.protocol!=="MLR1-WSS")throw Error("健康响应无效");roomEl("relay-health-result","默认中继 HTTPS 健康："+r.elapsed_ms+" ms（仅服务探测）");}catch(e){roomEl("relay-health-result","默认中继健康检测失败："+formatError(e));}finally{S.healthBusy=false;}}
-async function installUpdate(){if(S.updateBusy||S.roomStatus?.active||S.busy){toast("请先退出活动房间，再安装更新");return;}if(!S.update?.available||!window.confirm("下载并校验正式安装包，成功后退出 MeshLink 并启动安装程序？"))return;S.updateBusy=true;try{roomEl("update-status","正在下载并校验，请勿关闭软件…");await invoke("install_update",{version:S.update.latest});}catch(e){roomEl("update-status","更新失败："+formatError(e));}finally{S.updateBusy=false;}}
 function serviceRow(v){const r=document.createElement("div");r.className="room-service-row";const a=document.createElement("span"),b=document.createElement("strong");a.textContent=v.address;a.title=v.address;b.textContent=Number.isFinite(v.rtt_ms)?Math.round(v.rtt_ms)+" ms":"已连接";r.append(a,b);return r;}
 function logLine(e){
   const dt=new Date(Number(e.time_ms));
@@ -170,7 +225,7 @@ function renderEthernetDiagnostics(v){
   }
 }
 function diagnosticSummary(v){
-  return {状态:STATES[v.state]||v.state||"未连接",角色:v.role,本机房间IP:v.local_ip,房主IP:v.host_ip,网段:v.network_cidr,连接路径:v.path,端口映射:v.port_mapping,备用中继:v.relay_enabled? (v.relay_online?"就绪":"不可达"):"关闭",IPv6候选:v.ipv6_available,IPv6出口STUN:v.ipv6_stun_verified,IPv4映射数量:v.nat_v4_mappings,中继错误:v.relay_error,模式:!v.active?"未加入房间":v.ethernet?"完整二层网桥（实验）":v.same_lan?"同网段 IPv4 桥接":v.lan_route?"真实 LAN 路由":"独立虚拟局域网",成员数:v.members?.length||0,成员IP:(v.members||[]).map(m=>({ip:m.ip,path:m.path})),桥接:v.bridge_status,二层观测:v.ethernet_diagnostics,网络出口:v.uplink_diagnostics,数据通道:v.data_flow,LAN业务转发:v.lan_gateway,公共信令:v.signals||[],错误:v.error};
+  return {状态:STATES[v.state]||v.state||"未连接",角色:v.role,本机房间IP:v.local_ip,房主IP:v.host_ip,网段:v.network_cidr,连接路径:v.path,端口映射:v.port_mapping,备用中继:v.relay_enabled? (v.relay_online?"就绪":"不可达"):"关闭",IPv6候选:v.ipv6_available,IPv6出口STUN:v.ipv6_stun_verified,IPv4映射数量:v.nat_v4_mappings,中继错误:v.relay_error,模式:!v.active?"未加入房间":v.ethernet?"完整二层网桥":v.same_lan?"同网段 IPv4 桥接":v.lan_route?"真实 LAN 路由":"独立虚拟局域网",成员数:v.members?.length||0,成员IP:(v.members||[]).map(m=>({ip:m.ip,path:m.path})),桥接:v.bridge_status,二层观测:v.ethernet_diagnostics,网络出口:v.uplink_diagnostics,数据通道:v.data_flow,LAN业务转发:v.lan_gateway,公共信令:v.signals||[],错误:v.error};
 }
 function renderConnectionLog(v){
   const log=v?.connection_log,events=Array.isArray(log?.events)?log.events:[];
@@ -209,7 +264,7 @@ function renderRoom(v){
   roomVisible("room-live",active);roomVisible("room-idle",!active);roomVisible("room-leave",active);
   roomVisible("room-code-panel",active&&host&&!!v.code);
   roomEl("room-title",active?(host?"我的房间 · 房主":"我的房间 · 成员"):"我的房间");
-  roomEl("room-subtitle",active?(v.ethernet?"完整二层网桥（实验）":v.same_lan?"同网段 IPv4 桥接":v.lan_route?"真实 LAN 路由":"独立虚拟局域网"):"房间状态、成员和连接详情。");
+  roomEl("room-subtitle",active?(v.ethernet?"完整二层网桥":v.same_lan?"同网段 IPv4 桥接":v.lan_route?"真实 LAN 路由":"独立虚拟局域网"):"房间状态、成员和连接详情。");
   roomEl("room-status-text",["STARTING","JOINING","RESOLVING"].includes(v.state)&&v.connection_log?.phase?v.connection_log.phase:(STATES[v.state]||v.state));
   const capacity=v.max_members||32;
   statusPill("room-status-pill",!active?"offline":v.state==="CONNECTED"?"ok":"warning");
@@ -275,6 +330,7 @@ async function checkEthernet(role){
 // Setup is separate from room creation and never triggered by an invite.
 async function prepareEthernet(role,bridge=false,remove=false){
   const result=role==="host"?"ethernet-setup-host":"ethernet-setup-guest";
+  if(updateBlocked())return;
   if(S.busy||S.roomStatus?.active){roomEl(result,"请先退出活动房间或等待当前任务完成。");return;}
   S.busy=true;S.sequence++;
   const buttons=["ethernet-prepare-host","ethernet-prepare-guest","ethernet-create-bridge","ethernet-remove-bridge","room-create","room-join"];
@@ -312,10 +368,10 @@ async function prepareEthernet(role,bridge=false,remove=false){
     else if(bridge||role==="guest"){try{await checkEthernet(role);}catch{}}
     else roomEl("ethernet-host-result","专用 TAP 已出现，请配置或检测专用网桥。");
   }catch(e){roomEl(result,"准备未完成："+formatError(e));}
-  finally{S.busy=false;for(const id of buttons)if($(id))$(id).disabled=false;void refreshRoom();}
+  finally{S.busy=false;for(const id of buttons)if($(id))$(id).disabled=false;updateControls();void refreshRoom();}
 }
 async function startRoom(mode){
-  if(S.busy)return;if(S.roomStatus?.active){show("room");error("已有活动房间，请先退出。");return;}
+  if(S.busy||updateBlocked())return;if(S.roomStatus?.active){show("room");error("已有活动房间，请先退出。");return;}
   S.busy=true;S.sequence++;$("room-create").disabled=true;$("room-join").disabled=true;roomEl(mode==="host"?"room-create":"room-join",mode==="host"?"正在创建…":"正在连接…");error("");
   try{
     let status;
@@ -349,7 +405,7 @@ async function startRoom(mode){
       status=await send("JoinRoomSmart",{code,local_ip,auto_port_mapping:$("guest-portmap").checked,allow_relay:$("guest-relay").checked});
     }
     renderRoom(status);show("room");
-  }catch(e){error(formatError(e));}finally{S.busy=false;$("room-create").disabled=false;$("room-join").disabled=false;roomEl("room-create","创建并生成连接码 ↗");roomEl("room-join","加入房间");void refreshRoom();}
+  }catch(e){error(formatError(e));}finally{S.busy=false;$("room-create").disabled=false;$("room-join").disabled=false;roomEl("room-create","创建并生成连接码 ↗");roomEl("room-join","加入房间");updateControls();void refreshRoom();}
 }
 async function leaveRoom(){if(S.busy)return;S.busy=true;S.sequence++;error("");try{renderRoom(await send("LeaveRoom"));}catch(e){error(formatError(e));}finally{S.busy=false;void refreshRoom();}}
 async function applyInvite(v){const code=roomLinkCode(v);if(!code)return;if(S.roomStatus?.active){S.pendingInvite=code;roomVisible("room-invite-notice",true);show("room");}else{$("room-join-code").value=code;show("join");}}
@@ -394,7 +450,7 @@ bind("guide-create-current",()=>showGuide(value("room-route-mode")));
 bind("guide-diag",()=>showGuide("troubleshoot"));
 bind("guide-create",()=>openRoom("host"));bind("guide-join-now",()=>openRoom("join"));
 bind("btn-open-room",()=>openRoom());for(const id of ["more-modes","home-modes"])bind(id,()=>show("modes"));
-bind("relay-health-check",checkRelayHealth);bind("profile-save",saveProfile);bind("profile-load",loadProfile);bind("update-check",checkUpdate);bind("update-install",installUpdate);
+bind("relay-health-check",checkRelayHealth);bind("profile-save",saveProfile);bind("profile-load",loadProfile);bind("update-check",checkUpdate);bind("update-install",()=>advanceUpdate(true));bind("update-required-install",()=>advanceUpdate(true));bind("github-project",()=>openGithub("project"));bind("github-star",()=>openGithub("star"));bind("update-release",()=>openGithub("releases"));bind("update-required-release",()=>openGithub("releases"));
 bind("room-create",()=>startRoom("host"));bind("room-join",()=>startRoom("join"));bind("room-leave",leaveRoom);
 for(const [id,fn] of [["same-copy-return-win",()=>sameReturnRoutes(S.roomStatus).win],["same-copy-return-linux",()=>sameReturnRoutes(S.roomStatus).linux],["same-copy-cleanup-win",()=>sameReturnRoutes(S.roomStatus).cleanWin],["same-copy-cleanup-linux",()=>sameReturnRoutes(S.roomStatus).cleanLinux],["room-copy",()=>S.roomStatus?.short_code],["room-copy-link",()=>S.roomStatus?.code?"meshlink://room/"+S.roomStatus.code:""],["room-copy-lan-ip",()=>S.roomStatus?.lan_route?.target],["room-copy-lan-win",()=>S.roomStatus?.lan_status?.windows_route],["room-copy-lan-linux",()=>S.roomStatus?.lan_status?.linux_route],["room-copy-vm-ip",()=>S.roomStatus?.vm_alias],["room-copy-win-route",()=>S.roomStatus?.vm_bridge?.windows_route],["room-copy-linux-route",()=>S.roomStatus?.vm_bridge?.linux_route],["diag-copy",()=>$("diag-status").textContent]])bind(id,async()=>{try{const content=fn();if(!content)return;await copyText(content);toast("已复制到剪贴板");}catch(e){error(formatError(e));}});
 for(const id of ["agent-retry","settings-retry"])bind(id,async()=>{await ensureAgent(true);await refreshRoom();});
@@ -407,10 +463,11 @@ bind("diag-copy-connection",async()=>{try{const report=connectionReport();if(rep
 bind("diag-copy-history",async()=>{try{await copyText($("diag-log-output")?.textContent||"");toast("已复制历史日志");}catch(e){error(formatError(e));}});
 async function boot(){
   let relayPrefs;try{relayPrefs=readRelayPrefs(window.localStorage);}catch{relayPrefs=readRelayPrefs(null);}$("room-relay-mode").value=relayPrefs.mode;$("room-relay-address").value=relayPrefs.address;syncRelayMode();
-  syncMode();setInterval(()=>{void refreshRoom();void pollInvite();},1200);
+  syncMode();updateControls();setInterval(()=>{void refreshRoom();void pollInvite();void advanceUpdate();},1200);
+  setInterval(()=>{void checkUpdate();},UPDATE_CHECK_MS);
   void ensureAgent(true);void refreshRoom();void pollInvite();
   void checkUpdate();
   if(listen){try{await listen("meshlink-invite",e=>void applyInvite(e.payload?.value));}catch{}}
 }
 boot();
-if(window.__MESHLINK_TEST__)Object.assign(window.__MESHLINK_TEST__,{S,MODES,DEFAULT_RELAY,prepareEthernet,readRelayPrefs,selectedRelay,sameReturnRoutes,show,showGuide,chooseMode,startRoom,refreshRoom,leaveRoom,runProbe,runRouteProbe,roomJoinCode,renderRoom,formatError,connectionReport,exportConnectionLog,loadLogs,saveProfile,loadProfile,renderQuality,kickMember,checkUpdate});
+if(window.__MESHLINK_TEST__)Object.assign(window.__MESHLINK_TEST__,{S,MODES,DEFAULT_RELAY,prepareEthernet,readRelayPrefs,selectedRelay,sameReturnRoutes,show,showGuide,chooseMode,startRoom,refreshRoom,leaveRoom,runProbe,runRouteProbe,roomJoinCode,renderRoom,formatError,connectionReport,exportConnectionLog,loadLogs,saveProfile,loadProfile,renderQuality,kickMember,checkUpdate,advanceUpdate,updateControls,openGithub});

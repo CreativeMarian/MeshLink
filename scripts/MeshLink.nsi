@@ -1,4 +1,5 @@
 Unicode true
+!include "FileFunc.nsh"
 !ifndef STAGE
   !error "Provide /DSTAGE=<staged files path>"
 !endif
@@ -18,7 +19,15 @@ UninstPage instfiles
 Section "MeshLink"
   SetShellVarContext current
   SetOutPath "$INSTDIR"
+  ClearErrors
   File "${STAGE}\*.*"
+  IfErrors 0 +3
+    SetErrorLevel 1
+    Abort "Cannot write MeshLink files; close running MeshLink processes and retry."
+  ${GetParameters} $R0
+  ClearErrors
+  ${GetOptions} $R0 "/MLPORTABLE" $R1
+  IfErrors 0 portable_done
   WriteUninstaller "$INSTDIR\Uninstall.exe"
   WriteRegStr HKCU "Software\Classes\meshlink" "" "URL:MeshLink invitation"
   WriteRegStr HKCU "Software\Classes\meshlink" "URL Protocol" ""
@@ -31,6 +40,7 @@ Section "MeshLink"
   WriteRegDWORD HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\MeshLink" "NoRepair" 1
   CreateDirectory "$SMPROGRAMS\MeshLink"
   CreateShortcut "$SMPROGRAMS\MeshLink\MeshLink.lnk" "$INSTDIR\MeshLink.exe"
+portable_done:
 SectionEnd
 
 Section "Uninstall"

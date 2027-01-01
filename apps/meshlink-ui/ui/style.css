@@ -412,3 +412,10 @@ progress::-moz-progress-bar {background:#8aa746;border-radius:8px;}
 
 /* Ethernet diagnostics reuse the existing glass cards, with bounded scroll for learned devices. */
 .l2-metrics{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px;margin:14px 0}.l2-metrics>div{border-radius:14px;background:rgba(127,153,86,.12);padding:12px;min-width:0}.l2-metrics span{display:block;font-size:.78rem;color:var(--muted,#687365)}.l2-metrics strong{display:block;font-size:1.05rem;margin-top:5px;overflow-wrap:anywhere}.l2-table-wrap{max-height:300px;overflow:auto;border-radius:12px}.l2-table{width:100%;border-collapse:collapse;font-size:.82rem;text-align:left}.l2-table th,.l2-table td{padding:9px 8px;border-bottom:1px solid rgba(115,130,100,.16);overflow-wrap:anywhere}.l2-table th{position:sticky;top:0;background:#f1f3ea;z-index:1}.l2-table td:first-child{font-family:monospace;white-space:nowrap}.l2-alert{padding:10px 12px;border-radius:12px;background:#fff0d9;color:#895a23}.l2-observation{padding:9px 0;border-bottom:1px solid rgba(115,130,100,.16);overflow-wrap:anywhere}.l2-observation strong,.l2-observation small{display:block}.l2-observation small{margin-top:4px;color:var(--muted,#687365)}@media(max-width:550px){.l2-metrics{grid-template-columns:1fr 1fr}.l2-metrics>div:last-child{grid-column:span 2}}
+
+/* Mandatory release notice stays visible across all application views. */
+.update-required:not(.hidden){position:sticky;top:8px;z-index:25;display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:12px;padding:18px 22px;margin:12px 0 18px;border:1px solid #d5bd79;border-radius:20px;background:#fff3d4;color:#302b20;box-shadow:0 6px 24px #6b5b2422}
+.update-required h2{margin:0 0 6px;font-size:19px}
+.update-required p{margin:0;max-width:680px;overflow-wrap:anywhere;line-height:1.55}
+.update-required .action-row{margin:0}
+.btn:disabled,.launch-button:disabled{opacity:.55;cursor:not-allowed}

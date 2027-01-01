@@ -37,6 +37,7 @@ fn main() {
             ipc::ensure_agent_running,
             ipc::ipc_request,
             update::check_update,
+            update::open_github,
             update::probe_managed_relay,
             update::install_update,
             ethernet_setup::prepare_ethernet_driver,

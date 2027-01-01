@@ -1,8 +1,10 @@
-//! Official GitHub release updater. Checks automatically, installs only after
-//! explicit consent and after verifying release version, artifact and digest.
+//! Official stable-release updater. The native GUI gate blocks room creation
+//! and joining until the first bounded check completes, or while an update is required.
 use serde_json::{json,Value};
 use std::process::{Command,Stdio};
 use std::sync::atomic::{AtomicBool,Ordering};
+use std::sync::{Mutex,OnceLock};
+use std::path::PathBuf;
 use std::time::{Duration,Instant};
 use std::io::Read;
 use tauri::Manager;
@@ -10,6 +12,41 @@ use tauri::Manager;
 const CURRENT:&str=env!("CARGO_PKG_VERSION");
 const API:&str="https://api.github.com/repos/CreativeMarian/MeshLink/releases/latest";
 static INSTALLING:AtomicBool=AtomicBool::new(false);
+static CHECKED:AtomicBool=AtomicBool::new(false);
+static REQUIRED:OnceLock<Mutex<Option<String>>>=OnceLock::new();
+fn update_dir()->Option<PathBuf>{std::env::var_os("LOCALAPPDATA").map(|p|PathBuf::from(p).join("MeshLink").join("updates"))}
+fn read_required(dir:&std::path::Path)->Option<String>{
+    let s=std::fs::read_to_string(dir.join("required-version.txt")).ok()?;
+    let tag=s.trim();newer(tag).then(||tag.to_string())
+}
+fn required()->&'static Mutex<Option<String>>{
+    REQUIRED.get_or_init(||Mutex::new(update_dir().as_deref().and_then(read_required)))
+}
+fn pending()->Option<String>{required().lock().unwrap_or_else(|e|e.into_inner()).clone()}
+pub fn room_gate()->Option<&'static str>{
+    if installing(){Some("正在安装正式版本，请等待升级完成")}
+    else if pending().is_some(){Some("发现新的正式版本，升级后才能创建或加入房间")}
+    else if !CHECKED.load(Ordering::Acquire){Some("正在检查正式版本，请稍候")}
+    else{None}
+}
+fn record_latest(latest:&str){
+    let mut state=required().lock().unwrap_or_else(|e|e.into_inner());
+    *state=newer(latest).then(||latest.to_string());
+    // Store only a successfully verified GitHub response. A failed later
+    // request cannot clear a known minimum version, even after restarting.
+    if let Some(dir)=update_dir(){
+        if std::fs::create_dir_all(&dir).is_ok(){
+            let tmp=dir.join("required-version.tmp");
+            if std::fs::write(&tmp,latest).is_ok(){let _=std::fs::rename(tmp,dir.join("required-version.txt"));}
+        }
+    }
+}
+fn install_failure(tag:&str)->Option<String>{
+    let dir=update_dir()?;
+    let content=std::fs::read_to_string(dir.join("install-failed.txt")).ok()?;
+    let (version,msg)=content.split_once('\n')?;
+    (version.trim()==tag).then(||msg.trim().chars().take(500).collect())
+}
 pub fn installing()->bool{INSTALLING.load(Ordering::Acquire)}
 struct InstallGuard;
 impl Drop for InstallGuard{fn drop(&mut self){INSTALLING.store(false,Ordering::Release);}}
@@ -51,12 +88,36 @@ if($asset[0].browser_download_url -cne ($base+$name) -or $manifest[0].browser_do
 "#;
 #[tauri::command]
 pub async fn check_update()->Result<Value,String>{
-    tauri::async_runtime::spawn_blocking(||{
+    let result=tauri::async_runtime::spawn_blocking(||{
         let r=shell(&format!("{FETCH} [PSCustomObject]@{{latest=[string]$r.tag_name}}|ConvertTo-Json -Compress"),Duration::from_secs(22),None)?;
         let latest=r["latest"].as_str().ok_or("缺少版本号")?;
         if version(latest).is_none(){return Err("正式版本号非法".into());}
-        Ok(json!({"current":CURRENT,"latest":latest,"available":newer(latest)}))
-    }).await.map_err(|e|e.to_string())?
+        record_latest(latest);
+        Ok::<String,String>(latest.to_string())
+    }).await;
+    // Do not permanently prevent offline use when no newer official release
+    // has ever been verified. A cached requirement, however, remains enforced.
+    let (latest,error)=match result{
+        Ok(Ok(tag))=>(Some(tag),None),
+        Ok(Err(e))=>(pending(),Some(e)),
+        Err(e)=>(pending(),Some(e.to_string())),
+    };
+    CHECKED.store(true,Ordering::Release);
+    let required=pending();
+    let failure=required.as_deref().and_then(install_failure);
+    Ok(json!({"current":CURRENT,"latest":required.clone().or(latest),"available":required.is_some(),"error":error,"install_error":failure}))
+}
+/// Fixed destinations only; GitHub authentication and the final Star click
+/// belong to the user's normal browser, never to the desktop app.
+#[tauri::command]
+pub fn open_github(page:String)->Result<(),String>{
+    let url=match page.as_str(){
+        "project"|"star"=>"https://github.com/CreativeMarian/MeshLink",
+        "releases"=>"https://github.com/CreativeMarian/MeshLink/releases/latest",
+        _=>return Err("未知 GitHub 页面".into()),
+    };
+    #[cfg(windows)]{Command::new("explorer.exe").arg(url).spawn().map_err(|e|e.to_string())?;Ok(())}
+    #[cfg(not(windows))]{let _=url;Err("仅支持 Windows".into())}
 }
 /// Independent HTTPS service check; a successful health response is not a
 /// room data path. WSS readiness and traffic are reported by the room Agent.
@@ -75,12 +136,13 @@ async fn ensure_idle(app:&tauri::AppHandle)->Result<(),String>{
 }
 #[tauri::command]
 pub async fn install_update(app:tauri::AppHandle,version:String)->Result<(),String>{
-    if !newer(&version){return Err("只允许安装较新的正式版本".into());}
+    if !newer(&version)||pending().as_deref()!=Some(version.as_str()){return Err("请先检查并确认较新的正式版本".into());}
     if INSTALLING.swap(true,Ordering::AcqRel){return Err("已有更新任务".into());}
     let _guard=InstallGuard;
     if crate::ethernet_setup::busy(){return Err("网卡准备期间不能安装更新".into());}
     ensure_idle(&app).await?;
     let tag=format!("v{}",version.trim_start_matches('v'));
+    let release_tag=tag.clone();
     let result=tauri::async_runtime::spawn_blocking(move||shell(&format!(r#"{FETCH}
 if($r.tag_name -cne $env:ML_RELEASE_TAG){{throw 'Release changed; check again'}}
 $dir=Join-Path $env:LOCALAPPDATA ("MeshLink\updates\"+[Guid]::NewGuid().ToString('N'))
@@ -101,10 +163,17 @@ try {{
     ensure_idle(&app).await?;
     let path=result["path"].as_str().ok_or("缺少已验证安装包")?;
     let hash=result["hash"].as_str().filter(|h|h.len()==64&&h.bytes().all(|b|b.is_ascii_hexdigit())).ok_or("缺少校验值")?;
-    // The helper waits for the UI's orderly shutdown and checks the file again
-    // immediately before running it. No arbitrary URL or command is accepted.
-    ps().arg(r#"$ErrorActionPreference='Stop'; $p=Get-Process -Id ([int]$env:ML_UI_PID) -ErrorAction SilentlyContinue; if($p){$p|Wait-Process -Timeout 45 -ErrorAction Stop}; if((Get-FileHash -LiteralPath $env:ML_SETUP -Algorithm SHA256).Hash.ToLowerInvariant() -cne $env:ML_SHA){throw 'Installer changed'}; Start-Process -FilePath $env:ML_SETUP"#)
-        .env("ML_SETUP",path).env("ML_SHA",hash).env("ML_UI_PID",std::process::id().to_string()).spawn().map_err(|e|e.to_string())?;
+    // The helper waits for orderly UI/Agent shutdown, rechecks the digest,
+    // upgrades the running installation directory and restarts the new UI.
+    let exe=std::env::current_exe().map_err(|e|e.to_string())?;
+    let dir=exe.parent().ok_or("找不到软件目录")?;
+    let update_dir=update_dir().ok_or("找不到本机更新目录")?;
+    let _=std::fs::remove_file(update_dir.join("install-failed.txt"));
+    ps().arg(include_str!("update_handoff.ps1"))
+        .env("ML_SETUP",path).env("ML_SHA",hash).env("ML_UI_PID",std::process::id().to_string())
+        .env("ML_INSTALL_DIR",dir).env("ML_UI_EXE",&exe).env("ML_UPDATE_DIR",&update_dir)
+        .env("ML_RELEASE_TAG",&release_tag).env_remove("ML_UPDATE_TEST_NO_LAUNCH")
+        .spawn().map_err(|e|e.to_string())?;
     app.exit(0);
     // Keep creation commands disabled while the UI exits.
     std::mem::forget(_guard);Ok(())
@@ -112,5 +181,17 @@ try {{
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]fn required_version_survives_restart_and_offline(){
+        let dir=std::env::temp_dir().join(format!("meshlink-updater-cache-{}",std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(read_required(&dir),None);
+        std::fs::write(dir.join("required-version.txt"),"v99.1.0").unwrap();
+        assert_eq!(read_required(&dir).as_deref(),Some("v99.1.0"));
+        std::fs::write(dir.join("required-version.txt"),CURRENT).unwrap();
+        assert_eq!(read_required(&dir),None);
+        std::fs::write(dir.join("required-version.txt"),"v99.1.0-beta").unwrap();
+        assert_eq!(read_required(&dir),None);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
     #[test]fn stable_version_comparison(){assert!(newer("v99.1.0"));assert!(!newer("v0.0.1"));assert!(!newer("v999.0.0-beta"));assert!(version("v1.2.3;echo").is_none());assert!(version("v1.02.3").is_none());}
 }

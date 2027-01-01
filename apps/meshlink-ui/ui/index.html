@@ -15,6 +15,10 @@
   <button id="btn-diag" class="btn-ghost" type="button"><span class="pulse-icon" aria-hidden="true"></span>诊断</button>
 </header>
 <div id="ui-toast" class="ui-toast hidden" role="status" aria-live="polite"></div>
+<section id="update-required" class="update-required hidden" role="alert" aria-live="polite">
+  <div><h2 id="update-required-version">必须升级</h2><p id="update-required-detail">发现新的正式版本。</p></div>
+  <div class="action-row"><button id="update-required-install" class="btn btn-primary" type="button">立即升级</button><button id="update-required-release" class="btn btn-secondary" type="button">发布页面</button></div>
+</section>
 <div id="room-error" class="error-banner hidden" role="alert"></div>
 <div id="agent-warning" class="ctl-err hidden"><div><strong>后台服务尚未就绪</strong><p id="agent-warning-text"></p></div><button id="agent-retry" class="btn btn-secondary btn-sm">重试</button></div>
 <section id="view-home" class="view active">
@@ -48,7 +52,7 @@
       <button class="home-mode select-mode" data-mode="same"><span class="mode-symbol symbol-same" aria-hidden="true"></span><span><strong>同网段 IPv4 桥接</strong><small>桥接虚拟机 / 原始服务器 IP</small></span><span aria-hidden="true">↗</span></button>
       <button class="home-mode select-mode" data-mode="room"><span class="mode-symbol symbol-room" aria-hidden="true"></span><span><strong>独立虚拟局域网</strong><small>房间成员间互通</small></span><span aria-hidden="true">↗</span></button>
       <button class="home-mode select-mode" data-mode="lan"><span class="mode-symbol symbol-lan" aria-hidden="true"></span><span><strong>真实 LAN 路由</strong><small>访问实际局域网服务器</small></span><span aria-hidden="true">↗</span></button>
-      <button class="home-mode select-mode" data-mode="ethernet"><span class="mode-symbol symbol-same" aria-hidden="true"></span><span><strong>完整二层网桥（实验）</strong><small>Ethernet / ARP / 广播 · 专用网卡</small></span><span aria-hidden="true">↗</span></button>
+      <button class="home-mode select-mode" data-mode="ethernet"><span class="mode-symbol symbol-same" aria-hidden="true"></span><span><strong>完整二层网桥</strong><small>Ethernet / ARP / 广播 · 专用网卡</small></span><span aria-hidden="true">↗</span></button>
     </article>
   </div>
 </section>
@@ -60,7 +64,7 @@
         <option value="same" selected>同网段 IPv4 桥接</option>
         <option value="room">独立虚拟局域网</option>
         <option value="lan">真实 LAN 路由</option>
-        <option value="ethernet">完整二层网桥（实验）</option>
+        <option value="ethernet">完整二层网桥</option>
       </select></label>
       <div class="room-settings" id="room-same-fields">
         <label>真实局域网网段<input id="same-cidr" class="room-input" placeholder="例如 192.168.10.0/24" spellcheck="false"></label>
@@ -79,7 +83,7 @@
         <label>房主虚拟 IP<input id="room-host-ip" class="room-input" value="10.77.0.1" spellcheck="false"></label>
       </div>
       <div id="room-ethernet-fields" class="room-settings hidden">
-        <p class="field-help">实验模式：先准备专用 TAP，再将独立 VM 网卡（命名为 MeshLink VM LAN）组成 Windows 网桥。不会自动把 Wi-Fi、代理或上网网卡加入网桥。</p>
+        <p class="field-help">先准备专用 TAP，再将独立 VM 网卡（命名为 MeshLink VM LAN）组成 Windows 网桥。不会自动把 Wi-Fi、代理或上网网卡加入网桥。</p>
         <label>专用网桥实际网段<input id="ethernet-cidr" class="room-input" placeholder="192.168.10.0/24" spellcheck="false"></label>
         <label>房主网桥现有 IPv4<input id="ethernet-host" class="room-input" placeholder="192.168.10.147" spellcheck="false"></label>
         <label>成员预留地址池起始<input id="ethernet-pool-start" class="room-input" placeholder="192.168.10.200"></label>
@@ -206,7 +210,7 @@
             </div>
           </article>
           <article id="room-ethernet-panel" class="glass-panel hidden">
-            <div class="panel-title-row"><h2>Ethernet 二层网桥</h2><span class="mode-pill">实验</span></div>
+            <div class="panel-title-row"><h2>Ethernet 二层网桥</h2><span class="mode-pill">专用网桥</span></div>
             <p id="room-ethernet-traffic" class="muted">等待帧统计</p>
             <div id="room-l2-details" class="hidden">
               <div class="l2-metrics"><div><span>学习 MAC</span><strong id="room-l2-mac-count">0</strong></div><div><span>泛洪速率</span><strong id="room-l2-rate">0 帧/s</strong></div><div><span>限速丢弃</span><strong id="room-l2-dropped">0</strong></div></div>
@@ -251,7 +255,7 @@
     <article class="glass-panel mode-card mode-recommended"><div class="mode-card-head"><span class="mode-symbol symbol-same" aria-hidden="true"></span><span class="mode-pill">桥接虚拟机推荐</span></div><h2>同网段 IPv4 桥接</h2><p>宿主与桥接虚拟机在同一真实 LAN 中，玩家使用相同网段的独立 IP，默认由宿主机免配置转发，直接访问真实设备。</p><p class="muted">适合手动填写服务端 IP 的游戏。需实际 LAN 与玩家物理网段无冲突，物理 LAN 的以太网广播搜房暂不支持。</p><button class="btn btn-primary select-mode" data-mode="same">使用此方式</button><button id="guide-mode-same" class="btn btn-secondary">查看使用教程</button></article>
     <article class="glass-panel mode-card mode-private"><div class="mode-card-head"><span class="mode-symbol symbol-room" aria-hidden="true"></span></div><h2>独立虚拟局域网</h2><p>所有安装 MeshLink 的玩家加入独立虚拟网段，房主负责成员和 IP 分配。</p><p class="muted">适合游戏运行在装有 MeshLink 的电脑、成员互联或房间内广播；不能直接访问房主物理 LAN。</p><button class="btn btn-secondary select-mode" data-mode="room">使用此方式</button><button id="guide-mode-room" class="btn btn-secondary">查看使用教程</button></article>
     <article class="glass-panel mode-card mode-routing"><div class="mode-card-head"><span class="mode-symbol symbol-lan" aria-hidden="true"></span></div><h2>真实 LAN 路由</h2><p>使用独立虚拟网段，通过房主路由访问实际服务器 IP 或整个 LAN。</p><p class="muted">适合客户端与房主物理网段重叠或不需要同网段 IP；默认免配置转发；保留原始成员 IP 时才需要回程路由。</p><button class="btn btn-secondary select-mode" data-mode="lan">使用此方式</button><button id="guide-mode-lan" class="btn btn-secondary">查看使用教程</button></article>
-    <article class="glass-panel mode-card mode-routing"><div class="mode-card-head"><span class="mode-symbol symbol-same" aria-hidden="true"></span><span class="mode-pill">实验模式</span></div><h2>完整二层网桥</h2><p>通过专用 Ethernet TAP 和房主交换机传输真实二层帧，适合需要 ARP、广播发现或虚拟机主动连接成员的环境。</p><p class="muted">必须预先配置独立 Windows 网桥和专用 TAP，Windows 双 TAP 原生测试已通过；实际 VMware、Hyper-V 和跨网环境仍须现场验证。普通游戏联机继续使用免配置 IPv4 模式。</p><button class="btn btn-secondary select-mode" data-mode="ethernet">使用此方式</button><button id="guide-mode-ethernet" class="btn btn-secondary">查看使用教程</button></article>
+    <article class="glass-panel mode-card mode-routing"><div class="mode-card-head"><span class="mode-symbol symbol-same" aria-hidden="true"></span><span class="mode-pill">真实 Ethernet</span></div><h2>完整二层网桥</h2><p>通过专用 Ethernet TAP 和房主交换机传输真实二层帧，适合需要 ARP、广播发现或虚拟机主动连接成员的环境。</p><p class="muted">必须预先配置独立 Windows 网桥和专用 TAP，Windows 双 TAP 原生测试与用户现场验收已通过；其他网络环境请按教程检查。普通游戏联机继续使用免配置 IPv4 模式。</p><button class="btn btn-secondary select-mode" data-mode="ethernet">使用此方式</button><button id="guide-mode-ethernet" class="btn btn-secondary">查看使用教程</button></article>
   </div>
 </section>
 <section id="view-guide" class="view">
@@ -261,7 +265,7 @@
     <button id="guide-tab-same" class="guide-tab" aria-pressed="false" aria-controls="guide-page-same">同网段 IPv4 桥接</button>
     <button id="guide-tab-room" class="guide-tab" aria-pressed="false" aria-controls="guide-page-room">独立虚拟局域网</button>
     <button id="guide-tab-lan" class="guide-tab" aria-pressed="false" aria-controls="guide-page-lan">真实 LAN 路由</button>
-    <button id="guide-tab-ethernet" class="guide-tab" aria-pressed="false" aria-controls="guide-page-ethernet">二层网桥（实验）</button>
+    <button id="guide-tab-ethernet" class="guide-tab" aria-pressed="false" aria-controls="guide-page-ethernet">二层网桥</button>
     <button id="guide-tab-troubleshoot" class="guide-tab" aria-pressed="false" aria-controls="guide-page-troubleshoot">连接与故障排查</button>
   </div>
   <article id="guide-page-overview" class="guide-page glass-panel">
@@ -269,6 +273,7 @@
     <div class="guide-options">
       <button id="guide-overview-same" class="guide-option"><strong>同网段 IPv4 桥接</strong><span>游戏服在桥接虚拟机，玩家需要和真实服务器同一网段；双方物理网段不能重叠。推荐你的虚拟机联机场景。</span><span class="guide-link">查看配置 →</span></button>
       <button id="guide-overview-room" class="guide-option"><strong>独立虚拟局域网</strong><span>游戏服运行在装有 MeshLink 的电脑上，只访问房间内设备。</span><span class="guide-link">查看配置 →</span></button>
+      <button id="guide-overview-ethernet" class="guide-option"><strong>完整二层网桥</strong><span>需要原始 Ethernet、ARP 与广播发现；房主使用独立 VM 网络及专用 TAP。</span><span class="guide-link">查看配置 →</span></button>
       <button id="guide-overview-lan" class="guide-option"><strong>真实 LAN 路由</strong><span>访问房主真实局域网服务器，无需同网段虚拟 IP；物理网段冲突时可尝试单 IP 路由。</span><span class="guide-link">查看配置 →</span></button>
     </div>
     <div class="guide-columns">
@@ -284,7 +289,7 @@
         <li>数字码查找失败时，可让房主复制「备用邀请链接」再粘贴加入。</li>
       </ol></section>
     </div>
-    <div class="guide-note"><strong>v0.4.0 房间管理与更新</strong><p>创建页可保存和载入最近一份网络配置，不保存连接码；房主可移除成员。我的房间展示连接 RTT、探测未应答比例及数据收发统计（不是游戏实际丢包率），可检查默认中继 HTTPS 健康。设置中自动检查 GitHub 正式版；退出房间后确认下载、校验和安装。</p></div>
+    <div class="guide-note"><strong>房间管理与强制更新</strong><p>创建页可保存和载入最近一份网络配置，不保存连接码；房主可移除成员。我的房间展示连接 RTT、探测未应答比例及数据收发统计（不是游戏实际丢包率），可检查默认中继 HTTPS 健康。启动时及每 5 分钟自动检查 GitHub 正式版。发现新版后暂停创建与加入房间；空闲时自动升级，活动房间在 60 秒提示后正常退出并升级。升级校验 SHA-256、保留本机配置并自动重启；已确认有新版时即使离线也不能跳过。首次无法确认新版时允许使用并继续重试。</p></div>
     <div class="guide-note"><strong>小型团队和客户演示</strong><p>多台虚拟机联调选同网段免配置转发。只展示一个项目时选真实 LAN 路由，关闭整网路由、指定项目 VM 实际 IP；客户加入后访问原始 URL，例如 http://192.168.10.50:8080。目标服务继续使用原有账号和监听端口。</p></div>
     <div class="guide-note"><strong>IP 与房间</strong><p>房间最多 32 人（含房主）。支持私有 IPv4 /16–/30 网段，不能使用网络地址、广播地址、重复地址或与本机冲突的地址。成员退房只断开自己；房主退房会关闭房间。房间模式由房主统一决定，成员不用重复选择。房主可保存配置并在下次建房时载入，连接码每次随机生成。房主也可在成员列表移除成员；该设备在当前房间不能再次加入。</p></div>
     <div class="action-row"><button id="guide-create" class="btn btn-secondary">前往创建房间</button><button id="guide-join-now" class="btn btn-primary">前往加入房间</button></div>
@@ -358,15 +363,15 @@
     <button id="guide-use-lan" class="btn btn-primary select-mode" data-mode="lan">使用此方式创建房间</button>
   </article>
   <article id="guide-page-ethernet" class="guide-page glass-panel hidden">
-    <h2>完整二层 Ethernet 网桥（开发测试）</h2>
-    <p>仅用于拥有专用虚拟交换机或独立有线网段的测试环境。原有 Wi-Fi、上网网卡、代理 TUN 绝不参与桥接。</p>
+    <h2>完整二层 Ethernet 网桥</h2>
+    <p>适用于拥有专用虚拟交换机或独立有线网段的环境。原有 Wi-Fi、上网网卡、代理 TUN 绝不参与桥接。</p>
     <div class="guide-columns">
       <section><h3>房主一次性准备</h3><ol><li>在创建页点击「准备专用 TAP」，确认管理员弹窗。软件使用官方签名 TAP-Windows6 驱动及 tapctl 创建独立 MeshLink Ethernet；不重用其他 VPN 网卡。</li><li>将独立且无网关/DNS/DHCP 的 VM 专用宿主网卡命名为 MeshLink VM LAN，填写实际网段和房主 IP，点击「配置专用网桥」。退出房间后网桥保留；若不再使用，可点击「拆除专用网桥」，将桥接 IPv4 迁回独立 VM 网卡。仅支持指定专用网卡，不能选择实际默认上网网卡。也可使用 Windows 网络连接面板或附带脚本配置。</li><li>专用桥接接口设置现有房主 IPv4 / 前缀，不填默认网关与 DNS，禁用 DHCP 和 IPv6 RouterDiscovery；TAP 成员不设置额外 IPv4。</li><li>为成员预留空闲地址池，排除 DHCP。检测专用网卡，创建房间。</li></ol></section>
       <section><h3>成员一次性准备</h3><ol><li>在加入页智能连接选项点击「准备二层专用网卡」，按提示确认管理员请求。客户端独立 TAP 不加入 Windows 网桥，无默认网关、DNS 或固定 IPv4。</li><li>确保房主网段不与本地网卡重叠。输入八位码，自动识别房间类型并获取同网段地址；也可指定房主预留池内地址。</li><li>退出正常回收本次配置的 IPv4 地址和 TAP 会话，保留专用网卡。</li></ol></section>
     </div>
     <div class="guide-note"><strong>二层观测与流量控制</strong><p>房主页显示最近学习的 MAC/VLAN、广播/组播/未知单播速率与限速丢弃。泛洪自动限速；ARP、DHCP、IPv6 邻居发现有独立限额，已知单播不受该限速影响。每 60 秒发送一次 DHCPDISCOVER（不接受租约），并观察 DHCP 回复；同一 VLAN 检出多个服务时提示检查地址池。成员仍由 MeshLink IPAM 分配 IPv4。成员就绪后重新探测专用 TAP 上的 IPv6 地址并观察 DAD 竞争；只提示，不擅自删除地址。静默设备不代表地址空闲。</p></div>
-    <div class="guide-note"><strong>VMware / Hyper-V / VirtualBox</strong><p>使用独立 Host-only / Internal 虚拟交换网络，不能将共享上网物理网卡作为桥接端口。检查页识别专用网卡驱动类型；网桥连接正常不保证虚拟机交换机允许不同来源 MAC。将游戏 VM 接入该网络，先从宿主机和成员测试其原 IP，再测试 TCP、UDP、广播搜房及 VM 主动回连。启用/关闭 TUN 分别重新建房检查。签名 TAP 和真实 Windows 双 TAP 已通过自动化验收；实际虚拟机平台和跨运营商现场测试仍须用户验证。</p></div>
-    <button class="btn btn-primary select-mode" data-mode="ethernet">前往创建二层实验房间</button>
+    <div class="guide-note"><strong>VMware / Hyper-V / VirtualBox</strong><p>使用独立 Host-only / Internal 虚拟交换网络，不能将共享上网物理网卡作为桥接端口。检查页识别专用网卡驱动类型；网桥连接正常不保证虚拟机交换机允许不同来源 MAC。将游戏 VM 接入该网络，先从宿主机和成员测试其原 IP，再测试 TCP、UDP、广播搜房及 VM 主动回连。启用/关闭 TUN 分别重新建房检查。签名 TAP 和真实 Windows 双 TAP 已通过自动化验收；用户反馈 VMware、Hyper-V、v2rayN TUN 共存及跨运营商联机、多人长时间联机验收已通过。</p></div>
+    <button class="btn btn-primary select-mode" data-mode="ethernet">前往创建二层房间</button>
   </article>
   <article id="guide-page-troubleshoot" class="guide-page glass-panel hidden">
     <h2>连接与故障排查</h2>
@@ -397,8 +402,8 @@
 </section>
 <section id="view-settings" class="view">
   <div class="room-header"><div><h1>设置</h1><p>后台服务与运行诊断。</p></div></div>
-  <div class="settings-grid"><article class="glass-panel settings-card"><div class="form-heading"><span class="mode-symbol symbol-room" aria-hidden="true"></span><h2>软件更新</h2></div><p>启动后自动检查 GitHub 正式版本；下载后校验 SHA-256，确认退出房间再安装。</p><p id="update-status" class="muted" role="status">正在检查版本…</p><div class="action-row"><button id="update-check" class="btn btn-secondary" type="button">检查更新</button><button id="update-install" class="btn btn-primary hidden" type="button">下载并安装</button></div></article><article class="glass-panel settings-card"><div class="form-heading"><span class="mode-symbol symbol-room" aria-hidden="true"></span><h2>后台网络服务</h2></div><p>这是 MeshLink 的本机后台程序，不是连接模式。正常时无需手动操作。</p><div class="settings-state"><span class="mode-pill mode-warning" id="settings-agent-pill"><span class="mode-dot"></span><span id="settings-agent">正在启动...</span></span></div><div class="action-row"><button id="settings-retry" class="btn btn-secondary">刷新/恢复服务</button><button id="settings-diag" class="btn btn-primary">打开诊断</button></div></article>
-  <article class="glass-panel settings-help settings-card"><div class="form-heading"><span class="mode-symbol symbol-lan" aria-hidden="true"></span><h2>使用教程</h2></div><p>三种连接方式、房主与成员配置、虚拟机、IP 分配和 v2rayN/TUN 排查。</p><button id="settings-guide" class="btn btn-primary">打开完整教程</button></article></div>
+  <div class="settings-grid"><article class="glass-panel settings-card"><div class="form-heading"><span class="mode-symbol symbol-room" aria-hidden="true"></span><h2>软件更新</h2></div><p>启动和每 5 分钟自动检查 GitHub 正式版。发现新版必须升级，活动房间有 60 秒退出提示；校验 SHA-256 后原地安装并自动重启。</p><p id="update-status" class="muted" role="status">正在检查版本…</p><div class="action-row"><button id="update-check" class="btn btn-secondary" type="button">检查更新</button><button id="update-install" class="btn btn-primary hidden" type="button">立即升级</button><button id="update-release" class="btn btn-secondary" type="button">发布页面</button></div></article><article class="glass-panel settings-card"><div class="form-heading"><span class="mode-symbol symbol-room" aria-hidden="true"></span><h2>后台网络服务</h2></div><p>这是 MeshLink 的本机后台程序，不是连接模式。正常时无需手动操作。</p><div class="settings-state"><span class="mode-pill mode-warning" id="settings-agent-pill"><span class="mode-dot"></span><span id="settings-agent">正在启动...</span></span></div><div class="action-row"><button id="settings-retry" class="btn btn-secondary">刷新/恢复服务</button><button id="settings-diag" class="btn btn-primary">打开诊断</button></div></article>
+  <article class="glass-panel settings-card"><div class="form-heading"><span class="mode-symbol symbol-room" aria-hidden="true"></span><h2>GitHub 项目</h2></div><p>查看源码、版本和问题反馈。支持 MeshLink，请在 GitHub 登录后点击 Star。</p><div class="action-row"><button id="github-project" class="btn btn-secondary" type="button">项目主页 ↗</button><button id="github-star" class="btn btn-primary" type="button">★ GitHub Star ↗</button></div></article><article class="glass-panel settings-help settings-card"><div class="form-heading"><span class="mode-symbol symbol-lan" aria-hidden="true"></span><h2>使用教程</h2></div><p>四种连接方式、房主与成员配置、虚拟机、IP 分配和 v2rayN/TUN 排查。</p><button id="settings-guide" class="btn btn-primary">打开完整教程</button></article></div>
 </section>
 <section id="view-diag" class="view">
   <div class="room-header"><div><h1>连接诊断</h1><p>检查 Windows 实际选路、v2rayN/TUN 冲突线索和游戏登录端口。</p></div></div>

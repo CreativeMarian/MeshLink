@@ -10,11 +10,11 @@
 
 </div>
 
-## v0.5.0
+## v0.5.1 稳定版
 
-本版本保留 v0.4.0 已验证的免配置 IPv4 游戏联机方式，新增可选的**完整 Ethernet 二层网桥（实验）**、原始 ARP/广播/组播传输、专用 TAP 网卡与独立 VM 网桥准备、MAC/VLAN 学习表、DHCP 多服务提示、IPv6 地址竞争检测、泛洪统计与自动限速，以及网络出口和代理诊断。房主仍负责建房、分配 IP 和转发，成员凭随机八位码加入，无需审批。
+本版本保留 v0.4.0 已验证的免配置 IPv4 游戏联机方式，提供可选的**完整 Ethernet 二层网桥**、原始 ARP/广播/组播传输、专用 TAP 网卡与独立 VM 网桥准备、MAC/VLAN 学习表、DHCP 多服务提示、IPv6 地址竞争检测、泛洪统计与自动限速，以及网络出口和代理诊断。房主仍负责建房、分配 IP 和转发，成员凭随机八位码加入，无需审批。v0.5.1 根据用户现场验收通过的反馈，将完整二层网桥转为稳定模式，保留 v0.5.0 网络核心及四种连接模式；新增正式版本强制自动升级与 GitHub 项目/Star 入口。
 
-[版本发行说明](releases/v0.5.0.md) · [更新日志](docs/ai/CHANGELOG.md) · [二层网桥使用教程](docs/ai/L2_BRIDGE.md)
+[版本发行说明](releases/v0.5.1.md) · [更新日志](docs/ai/CHANGELOG.md) · [二层网桥使用教程](docs/ai/L2_BRIDGE.md)
 
 ## 这是什么？
 
@@ -58,7 +58,7 @@ MeshLink 的房主程序运行在 Windows 宿主机，远程成员运行 Windows
 </details>
 
 <details>
-<summary>查看完整二层网桥诊断（可选实验功能）</summary>
+<summary>查看完整二层网桥诊断（可选模式）</summary>
 
 ![完整二层网桥、广播统计、MAC 交换表、DHCP 服务发现及 IPv6 冲突检测](docs/images/ethernet-room.png)
 
@@ -93,7 +93,7 @@ MeshLink 的房主程序运行在 Windows 宿主机，远程成员运行 Windows
 | 代理环境保护 | 自动检测代理及 TUN，尝试选择真实出口并检查网卡、路由状态；不擅自修改系统代理或默认路由 |
 | 可观测、可排障 | 连接阶段、路径、延迟、候选信令池、真实业务通信验证、诊断和可导出日志 |
 | 房间管理和配置复用 | 房主可移除成员；保存最近一次配置，下一次建房无需重新填写，连接码仍随机生成 |
-| 连接质量与更新 | 显示真实传输速率、探测 RTT/未应答比例和中继计数；自动检查正式版本和校验安装包 |
+| 连接质量与更新 | 显示真实传输速率、探测 RTT/未应答比例和中继计数；自动检查正式版本、强制升级与校验安装包 |
 | 内置中文教程 | 从创建、加入、选择模式到不同系统回程路由、TUN 排障，都在客户端内讲清楚 |
 
 ## 它能用来做什么？
@@ -236,19 +236,27 @@ flowchart TD
 
 **是不是所有端口都能用？** 无需配置逐端口映射，客户端主动发起的 TCP、UDP 连接按真实目标 IP 和端口转发，另支持实际 ICMP Echo。目标必须可被宿主访问、监听并允许连接。任意 IP 协议、VM 主动回连及完整二层广播不属于默认免配置能力。
 
-**能自动搜到所有局域网房间吗？** 独立虚拟局域网支持房间内尽力广播/组播；v0.4.0 新增可选的指定 UDP 端口广播查询代理，但不透传真实物理网卡的完整二层广播、ARP/DHCP。虚拟机游戏建议直接填写服务端 IP；v0.5.0 可选的完整 Ethernet 二层网桥（实验）支持原始广播转发，但需专用独立 VM 网络，且具体游戏是否能自动搜房仍需验证。
+**能自动搜到所有局域网房间吗？** 独立虚拟局域网支持房间内尽力广播/组播；v0.4.0 新增可选的指定 UDP 端口广播查询代理，但不透传真实物理网卡的完整二层广播、ARP/DHCP。虚拟机游戏建议直接填写服务端 IP；v0.5.0 可选的完整 Ethernet 二层网桥支持原始广播转发，但需专用独立 VM 网络，且具体游戏是否能自动搜房仍需验证。
 
 **它是唯一能够访问异地虚拟机内网 IP 的工具吗？** 不是。Tailscale 的 [Subnet routers](https://tailscale.com/kb/1019/subnets) 和 SoftEther 的 [Local Bridges](https://www.softether.org/4-docs/1-manual/3/3.6_Local_Bridges) 等方案也具有访问实际 LAN 或桥接网络的能力。Tailscale 的子网路由同样允许在目标虚拟机不安装客户端的情况下访问其内网 IP。MeshLink 的差异化定位不是独占这种网络技术，而是将组网收敛到 Windows 宿主建房、八位随机码加入、自定义同网段 IP 与目标设备默认免配置的操作流程，面向游戏、小型团队及临时项目演示。
 
-## 完整 Ethernet 二层网桥（v0.5.0 可选实验功能）
+## 完整 Ethernet 二层网桥（稳定可选模式）
 
 二层模式独立于已验证的 v0.4.0 三层免配置转发。房主使用专用 TAP 和独立 VM 网络的 Windows 网桥，作为学习型交换机，成员通过随机八位码加入，保留原始 Ethernet 帧和实际设备 IP。可传输 ARP、局域网广播、组播以及标准 MTU 的非 IP 帧；无需为每个业务端口建立映射。
 
-原生 Windows 自动化已通过两块真实 TAP 网桥的双向帧转发、加密房间、VM 原地址 UDP/广播/ICMP、ARP 重复 IP 拒绝及显式拆桥恢复。不能把此结果等同于实际两台 Windows 电脑、物理 Wi-Fi/TUN 和虚拟机的跨网络验收。房主需准备独立 VM 宿主网络，禁止直接桥接默认上网网卡或代理 TUN。此模式保留实验标记；常规游戏仍可使用 v0.5.0 内原有免配置 IPv4 模式。
+原生 Windows 自动化已通过两块真实 TAP 网桥的双向帧转发、加密房间、VM 原地址 UDP/广播/ICMP、ARP 重复 IP 拒绝及显式拆桥恢复。不能把此结果等同于实际两台 Windows 电脑、物理 Wi-Fi/TUN 和虚拟机的跨网络验收。房主需准备独立 VM 宿主网络，禁止直接桥接默认上网网卡或代理 TUN。用户报告 VMware、Hyper-V、v2rayN TUN 共存、跨运营商及多人长时间联机现场验收全部通过。自 v0.5.1 移除实验标记；常规游戏仍可使用原有免配置 IPv4 模式。现场测试反馈不意味着所有网络组合都已覆盖。
 
 本版本新增 DHCPv4 主动/被动服务发现与同 VLAN 多服务提示、实时 MAC/VLAN 学习表、广播/组播/未知单播统计和双层限速、IPv6 DAD 冲突检测、代理 TUN 与 VM 平台识别。房主仍负责地址分配和交换，不向 DHCP 服务器申请地址；IPv6 冲突仅诊断提示。发行包附有只读 `check-ethernet-field.ps1`，可持续采样游戏 VM 可达性和网络状态，方便真实 VMware、Hyper-V、代理及多人长时间验收。
 
-详细 [二层部署教程与测试记录](docs/ai/L2_BRIDGE.md) · [二层基线 CI（四项通过）](https://github.com/CreativeMarian/MeshLink/actions/runs/53010909346) · [正式版下载](https://github.com/CreativeMarian/MeshLink/releases/tag/v0.5.0)
+详细 [二层部署教程与测试记录](docs/ai/L2_BRIDGE.md) · [二层基线 CI（四项通过）](https://github.com/CreativeMarian/MeshLink/actions/runs/53010909346) · [正式版下载](https://github.com/CreativeMarian/MeshLink/releases/tag/v0.5.1)
+
+## 软件自动更新与 GitHub Star
+
+从 v0.5.1 起，启动时和运行中每 5 分钟检测官方 GitHub 最新正式版（不安装预览版、不降级）。检测到新版后暂停创建/加入房间；空闲时自动下载，联机中提前 60 秒提示并正常退出当前房间后安装。下载固定官方发行包，校验 SHA-256 和文件大小，原目录静默升级并自动重启；安装版保留安装记录，便携版不新增安装记录。原有本机配置与专用网卡配置保留。
+
+首次无法连接 GitHub 且没有已确认的更新时，允许联机并定期重试；已确认有新版后，即使重启或暂时离线也不能跳过升级。若下载或安装失败，可在提示区域重试或打开 [正式版下载页](https://github.com/CreativeMarian/MeshLink/releases/latest) 手动安装（日志：`%LOCALAPPDATA%/MeshLink/updates/install.log`）。v0.5.0 及更早客户端仍需手动升级一次。
+
+打开「设置 → GitHub 项目」即可前往项目主页，点击「★ GitHub Star」会打开系统默认浏览器的项目页，使用自己的 GitHub 账号确认 Star；软件不读取或保存 GitHub 凭据。
 
 ## 开发与构建
 
@@ -258,7 +266,7 @@ flowchart TD
 | `crates/mesh-agent/` | 房间、加密会话、路径选择、成员转发 |
 | `crates/mesh-lan-gateway/` | 无需 VM 回程配置的原生 TCP / UDP / ICMP 网关 |
 | `crates/mesh-vnic/` | Wintun 虚拟网卡及 Windows 网络配置 |
-| `crates/mesh-l2/` | Ethernet 帧、MAC 学习交换、ARP、TAP 与分片重组（实验） |
+| `crates/mesh-l2/` | Ethernet 帧、MAC 学习交换、ARP、TAP 与分片重组 |
 | `server/managed-relay/` | 可独立部署的托管 WSS 数据中继 |
 | `scripts/` | Windows 打包、真实驱动与 UI 验证 |
 | [docs/ai/ROOM_V2.md](docs/ai/ROOM_V2.md) | 完整使用及技术说明 |

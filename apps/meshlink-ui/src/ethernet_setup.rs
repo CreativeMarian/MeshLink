@@ -124,7 +124,7 @@ fn elevate(_: &str)->Result<String,String>{Err("二层准备目前仅支持 Wind
 async fn execute(app:tauri::AppHandle,source:String)->Result<String,String>{
     if BUSY.swap(true,Ordering::AcqRel){return Err("已有网卡准备任务".into());}
     let _guard=Guard;
-    if crate::update::installing(){return Err("软件更新期间不能准备二层网卡".into());}
+    if let Some(reason)=crate::update::room_gate(){return Err(reason.into());}
     ensure_idle(&app).await?;
     tauri::async_runtime::spawn_blocking(move||elevate(&source)).await.map_err(|e|e.to_string())?
 }

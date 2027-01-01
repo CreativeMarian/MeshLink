@@ -4,7 +4,7 @@ on:
   push:
     branches:
       - codex/m1-3b-path-manager-prep
-      - codex/release-v0.5.0
+      - codex/release-v0.5.1
   workflow_dispatch:
 
 permissions:
@@ -25,18 +25,18 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - name: Determine explicit v0.5.0 release push
+      - name: Determine explicit v0.5.1 release push
         id: release_gate
         shell: pwsh
         env:
           RELEASE_BASE: ${{ github.event.before }}
         run: |
           $publish = $false
-          if ($env:GITHUB_REF -eq 'refs/heads/codex/release-v0.5.0' -and $env:GITHUB_EVENT_NAME -eq 'push') {
-            $changed = @(git diff --name-only $env:RELEASE_BASE $env:GITHUB_SHA -- releases/v0.5.0.md)
+          if ($env:GITHUB_REF -eq 'refs/heads/codex/release-v0.5.1' -and $env:GITHUB_EVENT_NAME -eq 'push') {
+            $changed = @(git diff --name-only $env:RELEASE_BASE $env:GITHUB_SHA -- releases/v0.5.1.md)
             if ($LASTEXITCODE -ne 0) { throw 'Cannot determine release push' }
-            $publish = $changed -contains 'releases/v0.5.0.md'
-            if ($publish -and ((Get-Content apps/meshlink-ui/tauri.conf.json -Raw | ConvertFrom-Json).version -ne '0.5.0')) { throw 'Release version mismatch' }
+            $publish = $changed -contains 'releases/v0.5.1.md'
+            if ($publish -and ((Get-Content apps/meshlink-ui/tauri.conf.json -Raw | ConvertFrom-Json).version -ne '0.5.1')) { throw 'Release version mismatch' }
           }
           "publish=$($publish.ToString().ToLowerInvariant())" >> $env:GITHUB_OUTPUT
       - name: Install pinned project toolchain
@@ -233,28 +233,70 @@ jobs:
             if (Test-Path (Join-Path $smoke $file)) { throw "Uninstall did not remove $file" }
           }
           Write-Host 'Installer install/uninstall and invitation registration PASS'
+          # Invoke the same PowerShell handoff used by the desktop updater, with
+          # actual verified setup files, a path containing spaces, and no UI launch.
+          $env:ML_SETUP = $setup.Path
+          $env:ML_SHA = (Get-FileHash $setup.Path -Algorithm SHA256).Hash.ToLowerInvariant()
+          $env:ML_UI_PID = '2147483647'
+          $env:ML_RELEASE_TAG = 'v0.5.1'
+          $env:ML_UPDATE_TEST_NO_LAUNCH = '1'
+          $env:ML_UPDATE_DIR = Join-Path $env:RUNNER_TEMP 'MeshLink-update-logs'
+          $portable = Join-Path $env:RUNNER_TEMP 'MeshLink portable upgrade'
+          Expand-Archive $zip.Path -DestinationPath $portable -Force
+          $env:ML_INSTALL_DIR = $portable
+          $env:ML_UI_EXE = Join-Path $portable 'MeshLink.exe'
+          Set-Content -LiteralPath (Join-Path $portable 'ROOM_V2.md') -Value 'old portable documentation'
+          Set-Content -LiteralPath (Join-Path $portable 'my-user-settings.txt') -Value 'keep me'
+          # Intentionally reject a wrong digest and verify the old files survive.
+          $correct = $env:ML_SHA
+          $env:ML_SHA = '0' * 64
+          & powershell.exe -NoProfile -File apps/meshlink-ui/src/update_handoff.ps1
+          if ($LASTEXITCODE -eq 0 -or !(Test-Path (Join-Path $env:ML_UPDATE_DIR 'install-failed.txt'))) { throw 'Bad digest was not rejected' }
+          if ((Get-Content (Join-Path $portable 'ROOM_V2.md') -Raw).Trim() -ne 'old portable documentation') { throw 'Bad digest modified portable' }
+          $env:ML_SHA = $correct
+          & powershell.exe -NoProfile -File apps/meshlink-ui/src/update_handoff.ps1
+          if ($LASTEXITCODE -ne 0) { throw 'Portable in-place upgrade failed' }
+          if (Test-Path (Join-Path $portable 'Uninstall.exe')) { throw 'Portable was converted to installed mode' }
+          if (Test-Path $key) { throw 'Portable upgrade registered a new URL handler' }
+          if ((Get-FileHash (Join-Path $portable 'ROOM_V2.md')).Hash -ne (Get-FileHash (Join-Path $unpack 'ROOM_V2.md')).Hash) { throw 'Portable did not replace old file' }
+          if ((Get-Content (Join-Path $portable 'my-user-settings.txt') -Raw).Trim() -ne 'keep me') { throw 'Portable lost unrelated user file' }
+          $installed = Join-Path $env:RUNNER_TEMP 'MeshLink installed upgrade'
+          $process = Start-Process -FilePath $setup.Path -ArgumentList "/S /D=$installed" -PassThru -Wait
+          if ($process.ExitCode -ne 0) { throw 'Initial installed upgrade fixture failed' }
+          $env:ML_INSTALL_DIR = $installed
+          $env:ML_UI_EXE = Join-Path $installed 'MeshLink.exe'
+          Set-Content -LiteralPath (Join-Path $installed 'ROOM_V2.md') -Value 'old installed documentation'
+          & powershell.exe -NoProfile -File apps/meshlink-ui/src/update_handoff.ps1
+          if ($LASTEXITCODE -ne 0) { throw 'Installed in-place upgrade failed' }
+          if (!(Test-Path (Join-Path $installed 'Uninstall.exe'))) { throw 'Installed mode lost its uninstaller' }
+          if ((Get-Item $key).GetValue('') -ne ('"' + $env:ML_UI_EXE + '" "%1"')) { throw 'Installed upgrade changed URL association' }
+          if ((Get-FileHash (Join-Path $installed 'ROOM_V2.md')).Hash -ne (Get-FileHash (Join-Path $unpack 'ROOM_V2.md')).Hash) { throw 'Installed upgrade did not replace old file' }
+          $process = Start-Process -FilePath (Join-Path $installed 'Uninstall.exe') -ArgumentList '/S' -Wait -PassThru
+          if ($process.ExitCode -ne 0) { throw 'Updated installation uninstall failed' }
+          Write-Host 'Mandatory updater handoff, bad checksum rejection, portable/installed upgrade and settings preservation PASS'
+
           $dest = 'dist/release'
           New-Item -ItemType Directory -Force $dest | Out-Null
-          $files = @('MeshLink-v0.5.0-Windows-x64-Portable.zip','MeshLink-v0.5.0-Windows-x64-Setup.exe')
+          $files = @('MeshLink-v0.5.1-Windows-x64-Portable.zip','MeshLink-v0.5.1-Windows-x64-Setup.exe')
           Copy-Item $zip.Path (Join-Path $dest $files[0])
           Copy-Item $setup.Path (Join-Path $dest $files[1])
           $lines = @($files | ForEach-Object { "$((Get-FileHash (Join-Path $dest $_) -Algorithm SHA256).Hash.ToLowerInvariant())  $_" })
           [IO.File]::WriteAllText((Join-Path (Resolve-Path $dest).Path 'SHA256SUMS.txt'),($lines -join "`n") + "`n",[Text.Encoding]::ASCII)
           Get-ChildItem $dest -File | Select-Object Name,Length
-      - name: Stage verified v0.5.0 public release assets
+      - name: Stage verified v0.5.1 public release assets
         if: success() && steps.release_gate.outputs.publish == 'true'
         uses: actions/upload-artifact@v4
         with:
-          name: meshlink-v0.5.0-release
+          name: meshlink-v0.5.1-release
           if-no-files-found: error
           retention-days: 7
           path: |
-            dist/release/MeshLink-v0.5.0-Windows-x64-Portable.zip
-            dist/release/MeshLink-v0.5.0-Windows-x64-Setup.exe
+            dist/release/MeshLink-v0.5.1-Windows-x64-Portable.zip
+            dist/release/MeshLink-v0.5.1-Windows-x64-Setup.exe
             dist/release/SHA256SUMS.txt
 
   l2-release:
-    if: github.ref == 'refs/heads/codex/release-v0.5.0' && github.event_name == 'push'
+    if: github.ref == 'refs/heads/codex/release-v0.5.1' && github.event_name == 'push'
     uses: ./.github/workflows/meshlink-l2.yml
     with:
       package_preview: false
@@ -275,16 +317,16 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@v4
         with:
-          name: meshlink-v0.5.0-release
+          name: meshlink-v0.5.1-release
           path: release-assets
-      - name: Verify checksums and publish v0.5.0
+      - name: Verify checksums and publish v0.5.1
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          tag=v0.5.0
-          files=(MeshLink-v0.5.0-Windows-x64-Portable.zip MeshLink-v0.5.0-Windows-x64-Setup.exe SHA256SUMS.txt)
+          tag=v0.5.1
+          files=(MeshLink-v0.5.1-Windows-x64-Portable.zip MeshLink-v0.5.1-Windows-x64-Setup.exe SHA256SUMS.txt)
           (cd release-assets && sha256sum -c SHA256SUMS.txt)
           if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             echo "Release $tag already exists; refusing to overwrite it." >&2
@@ -292,7 +334,7 @@ jobs:
           fi
           gh release create "$tag" "release-assets/${files[0]}" "release-assets/${files[1]}" "release-assets/${files[2]}" \
             --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
-            --title "MeshLink v0.5.0 · Ethernet 二层网桥与网络诊断" --notes-file releases/v0.5.0.md --draft
+            --title "MeshLink v0.5.1 · 稳定二层网桥与强制自动升级" --notes-file releases/v0.5.1.md --draft
           gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json isDraft,targetCommitish,assets > release.json
           jq -e --arg sha "$GITHUB_SHA" '.isDraft and .targetCommitish == $sha and (.assets | length == 3)' release.json
           for file in "${files[@]}"; do

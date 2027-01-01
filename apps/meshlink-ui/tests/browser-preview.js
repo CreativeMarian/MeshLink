@@ -12,6 +12,7 @@
       flood:{fps:8,bytes_per_sec:12160,dropped:0,broadcast:27,multicast:42,unknown_unicast:3,forwarded:72,copies:72,known_unicast:113,per_port_limit:128,room_limit:1024,control_per_port_limit:64,control_room_limit:512,control_dropped:0},
       dhcp_probes:3,dhcp_probe_failures:0,dhcp_servers:[{ip:"172.30.251.1",owner:"房主 / VM LAN",mac:"02:4D:4C:53:00:03",vlans:[null,null],offers:3,acks:0,naks:0,matched_probe:true,age_secs:12}],dhcp_multiple:false,dad_probes:4,dad_claims:1,dad_conflict_events:0,dad_conflicts:[],monitor_overflow:0}};
   window.__TAURI__={core:{invoke:async(name,args)=>{
+    if(name==="check_update")return {current:"0.5.1",latest:"v0.5.1",available:false};
     if(name==="ensure_agent_running")return {ok:true,data:{state:"READY"}};
     if(name==="take_pending_invite")return null;
     if(name==="read_log_files")return {lines:[]};
