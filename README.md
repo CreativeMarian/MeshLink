@@ -37,7 +37,7 @@ MeshLink 的房主程序运行在 Windows 宿主机，远程成员运行 Windows
 
 ## 软件界面
 
-以下为 v0.5.0 正式构建中使用 Windows Edge 渲染的真实客户端界面；示例房间与二层诊断数据仅用于展示界面，不代表实时网络状态。
+以下为 v0.5.1 正式构建中使用 Windows Edge 渲染的真实客户端界面；示例房间与二层诊断数据仅用于展示界面，不代表实时网络状态。
 
 ### 首页 · 创建与加入
 
@@ -72,7 +72,7 @@ MeshLink 的房主程序运行在 Windows 宿主机，远程成员运行 Windows
 </details>
 
 <details>
-<summary>查看更新检查与软件设置</summary>
+<summary>查看强制更新、GitHub Star 与软件设置</summary>
 
 ![MeshLink 设置](docs/images/settings.png)
 
