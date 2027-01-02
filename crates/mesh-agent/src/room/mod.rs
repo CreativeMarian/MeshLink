@@ -645,7 +645,13 @@ fn run_host(mut net:UdpPair,invite:Invite,vm_config:Option<mesh_ipc::proto::VmBr
     let mut bus=SignalBus::start(&invite.brokers,invite.topic(),stop.clone(),Some(trace));
     let lan_runtime=lan_plan.map(|p|bridge::LanRuntime::activate(network,p,&invite.room_id(),mock)).transpose()?;
     if let Some(g)=&guard{if vm.is_some()||lan_runtime.is_some(){g.verify()?;}}
-    let watch=guard.as_ref().map(|g|g.watch());
+    let watch=guard.as_ref().map(|g|{
+        match binding {
+            Some((_,index)) if gateway.is_some() && invite.lan.is_some_and(|lan|lan.prefix==32) =>
+                g.watch_single_server(index,trace),
+            _ => g.watch(),
+        }
+    });
     let mut directory=directory::Host::new(short_code.clone(),pool,stop.clone(),Some(trace));
     let mut current=invite.clone();
     current.candidates=net.candidates();

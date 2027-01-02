@@ -287,12 +287,46 @@ impl NetworkGuard {
     }
     /// Keep read-only checks off the real-time game packet loop.
     pub(super) fn watch(&self)->NetworkWatch{
-        let guard=self.clone();
+        self.start_watch(None)
+    }
+    pub(super) fn watch_single_server(&self,index:u32,trace:&Trace)->NetworkWatch{
+        self.start_watch(Some((index,trace.clone())))
+    }
+    // Only the running /32 gateway watch gets its own mutable DNS baseline.
+    // Startup, TAP and other adapters still use the strict comparison.
+    fn check_gateway_snapshot(&mut self,now:&Snapshot,index:u32)->Result<bool,String>{
+        let mut candidate=self.clone();
+        let mut changed=false;
+        for old in candidate.original.dns.iter_mut().filter(|d|d.index==index){
+            if let Some(new)=now.dns.iter().find(|d|d.index==index && d.family==old.family){
+                if old.servers!=new.servers{
+                    old.servers.clone_from(&new.servers);
+                    changed=true;
+                }
+            }
+        }
+        if !changed || self.scope.is_some() || !now.dns.iter().any(|d|d.index==index && !d.servers.is_empty()){
+            self.compare(now)?;
+            return Ok(false);
+        }
+        candidate.compare(now)?;
+        self.original.dns=candidate.original.dns;
+        Ok(true)
+    }
+    fn start_watch(&self,gateway:Option<(u32,Trace)>)->NetworkWatch{
+        let mut guard=self.clone();
         let (stop_tx,stop_rx)=mpsc::channel();
         let (fault_tx,fault_rx)=mpsc::channel();
         std::thread::spawn(move||{
             while matches!(stop_rx.recv_timeout(Duration::from_secs(8)),Err(mpsc::RecvTimeoutError::Timeout)){
-                if let Err(e)=guard.verify(){let _=fault_tx.send(e);break;}
+                let result=if let Some((index,trace))=&gateway{
+                    snapshot().map_err(|e|format!("网络保护：无法检查当前网卡与路由：{e}"))
+                        .and_then(|now|guard.check_gateway_snapshot(&now,*index))
+                        .map(|changed|if changed{
+                            trace.warn("LAN_DNS_REFRESH",format!("宿主网卡 #{index} 的 DNS 列表已变化，地址和路由检查通过，继续单 IP 转发。请确认 DNS 变更符合预期。"));
+                        })
+                }else{guard.verify()};
+                if let Err(e)=result{let _=fault_tx.send(e);break;}
             }
         });
         NetworkWatch{stop:stop_tx,fault:fault_rx}
@@ -410,6 +444,30 @@ mod tests{
             assert!(guard.compare(&s).is_ok());
             s.routes.retain(|r|r.index!=4);assert!(guard.compare(&s).is_err());
         }
+    }
+    #[test]fn single_server_dns_refresh_is_scoped_and_transactional(){
+        let prev=baseline();
+        let mut guard=NetworkGuard::from_snapshot("MeshLink",prev.clone()).unwrap();
+        let mut next=prev.clone();
+        next.dns[0].servers=vec!["192.168.10.2".into()];
+        assert!(guard.compare(&next).is_err());
+        assert!(guard.check_gateway_snapshot(&next,7).is_err());
+        let mut bad=next.clone();
+        bad.routes.clear();
+        assert!(guard.check_gateway_snapshot(&bad,4).unwrap_err().contains("路由"));
+        assert!(guard.compare(&prev).is_ok());
+        bad=next.clone();
+        bad.ip_interfaces[0].metric+=1;
+        assert!(guard.check_gateway_snapshot(&bad,4).is_err());
+        bad=next.clone();
+        bad.addresses.clear();
+        assert!(guard.check_gateway_snapshot(&bad,4).is_err());
+        assert!(guard.check_gateway_snapshot(&next,4).unwrap());
+        assert!(!guard.check_gateway_snapshot(&next,4).unwrap());
+        next.dns[0].servers.clear();
+        assert!(guard.check_gateway_snapshot(&next,4).is_err());
+        next.dns.clear();
+        assert!(guard.check_gateway_snapshot(&next,4).is_err());
     }
     #[test]fn network_guard_allows_only_room_additions(){
         let prev=baseline();let guard=NetworkGuard::from_snapshot("MeshLink",prev.clone()).unwrap();
