@@ -67,6 +67,8 @@
         <option value="ethernet">完整二层网桥</option>
       </select></label>
       <div class="room-settings" id="room-same-fields">
+        <p class="field-help">玩家和房主都用 192.168.1.x 等相同网段？只访问一台桥接虚拟机时，可保留游戏里的原地址和端口。</p>
+        <button id="use-single-server" type="button" class="btn btn-secondary">改用单 IP 路由，保留游戏地址</button>
         <label>真实局域网网段<input id="same-cidr" class="room-input" placeholder="例如 192.168.10.0/24" spellcheck="false"></label>
         <label>宿主机 LAN IP（留空自动识别）<input id="same-host" class="room-input" placeholder="例如 192.168.10.147" spellcheck="false"></label>
         <label>虚拟机通信方式<select id="same-return-mode" class="room-input"><option value="gateway" selected>免配置转发（推荐）</option><option value="route">保留成员原始 IP · 回程路由</option></select></label>
@@ -96,6 +98,7 @@
         <p id="ethernet-host-result" class="muted" role="status">尚未检测</p>
       </div>
       <div id="room-lan-fields" class="room-settings hidden">
+        <p id="single-server-help" class="field-help">填写游戏原来连接的虚拟机 IP。网段重叠时请勿勾选整段路由。连接期间，玩家访问这个 IP 会到达房主的服务器，本地同 IP 设备将暂时无法通过该地址访问。</p>
         <label>游戏服务端实际 IP（任意可达私有 IP）<input id="room-lan-target" class="room-input" placeholder="例如 192.168.1.25"></label>
         <label class="room-check"><input id="room-lan-whole" type="checkbox"> 路由整个真实 LAN 网段</label>
         <label id="room-lan-cidr-field" class="hidden">真实 LAN 网段（留空自动识别）<input id="room-lan-cidr" class="room-input" placeholder="192.168.1.0/24"></label>
