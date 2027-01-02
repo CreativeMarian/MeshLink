@@ -960,7 +960,7 @@ fn run_guest(mut net:UdpPair,invite:Invite,preferred:Option<Ipv4Addr>,identity:A
     if invite.same_lan&&overlay.lock().unwrap().kind()=="wintun"{
         let local=mesh_vnic::local_ipv4_interfaces().map_err(|e|e.to_string())?;
         if local.iter().any(|(ip,p,_)|wire::same_net(*ip,invite.subnet(),(*p).min(invite.network().prefix))){
-            return Err("房间网段与客户端本地网段冲突，请房主使用真实 LAN 单 IP 路由，或更换客户端网络".into());
+            return Err("房间网段与本机重叠。请房主用「真实 LAN 路由」重新建房，填写游戏服务器原 IP，不勾选「路由整个真实 LAN 网段」。玩家用新连接码加入，游戏地址不变。".into());
         }
     }
     if let Some(lan)=invite.lan{

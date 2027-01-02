@@ -392,7 +392,7 @@ async function startRoom(mode){
         network={cidr:value("room-cidr"),host_ip:value("room-host-ip"),vm_bridge:null};
         if(m==="lan"){
           if(!ipv4(value("room-lan-target")))throw Error("请填写游戏服务端实际 IPv4。");
-          lan={target_ip:value("room-lan-target"),gateway_ip:value("room-lan-gateway")||null,whole_lan:$("room-lan-whole").checked,cidr:value("room-lan-cidr")||null,auto_nat:value("lan-return-mode")==="nat",zero_config:!value("lan-return-mode")||value("lan-return-mode")==="gateway"};
+          lan={target_ip:value("room-lan-target"),gateway_ip:value("room-lan-gateway")||null,whole_lan:$("room-lan-whole").checked,cidr:$("room-lan-whole").checked?(value("room-lan-cidr")||null):null,auto_nat:value("lan-return-mode")==="nat",zero_config:!value("lan-return-mode")||value("lan-return-mode")==="gateway"};
         }
       }
       const relay=selectedRelay();
@@ -435,6 +435,13 @@ async function runProbe(){const address=value("probe-address"),port=Number(value
   $("probe-run").disabled=true;roomEl("probe-result","正在检测 TCP 连接...");try{const r=await invoke("probe_game_tcp",{address,port});roomEl("probe-result",r?.reachable?"TCP 端口可达 · "+r.elapsed_ms+" ms · 本机源 IP "+(r.local_ip||"--")+"。若仍登录失败，请检查游戏版本、协议握手及其他服务地址。":"TCP 端口不可达："+(r?.error||"未知错误")+"。请核对服务器地址、端口、网络路由和服务监听。");}catch(e){roomEl("probe-result",formatError(e));}finally{$("probe-run").disabled=false;}}
 function bind(id,fn){$(id)?.addEventListener("click",fn);}
 document.querySelectorAll(".nav-btn").forEach(b=>b.addEventListener("click",()=>{error("");if(b.dataset.view==="guide")showGuide(S.guideTopic);else show(b.dataset.view);}));
+$("use-single-server").addEventListener("click",()=>{
+  $("room-lan-whole").checked=false;
+  $("lan-return-mode").value="gateway";
+  $("room-lan-gateway").value=value("same-host");
+  chooseMode("lan");
+  $("room-lan-target").focus?.();
+});
 document.querySelectorAll(".select-mode").forEach(b=>b.addEventListener("click",()=>chooseMode(b.dataset.mode)));
 for(const id of ["room-route-mode","room-lan-whole","same-return-mode","lan-return-mode"])$(id).addEventListener("change",syncMode);
 $("room-relay-mode").addEventListener("change",syncRelayMode);
